@@ -43,14 +43,18 @@ from .replay import save_recording
 
 log = logging.getLogger(__name__)
 
-# Transient failures, worth sending the same request again (llm.http_retries times): the server is
-# loading the model or restarting (a killed server drops the connection, then refuses it), or a
-# gateway in front of it is. Not a read timeout: the server took the request and worked on it for
-# llm.timeout_seconds, so the same request would take as long again. Not 500: an internal error
-# that we assume (not checked against each server's source) comes from the request itself, which a
-# repeat does not change; a server that crashes drops the connection instead. Not 400/401/403/404.
+# Transient failures, worth sending the same request again (llm.http_retries times): a short blip
+# (the server is loading the model, a gateway in front of it hiccuped, the connection was refused or
+# dropped at once). A failure that came after QUICK_FAILURE_SECONDS or more is not retried (except a
+# refused connection or a connect timeout, which send nothing): the server had started on the answer,
+# so the same request would do that work again and may fail the same way (a server killed for lack
+# of memory on a large table). Likewise never a read timeout. Not 500: an internal error that we
+# assume (not checked against each server's source) comes from the request itself; a crashed server
+# drops the connection instead. Not 400/401/403/404.
 _TRANSIENT = (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ConnectTimeout, httpx.PoolTimeout)
+_NOTHING_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 RETRY_STATUS = frozenset({429, 502, 503, 504})
+QUICK_FAILURE_SECONDS = 30.0
 BACKOFF_FIRST_SECONDS = 5.0
 BACKOFF_MAX_SECONDS = 60.0
 
@@ -139,6 +143,9 @@ class OpenAICompatibleLLM(LLMClient):
         )
         self.record_dir: Path | None = cfg.record_dir
         self._sleep = time.sleep
+        self._clock = time.monotonic
+        self._served: dict[str, str] | None = None  # the model the server reports (answer_identity)
+        self._down = False  # a call found the server unreachable through all its retries (see _post)
 
     # ---- HTTP ----------------------------------------------------------------------------
     def _post(self, payload: dict[str, Any], stage: str, key: str) -> dict[str, Any]:
@@ -148,18 +155,32 @@ class OpenAICompatibleLLM(LLMClient):
         if self.cfg.reasoning_effort:
             body.setdefault("reasoning_effort", self.cfg.reasoning_effort)
         url = f"{self.base_url}/chat/completions"
-        retries = self.cfg.http_retries
+        # once a call found the server unreachable through all its retries, later calls make one
+        # attempt each until the server answers again (stages that carry on without the model, such
+        # as the mapping batches, would otherwise wait out the whole backoff on every call)
+        retries = 0 if self._down else self.cfg.http_retries
         for attempt in range(retries + 1):
+            started = self._clock()
             try:
                 r = self.client.post(url, json=body)
             except _TRANSIENT as e:
-                if attempt < retries:
+                quick = isinstance(e, _NOTHING_SENT) or self._clock() - started < QUICK_FAILURE_SECONDS
+                if attempt < retries and quick:
                     self._wait_before_retry(stage, key, attempt + 1, type(e).__name__, None)
                     continue
+                if isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)) and not self._down:
+                    self._down = True
+                    log.warning("the model server at %s cannot be reached; later calls try once each, "
+                                "without waiting, until it answers again", self.base_url)
+                    if self.workspace is not None:
+                        self.workspace.audit("llm_server_down", stage=stage, key=key, base_url=self.base_url,
+                                             error=type(e).__name__)
                 raise self._transport_error(e, stage, key) from e
             except httpx.HTTPError as e:
                 raise self._transport_error(e, stage, key) from e
-            if r.status_code in RETRY_STATUS and attempt < retries:
+            self._down = False  # the server answered
+            quick = self._clock() - started < QUICK_FAILURE_SECONDS
+            if r.status_code in RETRY_STATUS and attempt < retries and quick:
                 self._wait_before_retry(stage, key, attempt + 1, f"HTTP {r.status_code}", _retry_after(r))
                 continue
             break
@@ -175,12 +196,50 @@ class OpenAICompatibleLLM(LLMClient):
         return data
 
     def answer_identity(self) -> dict[str, Any] | None:
+        """The request settings plus the model the server reports serving: llama-server answers with
+        the model it loaded whatever the request's ``model`` says. None (nothing is kept for a resumed
+        design) when the server does not say which model it serves. Server flags outside the request
+        (chat template, context size, sampling defaults when ``llm.temperature`` is unset) are not
+        covered."""
+        served = self._served_model()
+        if served is None:
+            return None
         c = self.cfg
         return {
             "provider": self.provider, "model": c.model, "base_url": self.base_url, "temperature": c.temperature,
             "reasoning_effort": c.reasoning_effort, "structured_output": c.structured_output,
-            "extra_body": c.extra_body, "max_tokens": c.max_tokens,
+            "extra_body": c.extra_body, "max_tokens": c.max_tokens, **served,
         }
+
+    def _served_model(self) -> dict[str, str] | None:
+        """``GET {base_url}/models`` (data[0].id) and, from llama-server, ``GET /props`` (model_path),
+        once per client, through the same client (credentials, proxy settings) as the completions.
+        A failure is not remembered, so the next call asks again."""
+        if self._served is not None:
+            return self._served
+        if self._down:
+            return None  # not worth another wait; nothing is kept until the server answers again
+        try:
+            r = self.client.get(f"{self.base_url}/models", timeout=30.0)
+            r.raise_for_status()
+            served = r.json()["data"][0]["id"]
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as e:
+            log.warning("the model server at %s did not say which model it serves (%s); design answers "
+                        "are not kept for a resumed run", self.base_url, type(e).__name__)
+            return None
+        if not isinstance(served, str) or not served:
+            return None
+        out = {"served_model": served}
+        if self.base_url.endswith("/v1"):  # llama-server: which file is loaded under that name
+            try:
+                p = self.client.get(f"{self.base_url[:-3]}/props", timeout=30.0)
+                path = p.json().get("model_path") if p.status_code == 200 else None
+            except (httpx.HTTPError, ValueError, AttributeError):
+                path = None  # Ollama, vLLM: no /props; the name above is what they report
+            if isinstance(path, str) and path:
+                out["served_model_path"] = path
+        self._served = out
+        return out
 
     def _transport_error(self, e: httpx.HTTPError, stage: str, key: str) -> LLMError | LLMUnavailable:
         if isinstance(e, httpx.ConnectError):
@@ -188,6 +247,8 @@ class OpenAICompatibleLLM(LLMClient):
                 f"cannot reach the model server at {self.base_url} ({e}). Start it (e.g. llama-server "
                 "--jinja ...) or set llm.base_url."
             )
+        if isinstance(e, httpx.ConnectTimeout):
+            return LLMError(f"{stage}/{key}: could not connect to the model server at {self.base_url} ({e})")
         if isinstance(e, httpx.TimeoutException):
             return LLMError(f"{stage}/{key}: the model server did not answer within llm.timeout_seconds ({e})")
         return LLMError(f"{stage}/{key}: {type(e).__name__}: {e}")

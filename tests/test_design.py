@@ -978,6 +978,20 @@ def test_a_server_that_goes_away_during_a_revision_stops_the_design(staged, tmp_
     assert spec.model_dump() == ref.model_dump()
 
 
+def test_a_new_draft_whose_old_answers_cannot_be_removed_does_not_start(tmp_path, monkeypatch):
+    """Otherwise the old answers would stay behind for the next run to reuse."""
+    from omop_agent.llm.resume import AnswerJournal
+
+    profile = SourceProfile(source_type="csv", generated_at=datetime.now(timezone.utc), min_cell_count=5, tables=[])
+    cfg = ProjectConfig.model_validate(
+        {"name": "t", "source": {"type": "csv", "path": str(tmp_path)}, "target": {"url": "postgresql://unused"}}
+    )
+    monkeypatch.setattr(AnswerJournal, "clear", lambda self: False)
+    with pytest.raises(RuntimeError, match="cannot be removed"):
+        design_etl(profile, None, cfg, NullLLM(), None, Schemas("cdm", "cdm", "src", "etl", "results"),
+                   Workspace(tmp_path / "w"), resume=False)
+
+
 @pytest.mark.postgres
 def test_a_saved_design_whose_answers_cannot_be_removed_says_so(staged, tmp_path, monkeypatch):
     """Otherwise the next `omop-agent design` would quietly reuse every answer instead of drafting anew."""

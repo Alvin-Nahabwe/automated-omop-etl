@@ -159,7 +159,8 @@ def test_a_failed_design_resumes_and_a_redesign_starts_over(demo_project, monkey
     with pytest.raises(LLMError):
         p.run_all(redesign=True)
     assert p.llm.asked[-1] == "table:measurement" and len(list(answers.glob("*.json"))) == len(p.llm.asked) - 1
-    assert any("`omop-agent run` (or `omop-agent design`) resumes" in line for line in lines)
+    assert any("`omop-agent run` or `omop-agent design` resumes from them; `omop-agent run --redesign` starts"
+               in line for line in lines)
 
     p = Pipeline(cfg, log=lambda m: None)
     p.llm = Flaky(cfg.llm.replay_dir, p.ws)
@@ -179,6 +180,41 @@ def test_a_failed_design_resumes_and_a_redesign_starts_over(demo_project, monkey
     with pytest.raises(PipelineStopped) as stopped:
         Pipeline(cfg, approver=lambda stage, msg, paths: stage != "privacy", log=lambda m: None).run_all(redesign=True)
     assert stopped.value.stage == "privacy" and not list(answers.glob("*.json"))
+    monkeypatch.setattr(privacy_review, "sends_to_llm", lambda c: False)
+    Pipeline(cfg, log=lambda m: None).run_all()  # finish that redesign
+
+    # `omop-agent design` over the existing spec fails part-way: a plain `omop-agent run` resumes the
+    # draft instead of building the old spec
+    designs = sum(e["event"] == "design_complete" for e in p.ws.read_audit())
+    p = Pipeline(cfg, log=lambda m: None)
+    p.llm = Flaky(cfg.llm.replay_dir, p.ws, fail_on={"table:drug_exposure"})
+    with pytest.raises(LLMError):
+        p.design()
+    assert json.loads(p.ws.pending_json.read_text()) == {"redesign": True}
+    p = Pipeline(cfg, log=lambda m: None)
+    p.llm = Flaky(cfg.llm.replay_dir, p.ws)
+    assert p.run_all().passed
+    assert p.llm.asked[0] == "table:drug_exposure" and "plan" not in p.llm.asked
+    assert sum(e["event"] == "design_complete" for e in p.ws.read_audit()) == designs + 1
+
+
+@pytest.mark.postgres
+def test_a_redesign_whose_old_answers_cannot_be_removed_stops_and_is_remembered(demo_project, monkeypatch):
+    from omop_agent.llm.resume import AnswerJournal
+
+    cfg = load_config(demo_project)
+    Pipeline(cfg, log=lambda m: None).run_all()
+    monkeypatch.setattr(AnswerJournal, "clear", lambda self: False)
+    with pytest.raises(RuntimeError, match="run again with --redesign"):
+        Pipeline(cfg, log=lambda m: None).run_all(redesign=True)
+    ws = Pipeline(cfg, log=lambda m: None).ws
+    assert json.loads(ws.pending_json.read_text()) == {"redesign": True, "discard_answers": True}
+    with pytest.raises(RuntimeError, match="cannot be removed"):  # a plain run does not reuse them either
+        Pipeline(cfg, log=lambda m: None).run_all()
+    monkeypatch.undo()
+    assert Pipeline(cfg, log=lambda m: None).run_all().passed
+    assert not ws.pending_json.exists()
+    assert sum(e["event"] == "design_complete" for e in ws.read_audit()) == 2
 
 
 @pytest.mark.postgres

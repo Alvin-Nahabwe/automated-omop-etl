@@ -321,14 +321,19 @@ With a **self-hosted open-weight model** (`provider: openai_compatible`,
   server (llama.cpp, Ollama, vLLM, SGLang) can only produce JSON of that shape.
 * **Validate and retry**: an answer that still fails validation goes back to the model with the
   errors (`llm.structured_retries`, default 2).
-* **Transient failures**: a request whose connection failed or dropped, or that the server answered
-  429, 502, 503 ("Loading model") or 504, is sent again after 5, 10, 20 s (`llm.http_retries`,
-  default 3; each retry is logged as `llm_http_retry` in `audit.jsonl`).
+* **Short blips**: a request whose connection was refused, or that dropped or got 429, 502, 503
+  ("Loading model") or 504 within 30 s, is sent again after 5, 10, 20 s (`llm.http_retries`,
+  default 3; about 35 s in all; each retry is logged as `llm_http_retry` in `audit.jsonl`). A
+  model restart that takes longer ends the call, and the rerun resumes the design (below). Once
+  the server could not be reached, later calls try once each until it answers again.
 * **Resuming a design**: each design answer is kept in `work/llm_answers/design/` until the design
   is saved, so a design that failed part-way (the model server was killed) resumes on the next
   `omop-agent run` or `omop-agent design` instead of asking the plan and every table again. Only
-  an identical request (same model, endpoint, settings, prompt and schema) is answered from it;
-  `--redesign` and `--fresh` discard the kept answers.
+  an identical request (same configured and served model, endpoint, request settings, prompt and
+  schema) is answered from it; with a server that does not say which model it serves, nothing is
+  kept. Server settings outside the request (chat template, context size, sampling defaults when
+  `llm.temperature` is unset) are not covered: after changing them, start over with
+  `omop-agent run --redesign` (`--fresh` also discards the kept answers).
 * **Tool use**: the repair agent's loop runs in omop-agent, so every tool call is validated the
   same way whichever model proposes it.
 * `omop-agent llm-check` tests a server before use: every schema, a code-mapping task with known
@@ -388,6 +393,11 @@ now: add `provider: anthropic` to keep Claude, or start a model server (see
 [docs/local-llm.md](docs/local-llm.md)) and run `omop-agent llm-check`. Projects that name
 `anthropic`, `replay` or `none` are unchanged. With a local server the privacy review gate is no
 longer required, since nothing leaves your infrastructure.
+
+**Model-call retries.** With `provider: anthropic` the SDK now retries a failed request up to 3
+times (`llm.http_retries`; the SDK's default was 2); set `http_retries: 2` to keep the old
+behaviour, or `0` to turn the SDK's retries off. A design that failed part-way now resumes from
+the answers kept in `work/llm_answers/design/` (see "How the LLM is used" above).
 
 Updating to the version with the conventions above ("What the build does beyond the mappings")
 changes the CDM that an unchanged spec builds. The first build of a project after the update says

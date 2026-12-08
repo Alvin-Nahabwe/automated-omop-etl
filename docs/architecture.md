@@ -139,31 +139,50 @@ design is about 16 calls; a live run lost 67 minutes of answers when the model s
 (out of memory) during the fifth table, because the drafted tables lived only in memory and the
 rerun drafted the plan and every table again. Two mechanisms, both provider-neutral:
 
-* **Transport retries** (`llm.http_retries`, default 3). `OpenAICompatibleLLM._post` sends the same
-  request to the same endpoint again after a dropped or refused connection, a connect timeout, or
-  HTTP 429/502/503/504, waiting 5, 10, 20 s or the server's `Retry-After` (at most 60 s); with
-  `anthropic` the setting is the SDK's `max_retries`. Not retried: 400 (context overflow), 401/403,
-  404, 500 (assumed to come from the request itself, not checked against each server's source; a
-  crashed server drops the connection instead), and read timeouts (the server worked on the request
-  for `timeout_seconds`; the same request would take as long again). Schema-validation failures
-  keep their own loop (`structured_retries`). The retry is in `_post`, so it also covers the repair
-  agent's turns and `omop-agent llm-check`. A server that stays unreachable through the retries
-  during a revision call now stops the design (the rerun resumes) instead of saving the mapping
+* **Transport retries for short blips** (`llm.http_retries`, default 3). `OpenAICompatibleLLM._post`
+  sends the same request to the same endpoint again after a refused connection or a connect
+  timeout, or a connection that dropped or an HTTP 429/502/503/504 that came within 30 s
+  (`QUICK_FAILURE_SECONDS`) of sending, waiting 5, 10, 20 s or the server's `Retry-After` (at most
+  60 s). That is about 35 s in all: it covers network blips and a server that is briefly busy, not a
+  model restart (llama-server sends no `Retry-After` with "Loading model"); a restart ends the call
+  and the journal below resumes the stage. Not retried: 400 (context overflow), 401/403, 404, 500
+  (assumed to come from the request itself, not checked against each server's source; a crashed
+  server drops the connection instead), read timeouts, and a drop or gateway error after 30 s or
+  more (the server had started on the answer: the same request would do that work again and may
+  fail the same way, as an out-of-memory kill on a large table does). Worst case per call: about
+  `timeout_seconds` + `http_retries` × 90 s. Once a call found the server unreachable through all
+  its retries, later calls on the same client make one attempt each, with no wait, until the server
+  answers (`llm_server_down` in the audit), so the stages that carry on without the model (mapping
+  batches, annotation, repair) do not each wait out the backoff. With `anthropic` the setting is the
+  SDK's `max_retries` and the SDK's own rules apply (its default is 2; this sets 3). Schema-validation
+  failures keep their own loop (`structured_retries`). The retry is in `_post`, so it also covers
+  the repair agent's turns and `omop-agent llm-check`. A server that stays unreachable through the
+  retries during a revision call stops the design (the rerun resumes) instead of saving the mapping
   unrevised; only a replay with no recorded revision (`ReplayMissing`) still keeps the issue.
 * **An answer journal** (`omop_agent/llm/resume.py`). `design_etl` wraps its client in
   `AnswerJournal(ws, "design")`: each validated answer is written, after the normal call returned
   it, to `work/llm_answers/design/<sha256>.json` (folder 0700, files 0600, holding the answer and
   the digest, not the prompt). The digest covers the provider's `answer_identity()` (provider,
-  model, endpoint, sampling settings; never a key), stage, key, system prompt, prompt and output
-  schema, so only a byte-identical request in the same project is answered from it. A table's
-  prompt lists the tables drafted before it, so a resumed run reproduces the same prompts and
-  continues where the failure was. The journal is emptied when the design is saved, and when a run
-  is asked for `--redesign` or `--fresh` (at the start of that run, before any gate; if it cannot
-  be emptied the run stops). An unreadable or mismatched entry is a miss, logged as
-  `llm_answer_unreadable`; a reused answer is logged as `llm_answer_reused` and makes no
-  `llm_calls/` record, since nothing was sent. `replay` and `none` do not take part
-  (`answer_identity()` is None), and `run_agent` is passed through: the repair agent's tool calls
-  change the project as they run.
+  configured model, endpoint, request settings; never a key), stage, key, system prompt, prompt and
+  output schema. For `openai_compatible` the identity also holds the model the server reports
+  serving (`GET {base_url}/models` `data[0].id`, and llama-server's `/props` `model_path`), asked
+  once per client through the same HTTP client as the completions: llama-server answers with the
+  model it loaded whatever the request names. If the server does not report it, the identity is
+  None and nothing is kept or reused for that call (asked again at the next call). So an answer is
+  reused only for a byte-identical request to the same served model in the same project. Not
+  covered: server settings outside the request (chat template, context size, sampling defaults when
+  `llm.temperature` is unset); after changing them, `--redesign`. A table's prompt lists the tables
+  drafted before it, so a resumed run reproduces the same prompts and continues where the failure
+  was. The journal is emptied when the design is saved, and when a run is asked for `--redesign`
+  or `--fresh`: at the start of that run, before any gate, after recording the request
+  (`discard_answers` in `pending_run.json`), so a run that cannot empty it stops and every later
+  run tries again before it could reuse anything. `omop-agent design` records a pending `redesign`
+  before drafting, so a plain `run` after a failed `design` continues the draft. The journal's
+  folders must not be symbolic links (`clear` fails, `lookup` misses, `store` skips); a symbolic-link
+  entry is a miss. An unreadable or mismatched entry is a miss, logged as `llm_answer_unreadable`; a
+  reused answer is logged as `llm_answer_reused` and makes no `llm_calls/` record, since nothing
+  was sent. `replay` and `none` do not take part (`answer_identity()` is None), and `run_agent` is
+  passed through: the repair agent's tool calls change the project as they run.
 
 Not chosen: catching the error in `design_etl` and continuing with the tables that were drafted (a
 design missing a table is not what the reviewer should approve), and journalling every stage's

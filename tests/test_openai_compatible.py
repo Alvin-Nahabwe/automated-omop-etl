@@ -167,6 +167,85 @@ def test_errors_that_a_repeat_would_not_fix_are_not_retried(status):
     assert len(server.requests) == 1
 
 
+@pytest.mark.parametrize("failure", ["drop", "reset", "gateway_timeout"])
+def test_a_failure_after_real_work_is_not_retried(failure):
+    """A connection that drops (or a gateway that gives up) after the server worked on the request for
+    a while: the same request would do that work again, and may fail the same way (an OOM kill)."""
+    now = [0.0]
+    n = []
+
+    def server(request):
+        n.append(1)
+        now[0] += 120  # two minutes into the answer
+        if failure == "drop":
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response")
+        if failure == "reset":
+            raise httpx.ReadError("connection reset by peer")
+        return httpx.Response(504)
+
+    llm = llm_for(server)
+    llm._clock = lambda: now[0]
+    with pytest.raises(LLMError):
+        llm.structured(stage="s", key="k", system="", prompt="p", output=Answer)
+    assert len(n) == 1
+
+
+def test_a_refused_connection_is_retried_however_long_it_took():
+    now = [0.0]
+    answers = iter([httpx.ConnectError("connection refused"), reply('{"value": 1}')])
+
+    def server(request):
+        now[0] += 120
+        a = next(answers)
+        if isinstance(a, Exception):
+            raise a
+        return httpx.Response(200, json=a)
+
+    llm = llm_for(server)
+    llm._clock = lambda: now[0]
+    assert llm.structured(stage="s", key="k", system="", prompt="p", output=Answer).value == 1
+
+
+def test_a_server_that_stayed_down_is_not_waited_for_on_every_call(tmp_path):
+    """Stages that carry on without the model (mapping batches, annotation, repair) must not pay the
+    whole backoff on each of their calls; the first answer from the server restores the retries."""
+    up = [False]
+    n = []
+
+    def server(request):
+        n.append(1)
+        if not up[0]:
+            raise httpx.ConnectError("connection refused")
+        return httpx.Response(200, json=reply('{"value": 1}'))
+
+    sleeps: list[float] = []
+    llm = llm_for(server, Workspace(tmp_path / "w"), sleeps)
+    with pytest.raises(LLMUnavailable):
+        llm.structured(stage="vocab_map", key="b1", system="", prompt="p", output=Answer)
+    assert len(n) == 4 and len(sleeps) == 3
+    for key in ("b2", "b3"):
+        with pytest.raises(LLMUnavailable):
+            llm.structured(stage="vocab_map", key=key, system="", prompt="p", output=Answer)
+    assert len(n) == 6 and len(sleeps) == 3  # one attempt each, no waiting
+    opened = [e for e in llm.workspace.read_audit() if e["event"] == "llm_server_down"]
+    assert len(opened) == 1
+    up[0] = True
+    assert llm.structured(stage="vocab_map", key="b4", system="", prompt="p", output=Answer).value == 1
+    up[0] = False
+    with pytest.raises(LLMUnavailable):
+        llm.structured(stage="vocab_map", key="b5", system="", prompt="p", output=Answer)
+    assert len(n) == 7 + 4 and len(sleeps) == 6  # retried again after the success
+
+
+def test_a_connect_timeout_says_it_could_not_connect():
+    def unreachable(request):
+        raise httpx.ConnectTimeout("timed out")
+
+    with pytest.raises(LLMError) as e:
+        llm_for(unreachable, http_retries=0).structured(stage="s", key="k", system="", prompt="p", output=Answer)
+    assert "could not connect" in str(e.value) and "did not answer within" not in str(e.value)
+
+
 def test_a_read_timeout_is_not_retried():
     """The server worked on the answer for llm.timeout_seconds: the same request would take as long."""
     n = []

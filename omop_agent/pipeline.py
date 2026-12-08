@@ -240,12 +240,14 @@ class Pipeline:
 
         self._run_stage("vocab_load", run)
 
-    def design(self, redraft: bool = True, resume: bool = True) -> ETLSpec:
+    def design(self, redraft: bool = True) -> ETLSpec:
         """Draft the ETL spec, or (``redraft=False``) keep the existing, possibly hand-edited one.
 
-        Redrafting over an existing spec first backs it up as ``etl_spec.<n>.yaml``. A draft that
-        failed part-way kept the model's answers (``work/llm_answers/design``); the next draft resumes
-        from them unless ``resume=False``.
+        Redrafting over an existing spec first backs it up as ``etl_spec.<n>.yaml``. The draft is
+        recorded as asked for (``pending_run.json``) until it is saved, so a later ``run`` continues
+        one that failed rather than building the old spec. A draft that failed part-way kept the
+        model's answers (``work/llm_answers/design``) and the next draft resumes from them;
+        ``run_all`` discards them when a new draft is asked for.
         """
         from .design.designer import design_etl
         from .design.render import render_spec_md
@@ -257,6 +259,7 @@ class Pipeline:
             self.log(f"▶ design: using the existing {self.ws.spec_yaml.name} (pass --redesign to redraft)")
             self.ws.audit("design_reused", tables=[m.target_table for m in spec.table_mappings])
         else:
+            self._save_pending({**self._pending(), "redesign": True})
             self._privacy_gate()
 
             def run() -> ETLSpec:
@@ -270,14 +273,15 @@ class Pipeline:
                 try:
                     spec = design_etl(
                         self.load_profile(), self.load_annotations(), self.cfg, self.llm, self.conn, self.schemas,
-                        self.ws, resume=resume,
+                        self.ws,
                     )
                 except Exception:
                     kept = len(AnswerJournal(self.ws, "design"))
                     if kept:
                         self.log(
                             f"  {kept} model answer(s) of this draft are kept in llm_answers/design: `omop-agent run` "
-                            "(or `omop-agent design`) resumes from them; --redesign starts the draft over"
+                            "or `omop-agent design` resumes from them; `omop-agent run --redesign` starts the "
+                            "draft over"
                         )
                     raise
                 self.log(f"  designed {len(spec.table_mappings)} table mappings -> {self.ws.spec_yaml.name}")
@@ -656,18 +660,21 @@ class Pipeline:
             if earlier:
                 self.log(f"  continuing an earlier request: {', '.join(sorted(earlier))}")
             todo = {k: v or earlier.get(k, False) for k, v in asked.items()}
-            if asked["redesign"]:
-                # A new draft was asked for: answers kept from an unfinished earlier draft must not be
-                # reused, even if this run stops (e.g. at the privacy review) before the design stage.
+            # A new draft was asked for: answers kept from an unfinished earlier draft must not be
+            # reused, even if this run stops (e.g. at the privacy review) before the design stage. The
+            # request is saved first, so a run that cannot discard them is remembered and tries again.
+            todo["discard_answers"] = asked["redesign"] or earlier.get("discard_answers", False)
+            self._save_pending(todo)
+            if todo["discard_answers"]:
                 from .llm.resume import AnswerJournal
 
                 journal = AnswerJournal(self.ws, "design")
                 if not journal.clear():
                     raise RuntimeError(
                         f"A new design was asked for, but the answers kept from an earlier draft in {journal.root} "
-                        "cannot be removed. Remove that folder and run again."
+                        "cannot be removed. Remove that folder and run again with --redesign."
                     )
-            self._save_pending(todo)
+                self._done_pending("discard_answers")
             if todo["profile"] or not self.ws.profile_json.exists():
                 self.stage_and_profile()
             else:
@@ -676,7 +683,7 @@ class Pipeline:
             if todo["annotate"] or not self.ws.annotations_json.exists():
                 self.annotate()
             self.load_vocabulary()
-            self.design(redraft=todo["redesign"] or not self.ws.spec_yaml.exists(), resume=not asked["redesign"])
+            self.design(redraft=todo["redesign"] or not self.ws.spec_yaml.exists())
             self.map_vocabulary(remap=todo["remap"])
             report = self.build_check_repair()
             self.report()
@@ -686,7 +693,7 @@ class Pipeline:
             self.close()
 
 
-PENDING_STEPS = ("profile", "annotate", "redesign", "remap")
+PENDING_STEPS = ("profile", "annotate", "redesign", "remap", "discard_answers")
 
 SPEC_HEADER = "# ETL specification (restored by the repair loop). Edit and re-run `omop-agent build`."
 

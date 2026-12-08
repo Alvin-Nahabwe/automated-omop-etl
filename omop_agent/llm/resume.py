@@ -5,15 +5,18 @@ the twelfth (the server was killed, the connection dropped) would otherwise ask 
 
 ``AnswerJournal(ws, "design").wrap(llm)`` returns a client whose ``structured`` first looks for an
 answer to exactly this request in ``<workdir>/llm_answers/design/<digest>.json``. The digest covers
-everything that decides the answer: the provider's ``answer_identity()`` (provider, model, endpoint
-and sampling settings), the stage, the key, the system prompt, the prompt and the output schema. A
-request that differs in one byte is a new call. Only answers the provider returned and that
-validated are written, after the call went through the normal path; the journal never sends anything
-itself. The stage empties the journal when it finishes (``clear``), and when the user asks for a new
+what decides the answer and can be seen from here: the provider's ``answer_identity()`` (provider,
+configured and served model, endpoint and request settings), the stage, the key, the system prompt,
+the prompt and the output schema. A request that differs in one byte is a new call. Server settings
+outside the request (chat template, context size, default sampling) are not covered. The identity is
+asked for at every call; while it is None nothing is reused or kept. Only answers the provider
+returned and that validated are written, after the call went through the normal path; the journal
+never sends anything itself. The stage empties the journal when it finishes (``clear``), and when the user asks for a new
 draft.
 
 An entry that cannot be read, belongs to another request or no longer validates is a miss (logged as
-``llm_answer_unreadable``), never an answer. Providers whose ``answer_identity()`` is None (replay,
+``llm_answer_unreadable``), never an answer; so is an entry that is a symbolic link, and a journal
+folder that is one is not used at all. Providers whose ``answer_identity()`` is None (replay,
 none) are not journalled. ``run_agent`` is passed through: the repair agent's tool calls change the
 project as they run, so they cannot be replayed from a journal.
 """
@@ -65,14 +68,22 @@ class AnswerJournal:
         return len(list(self.root.glob("*.json"))) if self.root.is_dir() else 0
 
     def wrap(self, llm: LLMClient) -> LLMClient:
-        if not self.enabled or llm.answer_identity() is None:
+        if not self.enabled:
             return llm
         return JournalledLLM(llm, self)
+
+    def _check_not_linked(self) -> None:
+        """The journal's folders must be real folders under the work directory: a symbolic link would
+        let clear() empty, and store() write into or chmod, a folder elsewhere."""
+        for d in (self.root.parent, self.root):
+            if d.is_symlink():
+                raise OSError(f"{d} is a symbolic link")
 
     def clear(self) -> bool:
         """Remove every answer. If one cannot be removed, the journal is not used again by this
         object (so nothing old is reused) and False is returned."""
         try:
+            self._check_not_linked()
             if self.root.is_dir():
                 for p in self.root.iterdir():
                     if p.is_dir() and not p.is_symlink():
@@ -87,6 +98,7 @@ class AnswerJournal:
         return True
 
     def _private_dirs(self) -> None:
+        self._check_not_linked()
         for d in (self.root.parent, self.root):
             d.mkdir(mode=0o700, exist_ok=True)
             os.chmod(d, 0o700)
@@ -95,9 +107,10 @@ class AnswerJournal:
         if not self.enabled:
             return None
         path = self.root / f"{digest}.json"
-        if not path.exists() and not path.is_symlink():
-            return None
         try:
+            self._check_not_linked()
+            if not path.exists() and not path.is_symlink():
+                return None
             if path.is_symlink():
                 raise ValueError("the entry is a symbolic link")
             entry = json.loads(path.read_text(encoding="utf-8"))
@@ -132,20 +145,21 @@ class JournalledLLM(LLMClient):
         self.journal = journal
         self.provider = inner.provider
         self.model = inner.model
-        identity = inner.answer_identity()
-        if identity is None:
-            raise ValueError(f"the {inner.provider} provider does not take part in the answer journal")
-        self._identity: dict[str, Any] = identity
 
     @property
     def available(self) -> bool:
         return self.inner.available
 
     def answer_identity(self) -> dict[str, Any] | None:
-        return self._identity
+        return self.inner.answer_identity()
 
     def structured(self, *, stage: str, key: str, system: str, prompt: str, output: type[T]) -> T:
-        digest = request_digest(self._identity, stage, key, system, prompt, output)
+        # asked per call: a server that could not say which model it serves (still loading) may be
+        # able to at the next call; until then nothing is reused or kept
+        identity = self.inner.answer_identity()
+        if identity is None:
+            return self.inner.structured(stage=stage, key=key, system=system, prompt=prompt, output=output)
+        digest = request_digest(identity, stage, key, system, prompt, output)
         answer = self.journal.lookup(digest, stage, key, output)
         if answer is not None:
             self.journal.workspace.audit(
