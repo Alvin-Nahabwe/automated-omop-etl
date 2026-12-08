@@ -20,8 +20,8 @@ When terms are mapped (``vocab.mapper``), the memory is used in two ways:
 * **retrieval**: for the terms the model maps, the concepts reviewers chose for the most similar
   remembered terms (in any source vocabulary; a line from another one is marked as such) are added
   to the candidates, and listed in the prompt as reviewed examples. A model answer that picks a
-  concept only the memory offered is UNCHECKED, like a reuse, unless ``mapping.memory_auto_approve``
-  is true.
+  concept the memory offered is UNCHECKED, like a reuse, unless the term's own search scores that
+  concept at ``LEXICAL_MIN_SCORE`` or more, or ``mapping.memory_auto_approve`` is true.
 
 A description without a word of three or more letters ("1", "M", "2b") is never reused or
 retrieved: such local codes mean different things in different sources.

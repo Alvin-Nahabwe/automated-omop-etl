@@ -404,8 +404,11 @@ Set `mapping.memory_auto_approve: true` to approve them automatically as before.
 approved in a project's `decisions.json` stay approved; the change applies when terms are mapped
 again. A term whose only remembered match is in another vocabulary no longer takes that concept:
 if it was seen at least `privacy.min_cell_count` times it goes to the model, with the remembered
-concept offered as a candidate (and an answer that picks only that concept is UNCHECKED); below
-`min_cell_count` it is suppressed (concept 0, manual review) until someone maps it. With
+concept offered as a candidate; below `min_cell_count` it is suppressed (concept 0, manual review)
+until someone maps it. For every term the model maps, an answer that picks a concept the memory
+offered (from any vocabulary, including a similar term in the same one) is now UNCHECKED unless the
+term's own search scores that concept at 0.85 or more; before, such an answer was approved at
+`mapping.auto_approve_confidence`. `mapping.memory_auto_approve: true` restores that. With
 `mapping.use_unchecked_in_etl: false`, newly reused mappings are not loaded until a reviewer
 approves them. On `--remap` the mappings reused from the memory, including the project's own earlier approvals,
 come back UNCHECKED, so the mapping stage needs approving again (the approval digest covers each mapping's status).
