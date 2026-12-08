@@ -14,7 +14,7 @@ engine correctness, security posture and release readiness. No code was changed.
 | Conversation recording | 25 min 16 s, transcribed twice (a small model for all of it, a larger model for 20:30 to the end) | the supplied text transcript starts at about 2:49 and misses the opening |
 | Independent reviews (fresh agents that did not write the code) | security posture; engine and architecture; design (heuristic review) | each finding re-checked here before it was used; see each section |
 | Prior art and law | web search | Perseus, Broadsea; Kenya DPA and Uganda DPPA cross-border rules. Not legal advice. |
-| An independent attack on this document's structure | requirements regenerated from the transcripts, capabilities regenerated from the CLI and config, 12 claims re-checked | 9 of 12 claims held; corrections and omissions folded in |
+| An independent attack on this document's structure | requirements regenerated from the transcripts, capabilities regenerated from the CLI and config, 12 claims re-checked | 8 of 12 claims held as stated, 2 held with a correction, 2 did not (a row count and what the mapper sees); all corrections and omissions folded in |
 | **Not checked** | | No run against Claude live (the demo uses recorded answers) and no real Athena vocabulary (the demo's has 78 concepts). So "the engine works" is shown on synthetic inputs; how well it designs and maps real data is unmeasured (F-11, B-10). ATLAS was not run. |
 
 Findings marked **[ran]** were reproduced by running something; **[read]** come from reading code
@@ -84,8 +84,7 @@ The practitioner's answer to "what's hardest" is about the **core**: mapping and
 and correctness against the conventions. That is one practitioner's view, not a survey, but it is
 the only user evidence available, and it points somewhere different from the shell.
 
-A second tension: the owner is new to OMOP (in the conversation they asked whether it is a website
-you upload to, and where it is hosted). The vision imagines a user who wants everything in one
+A second tension: the vision imagines a user who wants everything in one
 browser tab; the practitioner describes a user who already lives in pgAdmin and the OHDSI tools.
 Who the first user is decides which of the two the product serves first (section 11).
 
@@ -113,8 +112,7 @@ These are hypotheses to test with the first pilot. Only the first rests on the c
 - *The OHDSI desktop tools* are free, standard and trusted, but disconnected: the scan report, the
   mapping document, the Usagi CSV and the SQL are separate files, with no shared history and no
   automation.
-- *Perseus* (an OHDSI web tool bundling WhiteRabbit, Rabbit-in-a-Hat and Usagi; moved into the
-  OHDSI GitHub organisation in 2022) is the closest prior art to "one web app". Its current
+- *Perseus* (an OHDSI web tool bundling WhiteRabbit, Rabbit-in-a-Hat and Usagi) is the closest prior art to "one web app". Its current
   maintenance status was not confirmed by this audit. It documents and maps but does not automate
   the design or the build, and it does not end in ATLAS. Anyone pitching this product will be
   asked "why not Perseus?", so that answer needs checking first.
@@ -210,7 +208,7 @@ token; a replayed cookie after sign-out is refused; 7 open-redirect candidates s
 `|safe` in any template; project and job ids cannot escape their folders; zip-slip refused (3
 shapes); `redact_error` leaked nothing over 30 real PostgreSQL errors; across all 19 recorded LLM
 calls of the demo (320,874 characters), 0 of 1,518 identifier values and 0 of 19,808 rare text
-values appear. Pattern scan of all 51 commits: no committed secrets (one deliberate test fixture).
+values appear. Pattern scan of all 50 commits up to `ec070d6`: no real secrets; the only hits are fake values in test fixtures (`tests/test_core.py`, `tests/test_quality.py`, `tests/test_web.py`).
 
 **For the vision, the access model is the hard part.** Global roles, one database role for every
 project and a server-assigned config are acceptable for one trusted team. Per-project invitations,
@@ -307,10 +305,14 @@ one of three settings, and the install should ask rather than default: values se
 default), structure only (`send_values_to_llm: false`: names, types and counts, no values), or no
 LLM (`llm.provider: none`: a hand-written design and lexical mapping, `designer.py:505-510`).
 Structure only has a cost the name hides: a local code's text is a source value, so with
-`send_values_to_llm: false` the mapper never calls Claude (`vocab/mapper.py:936`). Every code that
-is not an exact match gets the best lexical candidate, marked unchecked, and a person reviews it.
-The design step still runs, and so does the repair agent, limited to concept-id columns
-(`quality/repair.py:643-647`).
+`send_values_to_llm: false` the mapper never calls Claude (`vocab/mapper.py:936`). Exact matches are still
+approved by the machine (F-1); every other code gets the best lexical candidate marked unchecked,
+or no concept and a note to map it by hand when no candidate scores high enough
+(`vocab/mapper.py:833-843`). Because `use_unchecked_in_etl` defaults to true, those unchecked
+guesses load into the CDM once the mapping gate is approved, unless a person has reviewed them.
+The design step still runs. The repair agent still runs but can group only by concept-id columns
+(`quality/repair.py:643-647`). In short, structure only switches off the AI mapping that bottom
+line 1 counts as the main asset, and B-1a, B-10 and B-1 improve nothing while it is off.
 
 **No-regret moves (good under A, B and C):** per-project membership and roles; project creation
 and source connection in the browser; data-dictionary input to design and mapping; per-run
@@ -397,16 +399,25 @@ never as a side effect of inviting someone to a project.
 - **F-16 Gate defaults that let wrong data through.** `fkDomain` (a record in the wrong domain's
   table) and `standardConceptRecordCompleteness` (events without a standard concept) do not block
   the default gate, so a CDM full of unmapped events can pass. `quality.blocking_checks` already
-  exists (`config.py:159-164`): add both to its default. Separately, `use_unchecked_in_etl`
-  defaults to true (`config.py:151`), so mappings no person has seen load into the CDM. Keep that
-  default only if F-1 makes the count of unseen mappings impossible to miss. This is the
+  exists (`config.py:159-164`) and accepts a check key prefix as well as a check name. Add
+  the keys of the main event concept fields (for example
+  `standardConceptRecordCompleteness.condition_occurrence.condition_concept_id`, and the same for
+  drug, measurement, procedure and observation, plus the `fkDomain` keys of those fields that have
+  one; observation has none), not the bare
+  check names: a bare name would also block on `measurement.unit_concept_id`,
+  `condition_status_concept_id` and the visit's admitted-from and discharged-to fields, all at a
+  5% threshold, and unmapped units are common in clinic data. The checks catch a missing or
+  misplaced concept; they cannot catch a wrong concept that is standard and in the right domain. Separately, `use_unchecked_in_etl`
+  defaults to true (`config.py:151`), so mappings no person has seen load into the CDM. Whether to keep
+  that default is the owner's choice; this audit's view is that it is safe only once F-1 makes the
+  count of unseen mappings impossible to miss. This is the
   practitioner's R10 ask, and it is a default plus tests, not a UI build. The demo passes both
   checks today (22 `fkDomain` and 21 `standardConceptRecordCompleteness` results, none failing,
   in its `dq_results.json`), so the demo would still pass. It changes the outcome of the gate at
   existing installs whose data fails either check, so it needs an upgrade note.
 - **F-17 Debt to pay down when the code is next touched** (engine audit): SQL is read two ways, a
-  lexer in `etl/tolerant.py` and regular expressions in `sqlguard.py`, `design/validate.py`,
-  `etl/routing.py` and `quality/repair.py`, which can disagree (F-7 is one case); 21 broad
+  lexer in `etl/tolerant.py` and regular expressions in several other modules, which can
+  disagree; 21 broad
   `except` sites, of which F-6 and F-8 fail open; the Pydantic models are both the on-disk
   `etl_spec.yaml` schema and the LLM's instructions (`models.py:7`), so rewording a field
   description changes the model's behaviour and the file format together.
@@ -435,8 +446,8 @@ so needs a migration and an upgrade note.
 
 *First, the practitioner's asks. No change to the access model; they make the current product
 better for the user who exists today.*
-- **B-1a Give the mapper the context it already has (R9), S.** Pass each code's column, the
-  column's annotation and the designer's rationale into the mapping prompt; the description slot
+- **B-1a Give the mapper the context it already has (R9), S.** Pass each code's columns (one
+  code can occur in several, `vocab/mapper.py:307-313`), each column's annotation and the designer's rationale into the mapping prompt; the description slot
   exists and is never filled.
 - **B-10 A mapping-quality harness, M.** A gold set of local codes with agreed concepts (the
   demo's, plus one real de-identified codebook), scored whenever the mapper or its prompts change.
@@ -445,33 +456,39 @@ better for the user who exists today.*
   codebook (variable, description, value codes and labels) feeds the profile interpretation, the
   design prompt and the mapper's search (a coded value's label is a far better search term than
   the code). The privacy review must show it, because it adds to what is sent to Claude.
-- **B-11 Bring and take existing mappings, S to M.** Import and export Usagi CSVs and
+- **B-11 Bring and take existing mappings, S to M, format change (mapping decisions gain an origin).** Import and export Usagi CSVs and
   `source_to_concept_map`, so a site that has already mapped codes keeps that work. Nothing
   imports them today.
-- **B-5 Results and ATLAS (R11), M.** The R route already runs Achilles and creates the results
+- **B-5 Results and ATLAS (R11), M, format change (results and WebAPI tables in each site's database).** The R route already runs Achilles and creates the results
   schema (`quality.use_r_dqd`). Remaining: make it the bundle's default or provide a non-R path,
   create the WebAPI results tables, register the source in an existing ATLAS or a bundled
   Broadsea one, and correct the report's instruction (F-3).
 - **B-7 Show the convention step (R10), S.** After F-16, show what the build moved, defaulted and
   dropped as its own review step before data quality.
 
-*Then the platform, after the section 8 decision and after F-7 and F-13 are fixed.*
+*Then the platform, after F-7 and F-13 are fixed. These are no-regret under every option in section 8; the answer to question 1 decides which source options B-2 offers.*
 - **B-3 Per-project membership (R6), L, format change (`users.json`, the role model).** Owner,
   editor, reviewer and viewer per project, and capabilities checked on every project route, backed
   by a test that lists the routes from disk and fails when one has no project check. Per-project
-  database roles come with it. This comes before B-2: with global roles, every viewer would see
-  every uploaded file.
+  database roles come with it. This comes before B-2. No route serves source files, but with
+  global roles every viewer already sees what is derived from every project's data: exact counts
+  for every term, including those below the small-cell threshold (`mappings.html.j2:72-73`), and
+  row values in error details (F-13). Uploads would add every new project's data to that, and they
+  put prompt content in the uploader's hands (section 6).
 - **B-2 Projects in the browser (R1, R2, R3), L, format change (`omop_agent.yaml` becomes
   server-owned).** Create a project from a short form; choose a source: upload files to this
   server, or a database connection. Get or point to the vocabulary, including Athena's licence and
-  e-mailed link. Ask each setting at the step that needs it. The server, not the user, chooses
-  paths, schemas and the database role (section 6).
+  e-mailed link. Ask each setting at the step that needs it. This audit proposes that the server,
+  not the user, choose paths, schemas and the database role (section 6). That makes
+  `omop_agent.yaml` server-owned, which every install keeps, so Phase 2 should settle it as its
+  own design decision with the owner.
 - **B-4 Run history (R5), M, format change (`work/` layout).** Keep each run's spec, mappings,
   data-quality results and report under a run id; a timeline per project; compare two runs;
   restore an earlier spec or set of mapping decisions (also fixes F-9).
-- **B-6 Edit the design in the browser (R4), M to L.** At least field-level overrides with
+- **B-6 See and edit every stage in the browser (R4), M to L.** A page for the profile and one
+  for the vocabulary evaluation, which have none today; field-level overrides of the design, with
   validation; the YAML stays for power users.
-- **B-8 Share non-identifying artifacts (R6, R7, R11), M.** A read-only view, by invitation or
+- **B-8 Share non-identifying artifacts (R6, R7, R11), M, format change (invitations and share links in the web data directory).** A read-only view, by invitation or
   public, of definitions, mappings, data-quality and Achilles summaries; the shareable report
   already does part of this.
 
@@ -489,18 +506,18 @@ it was run or read during this audit; anything else says what it rests on.
 | UX & content | Core flows end to end | **Partial** | The pipeline runs end to end in the browser once a project exists (demo driven live at three roles). Creating a project, providing source data and loading the vocabulary need a shell on the server. |
 | | Empty / loading / error states | **Partial** | 404 and wrong-password states are clear. The empty project list tells a browser user to run a command on the server; the run page shows no pending state on submit and refreshes the whole page every 4 s (section 7). |
 | | Responsive layout | **Partial** | Checked at 1440x900 and 390x844 on 8 pages: usable, but at 390 px the projects table hides its two status columns and log lines are cut (section 7). |
-| | No placeholder text, broken links or slop | **Fails one** | The report's last step names a results schema (`demo_results`) that no run creates. Otherwise the copy is plain and honest: the web app states what each role may do, and README "Limitations and roadmap" (972 words) lists real limits, including a residual privacy risk in the repair agent. That list is written for engineers, so an owner cannot tell which items matter to them. |
+| | No placeholder text, broken links or slop | **Fails one** | The report's last step names a results schema (`demo_results`) that no run creates. Otherwise the copy is plain and honest: the web app states what each role may do, and README "Limitations and roadmap" (about 970 words) lists real limits, including a residual privacy risk in the repair agent. That list is written for engineers, so an owner cannot tell which items matter to them. |
 | Infrastructure & ops | Production vs staging separation | **Missing** | One compose file, one environment; nothing describes staging. |
 | | Secrets handled safely | **Present** | `.env` holds secrets; compose refuses to start without the passwords (`${POSTGRES_PASSWORD:?...}` in `deploy/compose.yaml`). |
 | | Automated backups, tested restore | **Missing** | `docs/deploy.md` "Backups" gives two manual commands; no schedule, no restore procedure, no restore test. |
 | | HTTPS / domain routing | **Documented, not verified** | `docs/deploy.md` "HTTPS": the app binds to 127.0.0.1 and a reverse proxy terminates TLS. Not exercised in this audit. |
 | | Rollback plan | **Missing** | Updating is `git pull` plus rebuild; no tags (`git tag` is empty; version is fixed at `0.1.0`), so there is nothing to pin or roll back to. |
-| Security & compliance | No secrets in repo or client bundle | **Present** | Pattern scan of all 51 commits: none (one deliberate test fixture); no `.env`, key or certificate files tracked. Pattern-based, so not exhaustive. |
+| Security & compliance | No secrets in repo or client bundle | **Present** | Pattern scan of all 50 commits up to `ec070d6`: no real secrets; the only hits are fake values in test fixtures (`tests/test_core.py`, `tests/test_quality.py`, `tests/test_web.py`). No `.env`, key or certificate files tracked. Pattern-based, so not exhaustive. |
 | | Rate limiting on auth | **Present, with a defect** | Per-pair, per-account and per-IP limits (`web/security.py:68`). One of these limits can be turned against legitimate users (F-13); the per-IP limit depends on the proxy overwriting the forwarded address (section 6). |
 | | Privacy notice / legal pages | **Missing** | No privacy notice or terms page in the app; needed once people outside the data team sign in. |
 | Observability & support | Error / crash tracking | **Missing** | No error-tracking or metrics library in the code or `pyproject.toml` (grep for sentry, prometheus, opentelemetry, metrics: no hits). Errors live in each run's log and `audit.jsonl`. |
 | | Uptime monitoring | **Partial** | `/healthz` exists; nothing watches it. |
-| | Product analytics | **Missing, and keep it that way for now** | On a self-hosted health-data server, the audit trail already records who approved what. Usage analytics would need its own privacy review first. |
+| | Product analytics | **Missing; recommended to stay out for now** | On a self-hosted health-data server, the audit trail already records who approved what. Usage analytics would need its own privacy review first. |
 | | Transactional e-mail | **Not applicable yet** | No invites or password resets exist. They become required the moment per-project invitations do (R6). |
 | | Feedback / support path | **Missing** | No in-app way to report a problem. |
 
@@ -515,9 +532,10 @@ Each has a default, so "use your defaults" is a complete answer.
    on each institution's own server (option A), with a hub for aggregates later (C), or hosted by
    us (B). (b) The LLM: values seen five or more times sent to Claude (today's default), structure
    only, or no LLM (section 8). *Default if unanswered:* A, and structure only until a site's data
-   protection officer approves sending values. That default costs mapping quality: without
-   values, Claude maps nothing and every non-exact code goes to a person as an unchecked lexical
-   suggestion.
+   protection officer approves sending values. That default has a real cost: it switches off AI
+   mapping, the part of the engine this audit rates most valuable. Every code that is not an exact
+   match becomes an unchecked lexical guess, and those load into the CDM unless a person reviews
+   them. If sending values is likely to be approved, choose values sent from the start.
 2. **What may an invited collaborator see?** The owner asked that invitees see the source data;
    the practitioner described a joint ATLAS that holds every site's CDM. Options: (a) definitions,
    mappings and aggregate results only; (b) also the CDM, through an explicit, recorded export to a
