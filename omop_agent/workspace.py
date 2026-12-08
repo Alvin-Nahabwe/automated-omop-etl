@@ -9,6 +9,7 @@ edited by a human, re-run, and traced afterwards::
       profile.json/.md      stage 1  - source scan (aggregates only)
       annotations.json      stage 1b - LLM interpretation of the scan
       etl_spec.yaml/.md     stage 2  - ETL design (human-editable)
+      llm_answers/design/   stage 2  - answers of a design that has not finished (lets a rerun resume)
       mappings/*.csv        stage 3  - vocabulary mapping review files
       sql/*.sql             stage 4  - generated ETL SQL
       etl_run.json          stage 4  - load results
@@ -80,6 +81,13 @@ class Workspace:
     @property
     def llm_calls_dir(self) -> Path:
         return self.root / "llm_calls"
+
+    @property
+    def llm_answers_dir(self) -> Path:
+        """Per stage, the model's answers to a stage that has not finished, so a rerun resumes from
+        them (omop_agent/llm/resume.py); a stage's folder is emptied when the stage finishes or the
+        user asks for a new draft."""
+        return self.root / "llm_answers"
 
     @property
     def sql_dir(self) -> Path:

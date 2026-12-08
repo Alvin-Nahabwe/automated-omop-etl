@@ -162,6 +162,15 @@ class LLMConfig(_Base):
     timeout_seconds: float = Field(
         3600, description="openai_compatible: how long one request may take (CPU inference is slow)."
     )
+    http_retries: int = Field(
+        3,
+        ge=0,
+        le=10,
+        description="How many times one request is sent again after a transient failure: the connection "
+        "failed or dropped, or the server answered 429, 502, 503 (e.g. 'Loading model') or 504. Waits 5, "
+        "10, 20 ... seconds in between (or the server's Retry-After, at most 60). Never after 400, 401, "
+        "403, 500 or a read timeout. anthropic: the SDK's max_retries.",
+    )
     structured_retries: int = Field(
         2,
         description="openai_compatible: how many times an answer that does not validate is sent back "

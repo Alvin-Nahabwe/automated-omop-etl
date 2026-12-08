@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
+import math
 import os
 import re
 import time
@@ -38,6 +40,29 @@ from ..config import LLMConfig
 from ..workspace import Workspace
 from .base import AgentResult, AgentTool, LLMClient, LLMError, LLMUnavailable, T
 from .replay import save_recording
+
+log = logging.getLogger(__name__)
+
+# Transient failures, worth sending the same request again (llm.http_retries times): the server is
+# loading the model or restarting (a killed server drops the connection, then refuses it), or a
+# gateway in front of it is. Not a read timeout: the server took the request and worked on it for
+# llm.timeout_seconds, so the same request would take as long again. Not 500: an internal error
+# that we assume (not checked against each server's source) comes from the request itself, which a
+# repeat does not change; a server that crashes drops the connection instead. Not 400/401/403/404.
+_TRANSIENT = (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ConnectTimeout, httpx.PoolTimeout)
+RETRY_STATUS = frozenset({429, 502, 503, 504})
+BACKOFF_FIRST_SECONDS = 5.0
+BACKOFF_MAX_SECONDS = 60.0
+
+
+def _retry_after(r: httpx.Response) -> float | None:
+    """The server's Retry-After in seconds, when it gives a number (an HTTP date is ignored)."""
+    try:
+        seconds = float(r.headers["retry-after"])
+    except (KeyError, ValueError):
+        return None
+    return seconds if math.isfinite(seconds) else None
+
 
 _THINK = re.compile(r"<think>.*?</think>", re.S | re.I)
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.S)
@@ -113,6 +138,7 @@ class OpenAICompatibleLLM(LLMClient):
             trust_env=not endpoint_is_private(self.base_url),
         )
         self.record_dir: Path | None = cfg.record_dir
+        self._sleep = time.sleep
 
     # ---- HTTP ----------------------------------------------------------------------------
     def _post(self, payload: dict[str, Any], stage: str, key: str) -> dict[str, Any]:
@@ -122,17 +148,21 @@ class OpenAICompatibleLLM(LLMClient):
         if self.cfg.reasoning_effort:
             body.setdefault("reasoning_effort", self.cfg.reasoning_effort)
         url = f"{self.base_url}/chat/completions"
-        try:
-            r = self.client.post(url, json=body)
-        except httpx.ConnectError as e:
-            raise LLMUnavailable(
-                f"cannot reach the model server at {self.base_url} ({e}). Start it (e.g. llama-server "
-                "--jinja ...) or set llm.base_url."
-            ) from e
-        except httpx.TimeoutException as e:
-            raise LLMError(f"{stage}/{key}: the model server did not answer within llm.timeout_seconds ({e})") from e
-        except httpx.HTTPError as e:
-            raise LLMError(f"{stage}/{key}: {type(e).__name__}: {e}") from e
+        retries = self.cfg.http_retries
+        for attempt in range(retries + 1):
+            try:
+                r = self.client.post(url, json=body)
+            except _TRANSIENT as e:
+                if attempt < retries:
+                    self._wait_before_retry(stage, key, attempt + 1, type(e).__name__, None)
+                    continue
+                raise self._transport_error(e, stage, key) from e
+            except httpx.HTTPError as e:
+                raise self._transport_error(e, stage, key) from e
+            if r.status_code in RETRY_STATUS and attempt < retries:
+                self._wait_before_retry(stage, key, attempt + 1, f"HTTP {r.status_code}", _retry_after(r))
+                continue
+            break
         if r.status_code in (401, 403):
             raise LLMUnavailable(f"the model server at {self.base_url} refused the credentials (HTTP {r.status_code})")
         if r.status_code >= 400:
@@ -143,6 +173,34 @@ class OpenAICompatibleLLM(LLMClient):
         except (ValueError, KeyError, IndexError, TypeError) as e:
             raise LLMError(f"{stage}/{key}: unexpected response from the model server: {r.text[:500]}") from e
         return data
+
+    def answer_identity(self) -> dict[str, Any] | None:
+        c = self.cfg
+        return {
+            "provider": self.provider, "model": c.model, "base_url": self.base_url, "temperature": c.temperature,
+            "reasoning_effort": c.reasoning_effort, "structured_output": c.structured_output,
+            "extra_body": c.extra_body, "max_tokens": c.max_tokens,
+        }
+
+    def _transport_error(self, e: httpx.HTTPError, stage: str, key: str) -> LLMError | LLMUnavailable:
+        if isinstance(e, httpx.ConnectError):
+            return LLMUnavailable(
+                f"cannot reach the model server at {self.base_url} ({e}). Start it (e.g. llama-server "
+                "--jinja ...) or set llm.base_url."
+            )
+        if isinstance(e, httpx.TimeoutException):
+            return LLMError(f"{stage}/{key}: the model server did not answer within llm.timeout_seconds ({e})")
+        return LLMError(f"{stage}/{key}: {type(e).__name__}: {e}")
+
+    def _wait_before_retry(self, stage: str, key: str, attempt: int, reason: str, retry_after: float | None) -> None:
+        """Wait before sending the same request to the same endpoint again (logged in the audit trail)."""
+        wait = BACKOFF_FIRST_SECONDS * 2 ** (attempt - 1) if retry_after is None else retry_after
+        wait = min(max(wait, 0.0), BACKOFF_MAX_SECONDS)
+        log.warning("%s/%s: %s from the model server; retry %d of %d in %.0f s",
+                    stage, key, reason, attempt, self.cfg.http_retries, wait)
+        if self.workspace is not None:
+            self.workspace.audit("llm_http_retry", stage=stage, key=key, attempt=attempt, reason=reason, wait_seconds=wait)
+        self._sleep(wait)
 
     def _response_format(self, output: type[pydantic.BaseModel]) -> dict[str, Any] | None:
         mode = self.cfg.structured_output

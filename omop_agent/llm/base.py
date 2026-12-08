@@ -71,6 +71,12 @@ class LLMClient(ABC):
     def available(self) -> bool:
         return True
 
+    def answer_identity(self) -> dict[str, Any] | None:
+        """What, besides the request itself, decides this client's answers: provider, model, endpoint
+        and sampling settings (never a credential). None: answers are not kept for a resumed stage
+        (omop_agent/llm/resume.py), as for recorded answers and no model."""
+        return None
+
     @abstractmethod
     def structured(self, *, stage: str, key: str, system: str, prompt: str, output: type[T]) -> T: ...
 

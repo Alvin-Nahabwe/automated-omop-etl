@@ -128,6 +128,60 @@ def test_rerun_keeps_edited_spec_and_redesign_backs_it_up(demo_project):
 
 
 @pytest.mark.postgres
+def test_a_failed_design_resumes_and_a_redesign_starts_over(demo_project, monkeypatch):
+    """The model server dies during the design: a plain rerun resumes from the answers already
+    obtained; --redesign (even one that stops before the design stage) discards them."""
+    from omop_agent.llm import LLMError, ReplayLLM
+
+    class Flaky(ReplayLLM):
+        def __init__(self, replay_dir, ws, fail_on=()):
+            super().__init__(replay_dir, ws)
+            self.fail_on, self.asked = set(fail_on), []
+
+        def answer_identity(self):
+            return {"provider": "flaky", "model": "test"}
+
+        def structured(self, *, stage, key, system, prompt, output):
+            if stage == "design":
+                self.asked.append(key)
+            if key in self.fail_on:
+                self.fail_on.discard(key)
+                raise LLMError(f"{stage}/{key}: RemoteProtocolError: Server disconnected without sending a response")
+            return super().structured(stage=stage, key=key, system=system, prompt=prompt, output=output)
+
+    cfg = load_config(demo_project)
+    Pipeline(cfg, log=lambda m: None).run_all()
+    answers = cfg.workdir / "llm_answers" / "design"
+
+    lines: list[str] = []
+    p = Pipeline(cfg, log=lines.append)
+    p.llm = Flaky(cfg.llm.replay_dir, p.ws, fail_on={"table:measurement"})
+    with pytest.raises(LLMError):
+        p.run_all(redesign=True)
+    assert p.llm.asked[-1] == "table:measurement" and len(list(answers.glob("*.json"))) == len(p.llm.asked) - 1
+    assert any("`omop-agent run` (or `omop-agent design`) resumes" in line for line in lines)
+
+    p = Pipeline(cfg, log=lambda m: None)
+    p.llm = Flaky(cfg.llm.replay_dir, p.ws)
+    assert p.run_all().passed  # continues the redesign that failed
+    assert p.llm.asked[0] == "table:measurement" and "plan" not in p.llm.asked
+    assert not list(answers.glob("*.json")) and not p.ws.pending_json.exists()
+
+    # answers left by an unfinished draft, then a redesign that stops at the privacy review
+    p = Pipeline(cfg, log=lambda m: None)
+    p.llm = Flaky(cfg.llm.replay_dir, p.ws, fail_on={"table:death"})
+    with pytest.raises(LLMError):
+        p.run_all(redesign=True)
+    assert list(answers.glob("*.json"))
+    import omop_agent.privacy_review as privacy_review
+
+    monkeypatch.setattr(privacy_review, "sends_to_llm", lambda c: True)  # as if the project used Claude
+    with pytest.raises(PipelineStopped) as stopped:
+        Pipeline(cfg, approver=lambda stage, msg, paths: stage != "privacy", log=lambda m: None).run_all(redesign=True)
+    assert stopped.value.stage == "privacy" and not list(answers.glob("*.json"))
+
+
+@pytest.mark.postgres
 def test_review_gate_stops(demo_project):
     cfg = load_config(demo_project)
     p = Pipeline(cfg, approver=lambda stage, msg, paths: stage != "design", log=lambda m: None)
