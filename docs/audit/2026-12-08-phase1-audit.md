@@ -200,7 +200,7 @@ directly.
 | Severity | Count | Kind |
 |---|---|---|
 | High (needs adversarial or prompt-injected model output) | 1 | Model-written SQL can read outside the project's own schemas, and a repaired spec runs without a fresh design approval. The database role that should contain it is off by default (F-7). |
-| Medium | 2 | Row-level values from database error details can reach the viewer role through logs, the audit page and the full report. An unauthenticated person can lock any account out of signing in. |
+| Medium | 2 | Row-level values from database error details can reach the viewer role through logs, the audit page and the full report. A sign-in protection can be turned against legitimate users. |
 | Low | 5 | Redaction in the shareable report goes by key name, not by where a string came from; a forwarded-address setting that lets clients choose their own address unless the proxy overwrites it (the documented nginx config does); text extremes not re-checked when the small-cell threshold rises; the vocabulary download accepts any URL scheme with no size limit; cookies not `Secure` by default. |
 | Info | 4 | Defence-in-depth notes (the design-revision prompt, the worker's access to the web key file, small-cell bounds, the custom-SQL path). |
 
@@ -297,7 +297,7 @@ of keeping patient-level data on each institution's own server (options A and C)
   collaborator needs, and "public project" becomes a feature instead of a liability.
 
 **The second egress: the LLM.** Option A keeps the database on site, but the default
-configuration still sends data off site to Claude, which Anthropic hosts in the US. With
+configuration still sends data off site to Claude, a service hosted outside Kenya and Uganda. With
 `privacy.send_values_to_llm: true` and `min_cell_count: 5` (`config.py:131-132`), any source value
 seen five or more times can go into a design or mapping prompt: free-text diagnoses, drug names,
 village names if they sit in a coded column. The privacy review shows what will be sent and the
@@ -306,6 +306,11 @@ laws as option B, at a smaller scale. B-1 adds codebooks to what is sent. Each s
 one of three settings, and the install should ask rather than default: values sent (today's
 default), structure only (`send_values_to_llm: false`: names, types and counts, no values), or no
 LLM (`llm.provider: none`: a hand-written design and lexical mapping, `designer.py:505-510`).
+Structure only has a cost the name hides: a local code's text is a source value, so with
+`send_values_to_llm: false` the mapper never calls Claude (`vocab/mapper.py:936`). Every code that
+is not an exact match gets the best lexical candidate, marked unchecked, and a person reviews it.
+The design step still runs, and so does the repair agent, limited to concept-id columns
+(`quality/repair.py:643-647`).
 
 **No-regret moves (good under A, B and C):** per-project membership and roles; project creation
 and source connection in the browser; data-dictionary input to design and mapping; per-run
@@ -382,26 +387,29 @@ never as a side effect of inviting someone to a project.
 - **F-12 Defaults that waste or contend:** each project loads its own copy of the vocabulary unless
   configured otherwise (`cli.py:153`); nothing caps concurrent runs across projects (`web/jobs.py:150`).
 - **F-13 Security, medium (section 6):** row values in database error details reach viewers;
-  any account can be locked out without signing in. Both before the first pilot.
+  a sign-in protection can be turned against legitimate users. Both before the first pilot.
 - **F-14 The approval moment** (section 7): move the gate approval below the list, make "use the N
   unchecked mappings as proposed" an explicit named choice, add "approve and next", and allow an
   audited withdrawal of an approval.
+- **F-15 Status language:** one name per state, amber (not green) for "passed but not fully
+  reviewed", neutral for "running", and a role-aware "waiting for: ... → act now" line on the
+  overview.
 - **F-16 Gate defaults that let wrong data through.** `fkDomain` (a record in the wrong domain's
   table) and `standardConceptRecordCompleteness` (events without a standard concept) do not block
   the default gate, so a CDM full of unmapped events can pass. `quality.blocking_checks` already
   exists (`config.py:159-164`): add both to its default. Separately, `use_unchecked_in_etl`
   defaults to true (`config.py:151`), so mappings no person has seen load into the CDM. Keep that
   default only if F-1 makes the count of unseen mappings impossible to miss. This is the
-  practitioner's R10 ask, and it is a default plus tests, not a UI build.
+  practitioner's R10 ask, and it is a default plus tests, not a UI build. The demo passes both
+  checks today (22 `fkDomain` and 21 `standardConceptRecordCompleteness` results, none failing,
+  in its `dq_results.json`), so the demo would still pass. It changes the outcome of the gate at
+  existing installs whose data fails either check, so it needs an upgrade note.
 - **F-17 Debt to pay down when the code is next touched** (engine audit): SQL is read two ways, a
   lexer in `etl/tolerant.py` and regular expressions in `sqlguard.py`, `design/validate.py`,
   `etl/routing.py` and `quality/repair.py`, which can disagree (F-7 is one case); 21 broad
   `except` sites, of which F-6 and F-8 fail open; the Pydantic models are both the on-disk
   `etl_spec.yaml` schema and the LLM's instructions (`models.py:7`), so rewording a field
   description changes the model's behaviour and the file format together.
-- **F-15 Status language:** one name per state, amber (not green) for "passed but not fully
-  reviewed", neutral for "running", and a role-aware "waiting for: ... → act now" line on the
-  overview.
 
 **Cut**
 - **A home-made ATLAS or cohort viewer.** Integrate ATLAS (OHDSI Broadsea) instead of rebuilding it.
@@ -488,7 +496,7 @@ it was run or read during this audit; anything else says what it rests on.
 | | HTTPS / domain routing | **Documented, not verified** | `docs/deploy.md` "HTTPS": the app binds to 127.0.0.1 and a reverse proxy terminates TLS. Not exercised in this audit. |
 | | Rollback plan | **Missing** | Updating is `git pull` plus rebuild; no tags (`git tag` is empty; version is fixed at `0.1.0`), so there is nothing to pin or roll back to. |
 | Security & compliance | No secrets in repo or client bundle | **Present** | Pattern scan of all 51 commits: none (one deliberate test fixture); no `.env`, key or certificate files tracked. Pattern-based, so not exhaustive. |
-| | Rate limiting on auth | **Present, with a defect** | Per-pair, per-account and per-IP limits (`web/security.py:68`). The per-account limit can be used to lock an owner out (F-13); the per-IP limit depends on the proxy overwriting the forwarded address (section 6). |
+| | Rate limiting on auth | **Present, with a defect** | Per-pair, per-account and per-IP limits (`web/security.py:68`). One of these limits can be turned against legitimate users (F-13); the per-IP limit depends on the proxy overwriting the forwarded address (section 6). |
 | | Privacy notice / legal pages | **Missing** | No privacy notice or terms page in the app; needed once people outside the data team sign in. |
 | Observability & support | Error / crash tracking | **Missing** | No error-tracking or metrics library in the code or `pyproject.toml` (grep for sentry, prometheus, opentelemetry, metrics: no hits). Errors live in each run's log and `audit.jsonl`. |
 | | Uptime monitoring | **Partial** | `/healthz` exists; nothing watches it. |
@@ -507,7 +515,9 @@ Each has a default, so "use your defaults" is a complete answer.
    on each institution's own server (option A), with a hub for aggregates later (C), or hosted by
    us (B). (b) The LLM: values seen five or more times sent to Claude (today's default), structure
    only, or no LLM (section 8). *Default if unanswered:* A, and structure only until a site's data
-   protection officer approves sending values.
+   protection officer approves sending values. That default costs mapping quality: without
+   values, Claude maps nothing and every non-exact code goes to a person as an unchecked lexical
+   suggestion.
 2. **What may an invited collaborator see?** The owner asked that invitees see the source data;
    the practitioner described a joint ATLAS that holds every site's CDM. Options: (a) definitions,
    mappings and aggregate results only; (b) also the CDM, through an explicit, recorded export to a
