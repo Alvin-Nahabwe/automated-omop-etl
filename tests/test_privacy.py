@@ -264,8 +264,8 @@ def test_privacy_gate_stops_until_on_premises_is_declared(tmp_path):
     (lambda p: _openai_cfg(p, base_url="http://127.0.0.1:8080/v1", on_premises=True), True),
     (lambda p: _project(p, provider="replay"), False),
     (lambda p: _project(p, provider="none"), False),
-])
-def test_a_declared_server_still_needs_a_profiled_source(tmp_path, make, asks):
+], ids=["anthropic", "openai-unset", "openai-off-premises", "openai-on-premises", "replay", "none"])
+def test_every_model_provider_needs_a_profiled_source(tmp_path, make, asks):
     """The on-premises declaration lifts the privacy review, not the profile: the columns that
     identify people, which the repair agent's tools never show to any model, are found by it. A
     model is called only after the source is profiled; with no model (none, replay) nothing is
