@@ -2,8 +2,10 @@
 
 Spec SQL is executed by the build, so a fragment must stay a single expression over the staged
 source and vocabulary: no statement separators, no access to server files, other databases or
-session settings, no catalog snooping, and no calls of the build's own helper functions
-(``{etl}.omop_*``, which count the values the build could not load as written). A quoted name
+session settings, no catalog snooping (a catalog schema, or any pg_ relation or function, which
+the search_path reaches without one), no function that runs SQL given as text, and no calls of the
+build's own helper functions (``{etl}.omop_*``, which count the values the build could not load as
+written). A quoted name
 ("set_config", "pg_catalog") is checked as the name it is, and a Unicode-escaped one (U&"...") is
 refused. This complements (it does not replace) running the build under a least-privilege role
 (``target.etl_role``).
@@ -32,7 +34,9 @@ _DENIED_FUNCTIONS = re.compile(
     r"dblink\w*|query_to_xml\w*|table_to_xml\w*|schema_to_xml\w*|database_to_xml\w*|cursor_to_xml\w*|"
     r"query_to_xmlschema|pg_sleep\w*|set_config|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|"
     r"pg_rotate_logfile|pg_promote|pg_switch_wal|pg_create_\w+|pg_drop_\w+|pg_advisory\w*|txid_\w+|"
-    r"current_setting|pg_file_\w+|pg_logdir_ls|copy|execute|do)\s*\(",
+    r"current_setting|pg_file_\w+|pg_logdir_ls|copy|execute|do|"
+    # these run SQL given to them as text, which no check here sees
+    r"ts_stat|ts_rewrite)\s*\(",
     re.I,
 )
 # The build's own helper functions in the ETL schema ({etl}.omop_count, omop_drop, ...): they keep
@@ -41,6 +45,10 @@ _INTERNAL_FUNCTIONS = re.compile(r"(?<![\w$])(omop_\w+)\s*\(", re.I)
 # Catalog schemas (also when quoted), and statement keywords that can never appear in a single
 # expression. A word right after a '.' is a column (alias.update), not a keyword.
 _DENIED_SCHEMAS = re.compile(r"(?<![.\w])(pg_catalog|information_schema|pg_temp\w*|pg_toast)\b", re.I)
+# The catalog's relations and functions are on every search_path without their schema (pg_stats
+# holds sample values of every table, pg_stat_activity other sessions' statements): no pg_ name is
+# allowed. After a '.' it is a column (alias.pg_x).
+_CATALOG_NAMES = re.compile(r"(?<![.\w$])(pg_\w+)", re.I)
 _DENIED_WORDS = re.compile(
     r"(?<![.\w])(insert|update|delete|truncate|drop|alter|create|grant|revoke|copy|vacuum)\b",
     re.I,
@@ -87,6 +95,7 @@ def fragment_issues(fragment: str | None) -> list[str]:
         (_DENIED_FUNCTIONS, calls, "calls a function that is not allowed in ETL SQL: {}()"),
         (_INTERNAL_FUNCTIONS, calls, "calls an internal function of the build, which ETL SQL may not call: {}()"),
         (_DENIED_SCHEMAS, calls, "uses a keyword or schema that is not allowed in ETL SQL: {}"),
+        (_CATALOG_NAMES, calls, "uses a server catalog name, which ETL SQL may not use: {}"),
         (_DENIED_WORDS, bare, "uses a keyword or schema that is not allowed in ETL SQL: {}"),
     ):
         seen: set[str] = set()

@@ -1042,3 +1042,27 @@ def test_render_spec_md():
     # escaped pipes keep the row at five cells
     rows = [ln for ln in md.splitlines() if ln.startswith("| condition_concept_id")]
     assert rows and rows[0].replace("\\|", "").count("|") == 6
+
+
+@pytest.mark.parametrize("sql, name", [
+    # functions that run the SQL given to them as text, which the checks above never see
+    ("(SELECT string_agg(word, ' ') FROM ts_stat('SELECT to_tsvector(description) FROM etl.code_map'))", "ts_stat"),
+    ("ts_rewrite('a'::tsquery, 'SELECT q, r FROM etl.code_map')::text", "ts_rewrite"),
+    # catalog relations named without pg_catalog. (it is on every search_path)
+    ("(SELECT histogram_bounds::text FROM pg_stats WHERE tablename = 'code_map')", "pg_stats"),
+    ("(SELECT query FROM pg_stat_activity LIMIT 1)", "pg_stat_activity"),
+    ("(SELECT query FROM pg_stat_get_activity(NULL) LIMIT 1)", "pg_stat_get_activity"),
+])
+def test_spec_sql_cannot_read_through_text_queries_or_the_catalog(sql, name):
+    """A fragment may not run SQL handed to a function as text, or read a catalog relation: both
+    reach tables and other sessions' statements that the fragment never names."""
+    from omop_agent.sqlguard import fragment_issues
+
+    issues = fragment_issues(sql)
+    assert any(name in i for i in issues), issues
+
+
+def test_a_column_named_like_a_catalog_relation_is_fine():
+    from omop_agent.sqlguard import fragment_issues
+
+    assert fragment_issues("s.pg_stats + s.ts_stat") == []
