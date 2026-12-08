@@ -237,6 +237,22 @@ def test_a_server_that_stayed_down_is_not_waited_for_on_every_call(tmp_path):
     assert len(n) == 7 + 4 and len(sleeps) == 6  # retried again after the success
 
 
+def test_the_served_model_is_not_asked_for_while_the_server_is_down():
+    """No extra wait per call for the identity lookup either; nothing is kept meanwhile."""
+    gets = []
+
+    def server(request):
+        if request.method == "GET":
+            gets.append(request.url.path)
+            return httpx.Response(200, json={"data": [{"id": "m"}]})
+        raise httpx.ConnectError("connection refused")
+
+    llm = llm_for(server, http_retries=0)
+    with pytest.raises(LLMUnavailable):
+        llm.structured(stage="s", key="k", system="", prompt="p", output=Answer)
+    assert llm.answer_identity() is None and gets == []
+
+
 def test_a_connect_timeout_says_it_could_not_connect():
     def unreachable(request):
         raise httpx.ConnectTimeout("timed out")

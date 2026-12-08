@@ -15,9 +15,10 @@ re-run on its own (``omop-agent <stage>``) after a human edits an artifact.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Any, Callable
 
 import psycopg
 
@@ -130,17 +131,32 @@ class Pipeline:
 
     # A run that stops at a review gate is continued by a plain run, so what the operator asked
     # for (start over, redraft, map again) is kept here until the step has been done.
-    def _pending(self) -> dict[str, bool]:
+    def _pending_raw(self) -> dict[str, Any]:
         try:
             raw = json.loads(self.ws.pending_json.read_text()) if self.ws.pending_json.exists() else {}
         except ValueError:
             raw = {}
-        return {k: bool(v) for k, v in raw.items() if k in PENDING_STEPS and v}
+        return raw if isinstance(raw, dict) else {}
 
-    def _save_pending(self, flags: dict[str, bool]) -> None:
-        flags = {k: True for k, v in flags.items() if v}
-        if flags:
-            atomic_write_text(self.ws.pending_json, json.dumps(flags, indent=2) + "\n")
+    def _pending(self) -> dict[str, bool]:
+        return {k: bool(v) for k, v in self._pending_raw().items() if k in PENDING_STEPS and v}
+
+    def _spec_digest(self) -> str:
+        """sha256 of etl_spec.yaml as it is on disk, or "absent"."""
+        p = self.ws.spec_yaml
+        return hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else "absent"
+
+    def _save_pending(self, flags: dict[str, bool], spec: str | None = None) -> None:
+        """Save the steps still asked for. With a pending redesign, also the digest of the spec it was
+        asked over (``spec``, or the one already recorded), so a spec written or edited by hand
+        afterwards is recognised (``run_all``)."""
+        out: dict[str, Any] = {k: True for k, v in flags.items() if v}
+        if out.get("redesign"):
+            recorded = spec or self._pending_raw().get(REDESIGN_SPEC_KEY)
+            if isinstance(recorded, str):
+                out[REDESIGN_SPEC_KEY] = recorded
+        if out:
+            atomic_write_text(self.ws.pending_json, json.dumps(out, indent=2) + "\n")
         elif self.ws.pending_json.exists():
             self.ws.pending_json.unlink()
 
@@ -259,7 +275,9 @@ class Pipeline:
             self.log(f"▶ design: using the existing {self.ws.spec_yaml.name} (pass --redesign to redraft)")
             self.ws.audit("design_reused", tables=[m.target_table for m in spec.table_mappings])
         else:
-            self._save_pending({**self._pending(), "redesign": True})
+            pending = self._pending()
+            if not pending.get("redesign"):
+                self._save_pending({**pending, "redesign": True}, spec=self._spec_digest())
             self._privacy_gate()
 
             def run() -> ETLSpec:
@@ -657,6 +675,17 @@ class Pipeline:
         try:
             asked = {"profile": fresh, "annotate": fresh, "redesign": fresh or redesign, "remap": fresh or remap}
             earlier = self._pending()
+            if earlier.get("redesign") and not asked["redesign"]:
+                # The spec was written or edited since the redesign was asked for (e.g. by hand after
+                # a draft failed for want of a model): use it rather than redraft over it.
+                over = self._pending_raw().get(REDESIGN_SPEC_KEY)
+                if isinstance(over, str) and over != self._spec_digest():
+                    del earlier["redesign"]
+                    self.log(
+                        f"  {self.ws.spec_yaml.name} was written or changed since the redesign was asked for: "
+                        "using it (pass --redesign to redraft)"
+                    )
+                    self.ws.audit("redesign_dropped", reason="spec changed since the redesign was asked for")
             if earlier:
                 self.log(f"  continuing an earlier request: {', '.join(sorted(earlier))}")
             todo = {k: v or earlier.get(k, False) for k, v in asked.items()}
@@ -664,7 +693,7 @@ class Pipeline:
             # reused, even if this run stops (e.g. at the privacy review) before the design stage. The
             # request is saved first, so a run that cannot discard them is remembered and tries again.
             todo["discard_answers"] = asked["redesign"] or earlier.get("discard_answers", False)
-            self._save_pending(todo)
+            self._save_pending(todo, spec=self._spec_digest() if asked["redesign"] else None)
             if todo["discard_answers"]:
                 from .llm.resume import AnswerJournal
 
@@ -694,6 +723,8 @@ class Pipeline:
 
 
 PENDING_STEPS = ("profile", "annotate", "redesign", "remap", "discard_answers")
+# in pending_run.json beside a pending redesign: the digest of etl_spec.yaml (or "absent") when it was asked for
+REDESIGN_SPEC_KEY = "redesign_over_spec"
 
 SPEC_HEADER = "# ETL specification (restored by the repair loop). Edit and re-run `omop-agent build`."
 

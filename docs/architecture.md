@@ -177,8 +177,10 @@ rerun drafted the plan and every table again. Two mechanisms, both provider-neut
   or `--fresh`: at the start of that run, before any gate, after recording the request
   (`discard_answers` in `pending_run.json`), so a run that cannot empty it stops and every later
   run tries again before it could reuse anything. `omop-agent design` records a pending `redesign`
-  before drafting, so a plain `run` after a failed `design` continues the draft. The journal's
-  folders must not be symbolic links (`clear` fails, `lookup` misses, `store` skips); a symbolic-link
+  before drafting, with the digest of `etl_spec.yaml` (or "absent") as `redesign_over_spec`, so a
+  plain `run` after a failed `design` continues the draft; if the spec on disk no longer has that
+  digest (written or edited by hand since), `run` uses it, drops the request and logs
+  `redesign_dropped`. The journal's folders must not be symbolic links (`clear` fails, `lookup` misses, `store` skips); a symbolic-link
   entry is a miss. An unreadable or mismatched entry is a miss, logged as `llm_answer_unreadable`; a
   reused answer is logged as `llm_answer_reused` and makes no `llm_calls/` record, since nothing
   was sent. `replay` and `none` do not take part (`answer_identity()` is None), and `run_agent` is

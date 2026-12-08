@@ -27,6 +27,11 @@ def _drop(prefix: str) -> None:
     conn.close()
 
 
+def _flags(ws) -> dict:
+    """The steps pending_run.json asks for (without the digest recorded beside a pending redesign)."""
+    return {k: v for k, v in json.loads(ws.pending_json.read_text()).items() if k != "redesign_over_spec"}
+
+
 @pytest.fixture
 def demo_project(tmp_path):
     import uuid
@@ -190,12 +195,90 @@ def test_a_failed_design_resumes_and_a_redesign_starts_over(demo_project, monkey
     p.llm = Flaky(cfg.llm.replay_dir, p.ws, fail_on={"table:drug_exposure"})
     with pytest.raises(LLMError):
         p.design()
-    assert json.loads(p.ws.pending_json.read_text()) == {"redesign": True}
+    import hashlib
+
+    assert json.loads(p.ws.pending_json.read_text()) == {
+        "redesign": True, "redesign_over_spec": hashlib.sha256(p.ws.spec_yaml.read_bytes()).hexdigest()}
     p = Pipeline(cfg, log=lambda m: None)
     p.llm = Flaky(cfg.llm.replay_dir, p.ws)
     assert p.run_all().passed
     assert p.llm.asked[0] == "table:drug_exposure" and "plan" not in p.llm.asked
     assert sum(e["event"] == "design_complete" for e in p.ws.read_audit()) == designs + 1
+
+
+@pytest.mark.postgres
+def test_a_spec_written_by_hand_after_a_failed_draft_is_used(demo_project, tmp_path):
+    """The design fails (no model) and says to write etl_spec.yaml by hand; the user does. The next
+    run uses that spec instead of trying (and failing, or overwriting it) to finish the draft."""
+    import shutil
+
+    from omop_agent.llm import NullLLM
+
+    cfg = load_config(demo_project)
+    Pipeline(cfg, log=lambda m: None).run_all()
+    spec = cfg.workdir / "etl_spec.yaml"
+    hand = tmp_path / "hand.yaml"
+    shutil.copy(spec, hand)
+    spec.unlink()
+    p = Pipeline(cfg, log=lambda m: None)
+    p.llm = NullLLM()
+    with pytest.raises(RuntimeError, match="write etl_spec.yaml by hand"):
+        p.run_all()
+    assert json.loads(p.ws.pending_json.read_text()) == {"redesign": True, "redesign_over_spec": "absent"}
+    shutil.copy(hand, spec)  # the user follows the advice
+    lines: list[str] = []
+    p = Pipeline(cfg, log=lines.append)
+    p.llm = NullLLM()
+    assert p.run_all().passed
+    assert any("etl_spec.yaml was written or changed since" in line for line in lines)
+    assert [e["event"] for e in p.ws.read_audit() if e["event"] == "redesign_dropped"] == ["redesign_dropped"]
+    assert not p.ws.pending_json.exists()
+
+
+@pytest.mark.postgres
+def test_a_failed_redesign_over_an_unchanged_spec_is_still_continued(demo_project):
+    from omop_agent.llm import NullLLM
+
+    cfg = load_config(demo_project)
+    Pipeline(cfg, log=lambda m: None).run_all()
+    designs = lambda ws: sum(e["event"] == "design_complete" for e in ws.read_audit())  # noqa: E731
+    p = Pipeline(cfg, log=lambda m: None)
+    p.llm = NullLLM()
+    with pytest.raises(RuntimeError, match="needs an LLM"):
+        p.run_all(redesign=True)
+    n = designs(p.ws)
+    p = Pipeline(cfg, log=lambda m: None)
+    p.llm = NullLLM()
+    with pytest.raises(RuntimeError, match="needs an LLM"):  # still asked for: not the old spec
+        p.run_all()
+    p = Pipeline(cfg, log=lambda m: None)
+    assert p.run_all().passed
+    assert designs(p.ws) == n + 1 and not p.ws.pending_json.exists()
+
+
+@pytest.mark.postgres
+def test_a_hand_spec_after_a_redesign_that_could_not_discard_still_discards(demo_project, monkeypatch):
+    """The user's spec is used, and the old answers are still removed before anything could reuse them."""
+    from omop_agent.llm.resume import AnswerJournal
+
+    cfg = load_config(demo_project)
+    Pipeline(cfg, log=lambda m: None).run_all()
+    answers = cfg.workdir / "llm_answers" / "design"
+    answers.mkdir(parents=True)
+    (answers / "old.json").write_text("{}")
+    monkeypatch.setattr(AnswerJournal, "clear", lambda self: False)
+    with pytest.raises(RuntimeError, match="cannot be removed"):
+        Pipeline(cfg, log=lambda m: None).run_all(redesign=True)
+    spec = cfg.workdir / "etl_spec.yaml"
+    spec.write_text(spec.read_text() + "\n# edited by hand\n")
+    monkeypatch.undo()
+    p = Pipeline(cfg, log=lambda m: None)
+    designs = sum(e["event"] == "design_complete" for e in p.ws.read_audit())
+    assert p.run_all().passed
+    assert sum(e["event"] == "design_complete" for e in p.ws.read_audit()) == designs  # not redrafted
+    assert p.ws.read_audit()[-1]["event"] == "pipeline_end"
+    assert [e for e in p.ws.read_audit() if e["event"] == "design_reused"][-1]
+    assert not list(answers.glob("*.json")) and not p.ws.pending_json.exists()
 
 
 @pytest.mark.postgres
@@ -208,7 +291,7 @@ def test_a_redesign_whose_old_answers_cannot_be_removed_stops_and_is_remembered(
     with pytest.raises(RuntimeError, match="run again with --redesign"):
         Pipeline(cfg, log=lambda m: None).run_all(redesign=True)
     ws = Pipeline(cfg, log=lambda m: None).ws
-    assert json.loads(ws.pending_json.read_text()) == {"redesign": True, "discard_answers": True}
+    assert _flags(ws) == {"redesign": True, "discard_answers": True}
     with pytest.raises(RuntimeError, match="cannot be removed"):  # a plain run does not reuse them either
         Pipeline(cfg, log=lambda m: None).run_all()
     monkeypatch.undo()
@@ -251,7 +334,7 @@ def test_start_over_survives_a_privacy_stop(demo_project, monkeypatch):
         return e.value.stage
 
     assert run(fresh=True) == "privacy"
-    assert json.loads(ws.pending_json.read_text()) == {"annotate": True, "redesign": True, "remap": True}
+    assert _flags(ws) == {"annotate": True, "redesign": True, "remap": True}
     record_approval(ws, "privacy", "rita")
     assert run() == "design"
     assert (cfg.workdir / "annotations.json").stat().st_mtime_ns != annotated_at  # interpreted again

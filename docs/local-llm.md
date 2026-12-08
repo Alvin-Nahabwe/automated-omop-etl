@@ -157,8 +157,9 @@ When the server fails during a call:
   `omop-agent run` or `omop-agent design` answers the requests it has already answered from
   there, logged as `llm_answer_reused`, and asks the model only for the rest. A failed
   `omop-agent design` is recorded as a pending redesign, so a plain `omop-agent run` continues it
-  rather than building the old spec. A request is reused only if it is identical: the same
-  provider, configured model, `base_url`, request settings (temperature, reasoning effort,
+  rather than building the old spec, unless `etl_spec.yaml` was written or edited since (e.g. by
+  hand, after a draft failed for want of a model): then that spec is used. A request is reused
+  only if it is identical: the same provider, configured model, `base_url`, request settings (temperature, reasoning effort,
   `extra_body`, `max_tokens`, `structured_output`), stage, key, system prompt, prompt and schema,
   and the same model the server reports serving (`GET /v1/models`, and llama-server's `/props`
   model file). If the server does not say which model it serves, nothing is kept. A changed privacy
