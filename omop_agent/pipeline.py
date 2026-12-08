@@ -107,14 +107,25 @@ class Pipeline:
 
     def _privacy_gate(self) -> None:
         """Before any step that sends source data to the model: the privacy review must be approved."""
-        from .privacy_review import REVIEW_MD, refresh, sends_to_llm
+        from .privacy_review import (
+            REVIEW_MD, declare_hint, destination, not_needed_reason, on_premises_warnings, refresh, sends_to_llm,
+        )
 
         if self._privacy_checked:
             return
+        for warning in on_premises_warnings(self.cfg):
+            self.log(f"  ! {warning}")
         if not sends_to_llm(self.cfg):
+            # what lifted the gate, kept with the run: an operator's declaration is not a review
+            reason = not_needed_reason(self.cfg)
+            self.ws.audit("privacy_review_not_needed", reason=reason, destination=destination(self.cfg))
             if self.ws.stage_status("privacy") == "awaiting_review":
-                self.ws.mark("privacy", "done", note="prompts do not leave your own servers")
+                self.ws.mark("privacy", "done", note=reason)
+            self._privacy_checked = True  # the config does not change within a run: decided once
             return
+        hint = declare_hint(self.cfg)
+        if hint:
+            self.log(f"  {hint}")
         if not self.ws.profile_json.exists() or refresh(self.cfg, self.ws) is None:
             raise RuntimeError(
                 "Profile the source first (`omop-agent profile`): the privacy review is built from the "
@@ -668,8 +679,11 @@ class Pipeline:
         """Run every stage. Existing artifacts are reused unless ``fresh`` is set: the staged
         source and profile, the annotations, the (possibly hand-edited) ETL spec unless
         ``redesign``, and earlier or reviewed mapping decisions unless ``remap``."""
+        from .privacy_review import destination
+
         self.ws.audit(
             "pipeline_start", project=self.cfg.name, llm=self.cfg.llm.provider, model=self.cfg.llm.model,
+            on_premises=self.cfg.llm.on_premises, destination=destination(self.cfg),
             fresh=fresh, redesign=redesign, remap=remap,
         )
         try:

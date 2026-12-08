@@ -398,7 +398,7 @@ def create_app(
     # ---- privacy review ----------------------------------------------------------------
     @app.get("/p/{pid}/privacy")
     def privacy_page(request: Request, pid: str):
-        from ..privacy_review import build_review, refresh, sends_to_llm
+        from ..privacy_review import build_review, declare_hint, not_needed_reason, refresh, sends_to_llm
 
         user = need(request)
         proj = configured(project_or_404(pid))
@@ -413,6 +413,8 @@ def create_app(
         return render(
             request, "privacy.html.j2", user=user, project=proj, tab="privacy", sends=sends, review=review,
             problem=problem, gate=gate_state(ws, "privacy"),
+            undeclared=declare_hint(proj.cfg) is not None,  # type: ignore[arg-type]
+            not_needed=None if sends else not_needed_reason(proj.cfg),  # type: ignore[arg-type]
         )
 
     @app.post("/p/{pid}/privacy/approve")

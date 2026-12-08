@@ -163,7 +163,11 @@ internal network or VPN.
    `${OMOP_AGENT_DB_URL}`, so no password is stored in it. Its schemas are named after the
    project (`<name>_cdm`, `<name>_src`, ...), so projects in the same database don't overwrite
    each other; the app refuses to run a project whose schemas another project uses. Review the
-   privacy settings in that file, and set two values the build cannot know:
+   privacy settings in that file. If the model runs on this server (the `llm` service) or on
+   another machine you control, uncomment `on_premises: true` under `llm:`. Until then the
+   project stops for the privacy review like a Claude project. Leave it commented when the
+   address forwards to a model elsewhere, such as a tunnel, a gateway or an Ollama cloud model.
+   Set two values the build cannot know:
    * `cdm_source.source_release_date`: the date of the data extract. Residency episodes that are
      still open (no exit date) end on it. Unset, the build derives a date from the exit dates and
      writes it to `cdm_source`; the `etlSourceReleaseDate` check fails while open episodes end on
@@ -173,7 +177,8 @@ internal network or VPN.
      kept as written, and a design that reads times with `Z` or with several different offsets
      fails validation.
 4. In the browser, open the project and press **Continue the pipeline**. The first run
-   profiles the source. A project whose prompts leave the server (Claude) then stops for the
+   profiles the source. A project whose prompts may leave the server (Claude, or a model server
+   without `llm.on_premises: true`) then stops for the
    **privacy review**, before anything is sent. A reviewer opens the **Privacy** tab, checks the withheld columns and the profile
    exactly as the model will see it (look for names, phone numbers, local ID numbers, GPS or free
    text among the listed values), fixes the settings if needed and approves it. A column added
@@ -209,7 +214,8 @@ service outside Kenya, which the Data Protection Act expects to be covered.
   `llm.provider: none` sends nothing (you then write the ETL design yourself).
 * **The privacy review** is the control point for those projects: a named reviewer approves
   what will be sent before the first call, and again whenever the source or the settings change.
-  Projects on the self-hosted model skip it, because nothing is sent; the same data-minimisation
+  Projects on the self-hosted model that declare `llm.on_premises: true` skip it, because
+  nothing is sent; the same data-minimisation
   rules still decide what the model sees, and every prompt is still kept in `work/llm_calls/`.
 * **What stays on the server**: the staged copy of the source (including identifier columns)
   in the `<project>_src` schema, the CDM, the work folders and the backups. Keep the server,
@@ -281,6 +287,12 @@ approved. Things to check after an update:
   the pipeline**. A project that sends data to Claude then needs a new privacy review. Don't use
   **Start over** for this: it also redrafts the ETL design and maps every code again. Set
   `source.na_values: []` in the project's config to keep these values as data.
+* A project on the `llm` service (or another model server) no longer skips the privacy review
+  because its address is local (`http://llm:8080/v1`). If the model runs on machines you
+  control, add `on_premises: true` under `llm:` in `projects/<name>/omop_agent.yaml`; otherwise
+  a reviewer approves the **Privacy** tab at the next run. Until one of the two happens, the
+  project stops at the privacy review. `docker compose run --rm app status -c
+  /srv/projects/<name>/omop_agent.yaml` says which applies. Not run.
 * Set `cdm_source.source_release_date` and, where needed, `etl.timezone` (see "A first real
   project", step 3), and read the new failed checks in the report: the build now reports what it
   could not read, what it merged and what it moved.

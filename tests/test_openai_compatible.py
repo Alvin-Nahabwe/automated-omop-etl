@@ -302,6 +302,100 @@ def test_a_server_that_stays_down_is_unavailable_after_the_retries():
     assert len(n) == 3
 
 
+SECRET_URL = "http://user:pw-secret@llm:8080/v1?token=q-secret"
+
+
+@pytest.mark.parametrize("failure", ["connect", "connect_timeout", "timeout", "http_error", "unauthorized",
+                                     "server_error", "bad_body", "query_echo"])
+def test_errors_never_carry_the_url_credentials(failure, tmp_path, caplog):
+    """A user and password in llm.base_url (sent by httpx as Basic auth) never reach an error
+    message, the audit trail (llm_server_down, llm_http_retry) or the log, which end up in
+    audit.jsonl and the web job log; the server is named by scheme://host:port only."""
+
+    def server(request: httpx.Request) -> httpx.Response:
+        echo = f"{request.url} {request.headers.get('authorization')}"  # a server that echoes the request
+        if failure == "connect":
+            raise httpx.ConnectError(f"cannot connect to {request.url}", request=request)
+        if failure == "connect_timeout":
+            raise httpx.ConnectTimeout(f"no answer from {request.url}", request=request)
+        if failure == "timeout":
+            raise httpx.ReadTimeout(f"timed out reading {request.url}", request=request)
+        if failure == "http_error":
+            raise httpx.RemoteProtocolError(f"broken answer from {request.url}", request=request)
+        if failure == "query_echo":  # only the query, not the whole URL
+            return httpx.Response(500, text=f"bad parameters: {request.url.query.decode()}")
+        status = {"unauthorized": 401, "server_error": 500, "bad_body": 200}[failure]
+        return httpx.Response(status, text=f"error at {echo}")
+
+    ws = Workspace(tmp_path / "w")
+    # WARNING: what the default (last-resort) handler prints; nothing configures logging lower, and
+    # httpx's own INFO request line quotes the full URL
+    caplog.set_level("WARNING")
+    with pytest.raises((LLMError, LLMUnavailable)) as e:
+        llm_for(server, ws, base_url=SECRET_URL).structured(stage="s", key="k", system="", prompt="p", output=Answer)
+    msg = str(e.value)
+    audit = ws.audit_log.read_text() if ws.audit_log.exists() else ""
+    for text in (msg, audit, caplog.text):
+        assert "pw-secret" not in text and "q-secret" not in text and "dXNlcjpwdy1zZWNyZXQ" not in text, text
+    # nor through the exception chain, which a logged traceback prints
+    assert e.value.__cause__ is None and e.value.__suppress_context__, failure
+    if failure in ("connect", "connect_timeout", "unauthorized"):
+        assert "http://llm:8080" in msg, msg
+    if failure in ("connect", "connect_timeout"):  # the breaker opened, naming the server the same way
+        down = [json.loads(line) for line in audit.splitlines() if '"llm_server_down"' in line]
+        assert len(down) == 1 and down[0]["destination"] == "http://llm:8080", down
+        assert "base_url" not in down[0]
+        assert "http://llm:8080 cannot be reached" in caplog.text
+
+
+def test_errors_never_carry_the_api_key(monkeypatch):
+    monkeypatch.setenv("OMOP_AGENT_LLM_API_KEY", "sk-BEARERSECRET")
+
+    def server(request):  # echoes the header the real client sends (llm_for's test client has none)
+        return httpx.Response(400, text="bad header Bearer sk-BEARERSECRET")
+
+    llm = llm_for(server)
+    assert OpenAICompatibleLLM(llm.cfg).client.headers["authorization"] == "Bearer sk-BEARERSECRET"
+    with pytest.raises(LLMError) as e:
+        llm.structured(stage="s", key="k", system="", prompt="p", output=Answer)
+    assert "BEARERSECRET" not in str(e.value) and "HTTP 400" in str(e.value), str(e.value)
+
+
+@pytest.mark.parametrize("status", [500, 200])
+def test_a_secret_at_the_cut_is_scrubbed_before_cutting(status):
+    """The body is cut to 500 characters: scrubbed first, so no head of a secret survives the cut."""
+    url = "http://user:pwSECRETVALUE@llm:8080/v1"
+
+    def server(request):
+        return httpx.Response(status, text="x" * 494 + "pwSECRETVALUE")
+
+    with pytest.raises(LLMError) as e:
+        llm_for(server, base_url=url).structured(stage="s", key="k", system="", prompt="p", output=Answer)
+    assert "pwSECR" not in str(e.value), str(e.value)[-40:]
+
+
+@pytest.mark.parametrize("host", ["ll\x00m", "ex\udcff.com"])
+def test_an_unusable_url_is_an_llm_error_without_credentials(host):
+    url = f"http://user:pw-secret@{host}:8080/v1"
+    with pytest.raises(LLMError) as e:
+        llm_for(Server(reply("{}")), base_url=url).structured(stage="s", key="k", system="", prompt="p", output=Answer)
+    assert "pw-secret" not in str(e.value) and e.value.__cause__ is None and e.value.__suppress_context__
+
+
+def test_llm_check_names_the_server_without_credentials(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from omop_agent.cli import app
+
+    monkeypatch.setenv("OMOP_AGENT_LLM_URL", "http://user:pw-secret@127.0.0.1:1/v1")
+    (tmp_path / "omop_agent.yaml").write_text(
+        "name: p\nworkdir: ./work\nsource: {type: csv, path: .}\ntarget: {url: 'postgresql://x@127.0.0.1:1/x'}\n"
+        "llm: {provider: openai_compatible, base_url: '${OMOP_AGENT_LLM_URL}', timeout_seconds: 2, http_retries: 0}\n"
+    )
+    out = CliRunner().invoke(app, ["llm-check", "--no-schemas", "-c", str(tmp_path / "omop_agent.yaml")])
+    assert "pw-secret" not in out.output and "http://127.0.0.1:1" in out.output, out.output
+
+
 def test_api_key_comes_from_the_configured_variable(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-never-sent")
     monkeypatch.setenv("OMOP_AGENT_LLM_API_KEY", "local-key")
@@ -392,3 +486,18 @@ def test_llm_check_reports_each_check(tmp_path):
     report = run_checks(llm_for(refused))
     assert not report.ok and "structured_output: json_object" in report.checks[0].detail
     assert len(report.checks) == len(PIPELINE_SCHEMAS)
+
+
+def test_the_served_model_lookup_names_the_server_without_credentials(caplog):
+    """answer_identity runs before any completion (resume.py): its GET /models failing, or an
+    unusable llm.base_url, is a None identity and a warning naming scheme://host:port only."""
+
+    def refuses(request):
+        raise httpx.ConnectError(f"cannot connect to {request.url}", request=request)
+
+    caplog.set_level("WARNING")
+    assert llm_for(refuses, base_url=SECRET_URL).answer_identity() is None
+    assert "pw-secret" not in caplog.text and "q-secret" not in caplog.text and "http://llm:8080" in caplog.text
+    for host in ("ll\x00m", "ex\udcff.com"):
+        assert llm_for(Server(), base_url=f"http://user:pw-secret@{host}:8080/v1").answer_identity() is None
+    assert "pw-secret" not in caplog.text
