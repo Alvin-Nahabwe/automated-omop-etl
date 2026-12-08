@@ -1815,6 +1815,32 @@ def test_server_limits_are_not_spec_errors():
 
 
 @pytest.mark.postgres
+def test_an_ordinary_step_error_keeps_short_errors_length(pg):
+    """Only a server-limit message is cut at 1000 characters; any other database error keeps what
+    short_error gives (up to 2000), so a long message keeps its end."""
+    step = CompiledStep("01_long", None, "derived", "SELECT ('x' || repeat('a', 1500))::date")
+    conn, _ = pg
+    res = _run_step(conn, step, None)
+    assert res.error and "invalid input syntax for type date" in res.error
+    assert 1000 < len(res.error) <= 2000, len(res.error)
+
+
+def test_an_error_raised_from_none_is_traced_alone():
+    """error_trace follows Python: `raise ... from None` hides the exception it was raised during."""
+    from omop_agent.db import error_trace
+
+    try:
+        try:
+            raise KeyError("hidden")
+        except KeyError:
+            raise ValueError("shown") from None
+    except ValueError as e:
+        trace = error_trace(e)
+    assert trace.count("Traceback (most recent call last):") == 1 and "hidden" not in trace, trace
+    assert "ValueError: shown" in trace
+
+
+@pytest.mark.postgres
 def test_a_server_error_message_keeps_the_sql_out():
     """The message shown for a server limit (a lock wait here) gives the server's message and the
     hint, not the statement excerpt (LINE/QUERY/CONTEXT) the error carries, which can hold the

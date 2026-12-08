@@ -178,7 +178,9 @@ def error_trace(e: BaseException) -> str:
     """The traceback of ``e`` and the exceptions it was raised from or during, as Python prints it,
     with each exception's line given by short_error: a database error's str() carries the statement
     excerpt (LINE/QUERY/CONTEXT) with the SQL's literals, and a web run's output is read by every
-    viewer of the project (web/worker.py)."""
+    signed-in account (web/worker.py). So each line is cut at 2000 characters, whatever the
+    exception, and notes are dropped. An ExceptionGroup is shown by its own line only, without its
+    sub-exceptions (nothing in omop_agent raises one)."""
     chain: list[BaseException] = []
     while e is not None and all(e is not x for x in chain):
         chain.append(e)
