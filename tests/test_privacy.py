@@ -257,16 +257,26 @@ def test_privacy_gate_stops_until_on_premises_is_declared(tmp_path):
     assert ws.stage_status("privacy") == "done"
 
 
-def test_a_declared_server_still_needs_a_profiled_source(tmp_path):
+@pytest.mark.parametrize("make, asks", [
+    (lambda p: _project(p, provider="anthropic"), True),
+    (lambda p: _openai_cfg(p, base_url="https://llm.example.org/v1"), True),
+    (lambda p: _openai_cfg(p, base_url="http://127.0.0.1:8080/v1", on_premises=False), True),
+    (lambda p: _openai_cfg(p, base_url="http://127.0.0.1:8080/v1", on_premises=True), True),
+    (lambda p: _project(p, provider="replay"), False),
+    (lambda p: _project(p, provider="none"), False),
+])
+def test_a_declared_server_still_needs_a_profiled_source(tmp_path, make, asks):
     """The on-premises declaration lifts the privacy review, not the profile: the columns that
     identify people, which the repair agent's tools never show to any model, are found by it. A
     model is called only after the source is profiled; with no model (none, replay) nothing is
     asked."""
-    local = _openai_cfg(tmp_path, base_url="http://127.0.0.1:8080/v1", on_premises=True)
-    with pytest.raises(RuntimeError, match="Profile the source first"):
-        Pipeline(local, approver=recorded_approver(Workspace(local.workdir)), log=lambda m: None)._privacy_gate()
-    offline = _project(tmp_path, provider="none")
-    Pipeline(offline, approver=recorded_approver(Workspace(offline.workdir)), log=lambda m: None)._privacy_gate()
+    cfg = make(tmp_path)
+    pipeline = Pipeline(cfg, approver=recorded_approver(Workspace(cfg.workdir)), log=lambda m: None)
+    if asks:
+        with pytest.raises(RuntimeError, match="Profile the source first"):
+            pipeline._privacy_gate()
+    else:
+        pipeline._privacy_gate()
 
 
 def test_on_premises_warnings_advise_but_never_decide(tmp_path, monkeypatch):
