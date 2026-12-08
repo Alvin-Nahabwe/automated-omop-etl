@@ -30,7 +30,7 @@ def _exclusive(p):
     """Hold the project's run lock (shared with the web app) while a stage changes the workspace."""
     import psycopg
 
-    from .etl.runner import server_hint
+    from .etl.runner import server_error
     from .pipeline import PipelineStopped
     from .runlock import RunInProgress, run_lock
 
@@ -49,7 +49,7 @@ def _exclusive(p):
             p.close()
             raise typer.Exit(2)
         except psycopg.errors.LockNotAvailable as e:  # a lock_timeout of the role or the server (design/validate.py)
-            console.print(f"[red]{escape(str(e).strip())}\n{escape(server_hint(e))}[/]", highlight=False)
+            console.print(f"[red]{escape(server_error(e))}[/]", highlight=False)
             p.close()
             raise typer.Exit(1)
 

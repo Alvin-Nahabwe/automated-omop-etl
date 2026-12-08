@@ -692,5 +692,6 @@ def test_a_lock_wait_outside_the_gate_is_reported_without_a_traceback(designed, 
         holder.close()
     assert r.exit_code == 1, (r.output, r.exception)
     assert isinstance(r.exception, SystemExit) and "Traceback" not in r.output
-    assert "lock_timeout" in r.output and "not a problem of the ETL spec" in r.output
-    assert "canceling statement due to lock timeout" in r.output  # the server's own error, beside the hint
+    out = " ".join(r.output.split())  # the console wraps long lines
+    assert "lock_timeout" in out and "not a problem of the ETL spec" in out
+    assert "canceling statement due to lock timeout" in out  # the server's own error, beside the hint

@@ -292,8 +292,8 @@ def _run_step(conn: psycopg.Connection, step: CompiledStep, cfg: ProjectConfig |
         res.error = f"{short_error(e)}. {_privilege_hint(cfg)}"[:1000]
         res.repairable = False  # a grant, not the spec: never sent to the repair agent
     except psycopg.Error as e:
-        hint = server_hint(e)
-        res.error = f"{short_error(e)}. {hint}"[:1000] if hint else short_error(e)
+        hint = server_error(e)
+        res.error = hint[:1000] if hint else short_error(e)
         if hint:
             res.repairable = False  # the server's limits, not the spec: the repair agent cannot help
     except _UnreadableResult as e:
@@ -307,6 +307,14 @@ def _run_step(conn: psycopg.Connection, step: CompiledStep, cfg: ProjectConfig |
         res.retained_rows = max(res.id_retained_rows - res.value_counts.get(ROW_SITE, {}).get("dropped", 0), 0)
     res.seconds = round(time.time() - started, 3)
     return res
+
+
+def server_error(e: psycopg.Error) -> str | None:
+    """The server's message and what to do, for an error of the server's limits (server_hint);
+    None for other errors. short_error leaves out the statement excerpt (LINE, QUERY, CONTEXT),
+    which can hold the literals of the SQL that was stopped."""
+    hint = server_hint(e)
+    return f"{short_error(e)}. {hint}" if hint else None
 
 
 def server_hint(e: psycopg.Error) -> str | None:
