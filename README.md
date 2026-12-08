@@ -382,16 +382,20 @@ now: add `provider: anthropic` to keep Claude, or start a model server (see
 longer required, since nothing leaves your infrastructure.
 
 **A design with errors no longer passes its review gate.** The design gate checks
-`etl_spec.yaml` as it is on disk, against the database, before it asks anyone. A spec the
-validator finds errors in, or one that could not be checked (the YAML does not load, the
-database cannot be reached), stops every run there, `--yes` and the demo included. The run exits
-1 with the errors and what to do: fix `etl_spec.yaml` and run again, or run with `--redesign`.
+`etl_spec.yaml` as it is on disk, against the database, before it asks anyone, and again if the
+file changed while the reviewer was asked. A spec the validator finds errors in, or one that could
+not be checked (the YAML does not load, the database cannot be reached or a table it needs is
+locked by another session), stops every run there, `--yes` and the demo included. The run exits 1
+with the errors and what to do: fix `etl_spec.yaml` and run again, or run with `--redesign`.
 Before, such a run went on and failed later, in the mapping stage (with a traceback) or the build.
-Warnings do not stop it. The same check refuses `omop-agent approve design` (exit 1) and the web
-app's design approval, which therefore now need the project's database; while a run holds the
-database, the web app's check can wait up to a minute and then refuses, and the approval is
-tried again after the run. `omop-agent design` exits 1 when the draft has errors (the draft is
-kept). Approvals recorded earlier stay valid: what the approval digest covers is unchanged.
+Warnings do not stop it. `omop-agent map` checks the spec the same way before it maps. The same
+check refuses `omop-agent approve design` (exit 1) and the web app's design approval, which
+therefore now need the project's database; both are refused while a run of the project is in
+progress (`approve` exits 3) and can be repeated when it has finished. At the terminal prompt of
+`omop-agent run`, an `etl_spec.yaml` edited while the question was open is not approved: the run
+stops and the next one checks the edit. `omop-agent design` exits 1 when the draft has errors (the
+draft is kept). Approvals recorded earlier stay valid: what the approval digest covers is
+unchanged.
 
 Updating to the version with the conventions above ("What the build does beyond the mappings")
 changes the CDM that an unchanged spec builds. The first build of a project after the update says

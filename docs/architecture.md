@@ -691,12 +691,20 @@ it is on disk (`validate_spec`, with the database), not from `design_issues.json
 edit leaves stale; the result is written back to `design_issues.json` for the web app's design
 page. A spec with a validator error does not pass, whoever the approver is (`--yes`, a recorded
 approval, the terminal): the design stage is marked `failed`, a `design_blocked` event is
-audited, and the run stops with `SpecInvalid`, saying to fix the YAML or redraft. The check fails
-closed: a spec that does not load, a database that cannot be reached and EXPLAINs that could not
-run at all (the validator's `EXPLAIN_UNAVAILABLE` warning) block too; other warnings do not.
-`omop-agent approve design` and the web app's approve button run the same check and record the
-approval of the spec they checked (its digest), so neither records an approval of a spec with
-errors. Decided after a live run whose design had an EXPLAIN error, passed `run --yes`, and failed
+audited, and the run stops with `SpecInvalid`, saying to fix the YAML or redraft. After the
+approver answers, the gate compares the spec on disk with the one it checked; a spec that changed
+meanwhile is checked and put to the approver again (three rounds at most, then the run stops), and
+the terminal prompt records its approval of the checked spec only (`Pipeline.checked_digests`).
+The check fails closed: a spec that does not load, a database that cannot be reached, a lock it
+waited on for more than `LOCK_TIMEOUT_MS`, any exception from the validator, and the validator's
+warnings that a check did not run (`validate.UNCHECKED_PREFIXES`: the EXPLAINs, the concept ids,
+the vocabularies) block too; other warnings do not. The mapping stage runs the same check before
+it reads source codes through the spec (`omop-agent map` skips the gate). `omop-agent approve
+design` and the web app's approve button go through `gate.approve_design`: refused while a run of
+the project is queued or running, it holds the run lock while it checks and records the approval
+of the spec it checked (its digest), so neither records an approval of a spec with errors, nor
+runs the check beside a build (whose locks it could otherwise make the build wait on, or deadlock
+with). Decided after a live run whose design had an EXPLAIN error, passed `run --yes`, and failed
 in the mapping stage with a traceback; the build already refused such a spec, so the gate is
 where the run now stops instead. The approval digest is unchanged, so earlier approvals stay
 valid.

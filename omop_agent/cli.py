@@ -61,7 +61,7 @@ def _pipeline(config: Path, mode: str = "stage"):
     """
     import getpass
 
-    from .approvals import GATE_PHRASES, GATES, gate_state, record_approval, recorded_approver
+    from .approvals import GATE_PHRASES, GATES, ApprovalConflict, gate_state, record_approval, recorded_approver
     from .pipeline import Pipeline, auto_approve
 
     cfg = load_config(config)
@@ -77,7 +77,13 @@ def _pipeline(config: Path, mode: str = "stage"):
         if not typer.confirm(f"Approve the {GATE_PHRASES.get(stage, stage)} and continue?", default=False):
             return False
         if stage in GATES:
-            record_approval(p.ws, stage, f"{getpass.getuser()} (terminal)")
+            try:  # the approval is of what was checked before the prompt (the design), not of an edit since
+                record_approval(p.ws, stage, f"{getpass.getuser()} (terminal)",
+                                expected_digest=p.checked_digests.get(stage))
+            except ApprovalConflict:
+                console.print(f"[yellow]The {GATE_PHRASES.get(stage, stage)} changed while you were reviewing it, so "
+                              "it was not approved. Run again to check it and review it as it is now.[/]")
+                return False
         return True
 
     def stage_command(stage: str, message: str, paths: list[str]) -> bool:
@@ -323,10 +329,15 @@ def map_codes(
     remap: bool = typer.Option(False, help="Map every term again instead of keeping earlier/reviewed decisions."),
 ) -> None:
     """Evaluate the vocabulary and map source codes (mappings/*.csv)."""
+    from .pipeline import SpecInvalid
+
     p = _pipeline(config)
     with _exclusive(p):
         try:
             p.map_vocabulary(remap=remap)
+        except SpecInvalid as e:  # the spec has errors: nothing is mapped through it
+            console.print(f"[red]{escape(str(e))}[/]", highlight=False)
+            raise typer.Exit(1)
         finally:
             p.close()
 
@@ -385,7 +396,7 @@ def build(
             result = p.build()
             raise typer.Exit(0 if result.ok else 1)
         except SpecInvalid as e:
-            console.print(f"[red]{e}[/]")
+            console.print(f"[red]{escape(str(e))}[/]", highlight=False)
             raise typer.Exit(1)
         finally:
             p.close()
@@ -478,29 +489,22 @@ def approve(
             return
         if refresh(cfg, ws) is not None:
             console.print(f"Approving {ws.root / REVIEW_MD} as it is now (rebuilt from the current profile and settings).")
-    expected = None
-    if stage == "design" and ws.spec_yaml.exists():  # a design with errors passes no review
-        from .db import Schemas, connect
-        from .design.gate import check_design
-
-        opened = []
-
-        def open_conn():
-            opened.append(connect(cfg.target.url, connect_timeout=10))
-            return opened[-1]
-
-        try:
-            check = check_design(cfg, ws, Schemas.from_config(cfg.target), open_conn)
-        finally:
-            for c in opened:
-                c.close()
-        if not check.ok:
-            fix = f"edit {ws.spec_yaml} and approve it again, or redraft it with `omop-agent run --redesign`."
-            console.print(f"[red]{escape(check.message(fix))}[/]", highlight=False)
-            raise typer.Exit(1)
-        expected = check.digest  # approve the spec that was checked, not one edited since
     try:
-        a = record_approval(ws, stage, by, note, expected_digest=expected)
+        if stage == "design" and ws.spec_yaml.exists():  # a design with errors passes no review
+            from .design.gate import approve_design
+            from .runlock import RunInProgress
+
+            try:
+                check, a = approve_design(cfg, ws, by, note, holder=f"command line approval, pid {os.getpid()}")
+            except RunInProgress as e:
+                console.print(f"[red]Not approved: {escape(str(e))}. Approve it when the run has finished.[/]")
+                raise typer.Exit(3)
+            if a is None:
+                fix = f"edit {ws.spec_yaml} and approve it again, or redraft it with `omop-agent run --redesign`."
+                console.print(f"[red]{escape(check.message(fix))}[/]", highlight=False)
+                raise typer.Exit(1)
+        else:
+            a = record_approval(ws, stage, by, note)
     except ApprovalConflict:
         console.print(f"[red]{ws.spec_yaml} changed while it was being checked. Approve it again.[/]")
         raise typer.Exit(1)

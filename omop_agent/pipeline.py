@@ -66,6 +66,9 @@ class Pipeline:
     llm: LLMClient = field(init=False)
     _conn: psycopg.Connection | None = field(default=None, init=False)
     _privacy_checked: bool = field(default=False, init=False)
+    # gate -> the digest of the artifact checked before the gate asks its approver (the design):
+    # an approver that records an approval records it of that artifact only (cli.py, interactive)
+    checked_digests: dict[str, str | None] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
         self.ws = Workspace(self.cfg.workdir)
@@ -247,10 +250,9 @@ class Pipeline:
         """
         from .design.designer import design_etl
 
-        if not redraft and self.ws.spec_yaml.exists():
+        reused = not redraft and self.ws.spec_yaml.exists()
+        if reused:
             self.log(f"▶ design: using the existing {self.ws.spec_yaml.name} (pass --redesign to redraft)")
-            spec = self._design_check()  # the (possibly hand-edited) YAML, checked as it is now
-            self.ws.audit("design_reused", tables=[m.target_table for m in spec.table_mappings])
         else:
             self._privacy_gate()
 
@@ -270,19 +272,41 @@ class Pipeline:
 
             self._run_stage("design", run)
             self._done_pending("redesign")
-            spec = self._design_check()
-        self._gate(
-            "design",
-            "Review the ETL design (etl_spec.md). Edit etl_spec.yaml to change it.",
-            [str(self.ws.spec_md), str(self.ws.spec_yaml)],
-        )
+        spec = self._reviewed_design(reused)
         self.ws.mark("design", "done")
         return spec
 
-    def _design_check(self) -> ETLSpec:
-        """Check etl_spec.yaml as it is now, before the design gate asks anyone: a spec with
-        validator errors, or one that could not be checked, passes no approver. Raises
-        SpecInvalid (the design stage is left 'failed'); returns the spec otherwise."""
+    def _reviewed_design(self, reused: bool) -> ETLSpec:
+        """The design gate: check the spec, ask the approver, and check again if the spec changed
+        while the approver was asked (a hand edit during the terminal prompt), until what was
+        checked is what was approved. Raises SpecInvalid when the spec has errors or keeps changing."""
+        from .design.gate import current_digest
+
+        for _ in range(DESIGN_REVIEW_ROUNDS):
+            check = self._design_check()
+            if reused:
+                self.ws.audit("design_reused", tables=[m.target_table for m in check.spec.table_mappings])  # type: ignore[union-attr]
+                reused = False
+            self.checked_digests["design"] = check.digest  # an approver records the approval of this spec only
+            try:
+                self._gate(
+                    "design",
+                    "Review the ETL design (etl_spec.md). Edit etl_spec.yaml to change it.",
+                    [str(self.ws.spec_md), str(self.ws.spec_yaml)],
+                )
+            finally:
+                self.checked_digests.pop("design", None)
+            if current_digest(self.ws) == check.digest:
+                return check.spec  # type: ignore[return-value]
+            self.log(f"  {self.ws.spec_yaml.name} changed during the review: checking it again")
+            self.ws.audit("design_changed_during_review")
+        self.ws.mark("design", "failed", error=f"{self.ws.spec_yaml.name} changed during review; run again")
+        raise SpecInvalid(f"{self.ws.spec_yaml.name} changed during review; run again once it is no longer being edited.")
+
+    def _design_check(self):
+        """Check etl_spec.yaml as it is now (design.gate.check_design): a spec with validator
+        errors, or one that could not be checked, passes no approver. Raises SpecInvalid (the
+        design stage is left 'failed'); returns the DesignCheck otherwise."""
         from .design.gate import check_design
         from .design.render import render_spec_md
 
@@ -295,7 +319,7 @@ class Pipeline:
             if i.severity != "error" and i not in check.blocking:
                 self.log(f"  spec warning: {i.message}")
         if check.ok:
-            return check.spec  # type: ignore[return-value]
+            return check
         message = check.message(
             f"edit {self.ws.spec_yaml.name} in the project's work directory to fix what is listed below and run "
             "again, or run again with --redesign to redraft it (in the web app: \"Redraft the ETL design\")."
@@ -326,9 +350,11 @@ class Pipeline:
         from .vocab.review import export_review, import_review
 
         self._privacy_gate()
+        # the mapping reads source codes through the spec's SQL: a spec with errors (`omop-agent map`
+        # skips the design gate) stops here, and what is mapped is the spec that was checked
+        spec = self._design_check().spec
 
         def run() -> list[MappingDecision]:
-            spec = self.load_spec()
             # the mapping's WHERE is read with the ETL helper functions (try_*): install this
             # version's, as the vocabulary load does (a project mapped again after an upgrade)
             create_etl_tables(self.conn, self.schemas, self.cfg.target.etl_role)
@@ -690,6 +716,8 @@ class Pipeline:
 
 
 PENDING_STEPS = ("profile", "annotate", "redesign", "remap")
+# How often the design gate checks a spec that changed while its approver was asked, before it stops.
+DESIGN_REVIEW_ROUNDS = 3
 
 SPEC_HEADER = "# ETL specification (restored by the repair loop). Edit and re-run `omop-agent build`."
 

@@ -132,6 +132,11 @@ class SpecIssue(BaseModel):
 # The start of the warning given when the spec's SQL could not be EXPLAINed at all (no database
 # rights, a lost connection, ...): the checks that need the database did not run.
 EXPLAIN_UNAVAILABLE = "could not EXPLAIN the spec"
+# The same for the concept ids and vocabularies a mapping names (the vocabulary could not be read).
+CONCEPTS_UNCHECKED = "could not check concept ids"
+VOCABULARIES_UNCHECKED = "could not check vocabularies"
+# Warnings that say a check did not run: the design gate does not pass on them (design/gate.py).
+UNCHECKED_PREFIXES = (EXPLAIN_UNAVAILABLE, CONCEPTS_UNCHECKED, VOCABULARIES_UNCHECKED)
 
 
 def format_issues(issues: list[SpecIssue]) -> str:
@@ -1112,7 +1117,7 @@ def _db_concepts(tm: TableMapping, conn: psycopg.Connection, schemas: Schemas) -
                     (ids,),
                 )
         except psycopg.Error as e:
-            return issues + [SpecIssue(severity="warning", target_table=tt, message=f"could not check concept ids: {short_error(e)}")]
+            return issues + [SpecIssue(severity="warning", target_table=tt, message=f"{CONCEPTS_UNCHECKED}: {short_error(e)}")]
         found = {r["concept_id"]: r for r in rows}
         for field, cid in consts:
             f = table.field(field)
@@ -1144,7 +1149,7 @@ def _db_concepts(tm: TableMapping, conn: psycopg.Connection, schemas: Schemas) -
                     (vocabs,),
                 )
         except psycopg.Error as e:
-            return issues + [SpecIssue(severity="warning", target_table=tt, message=f"could not check vocabularies: {short_error(e)}")]
+            return issues + [SpecIssue(severity="warning", target_table=tt, message=f"{VOCABULARIES_UNCHECKED}: {short_error(e)}")]
         present = {r["vocabulary_id"] for r in rows}
         for fm in tm.fields:
             if fm.kind == "vocab_code" and fm.vocabulary and fm.vocabulary not in present:
@@ -1194,7 +1199,10 @@ def _explain_all(
             apply_session(conn, cfg)  # constants are folded at EXPLAIN: read them as the build does
             failed_keys: list[KeySpec] = []
             for key, what in [(spec.person_key, "person_key"), (spec.visit_key, "visit_key")]:
-                if key is None or not keys or _key_sql_problems(key):
+                if key is None or not keys:
+                    continue
+                if _key_sql_problems(key):  # reported by the static checks: nothing built from it is EXPLAINed
+                    failed_keys.append(key)
                     continue
                 probe = schemas.render(f"SELECT DISTINCT ({key.expression})::text FROM {source_ref(key.table)}")
                 error = _explain(conn, probe)
