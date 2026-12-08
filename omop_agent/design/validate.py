@@ -129,6 +129,11 @@ class SpecIssue(BaseModel):
         return f"{self.severity.upper()} {where + ': ' if where else ''}{self.message}"
 
 
+# The start of the warning given when the spec's SQL could not be EXPLAINed at all (no database
+# rights, a lost connection, ...): the checks that need the database did not run.
+EXPLAIN_UNAVAILABLE = "could not EXPLAIN the spec"
+
+
 def format_issues(issues: list[SpecIssue]) -> str:
     """One issue per line, for prompts and logs."""
     return "\n".join(f"- {i}" for i in issues)
@@ -1211,7 +1216,7 @@ def _explain_all(
                     issues.append(SpecIssue(severity="error", target_table=cs.target_table,
                                             message=f"custom SQL '{cs.name}': EXPLAIN failed: {error}"))
     except psycopg.Error as e:
-        issues.append(SpecIssue(severity="warning", message=f"could not EXPLAIN the spec: {short_error(e)}"))
+        issues.append(SpecIssue(severity="warning", message=f"{EXPLAIN_UNAVAILABLE}: {short_error(e)}"))
     return issues
 
 

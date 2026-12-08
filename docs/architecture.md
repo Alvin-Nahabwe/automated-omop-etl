@@ -749,6 +749,21 @@ The pipeline stops three times for people:
 * **design**: after the ETL design;
 * **vocab_map**: after code mapping.
 
+Before the design gate asks anyone, `design/gate.py:check_design` validates `etl_spec.yaml` as
+it is on disk (`validate_spec`, with the database), not from `design_issues.json`, which a hand
+edit leaves stale; the result is written back to `design_issues.json` for the web app's design
+page. A spec with a validator error does not pass, whoever the approver is (`--yes`, a recorded
+approval, the terminal): the design stage is marked `failed`, a `design_blocked` event is
+audited, and the run stops with `SpecInvalid`, saying to fix the YAML or redraft. The check fails
+closed: a spec that does not load, a database that cannot be reached and EXPLAINs that could not
+run at all (the validator's `EXPLAIN_UNAVAILABLE` warning) block too; other warnings do not.
+`omop-agent approve design` and the web app's approve button run the same check and record the
+approval of the spec they checked (its digest), so neither records an approval of a spec with
+errors. Decided after a live run whose design had an EXPLAIN error, passed `run --yes`, and failed
+in the mapping stage with a traceback; the build already refused such a spec, so the gate is
+where the run now stops instead. The approval digest is unchanged, so earlier approvals stay
+valid.
+
 How a gate decides depends on how the pipeline is run:
 
 * `omop-agent run` asks at the terminal; `--yes` skips all gates (for demos and CI), and the

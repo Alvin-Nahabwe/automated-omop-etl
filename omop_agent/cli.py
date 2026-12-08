@@ -10,6 +10,7 @@ from typing import Optional
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from .config import load_config
@@ -240,7 +241,7 @@ def run(
             console.print(f"[yellow]{e}[/]")
             raise typer.Exit(2)
         except SpecInvalid as e:
-            console.print(f"[red]{e}[/]")
+            console.print(f"[red]{escape(str(e))}[/]", highlight=False)
             raise typer.Exit(1)
         console.print(f"\n[bold {'green' if report.passed else 'red'}]{'PASSED' if report.passed else 'FAILED'}[/] -> {p.ws.report_html}")
         raise typer.Exit(0 if report.passed else 1)
@@ -303,10 +304,15 @@ def vocab_download(
 @app.command()
 def design(config: Path = ConfigOpt) -> None:
     """Draft the ETL specification (etl_spec.yaml / etl_spec.md)."""
+    from .pipeline import SpecInvalid
+
     p = _pipeline(config)
     with _exclusive(p):
         try:
             p.design()
+        except SpecInvalid as e:  # the draft is kept; it has errors to fix before it can be reviewed
+            console.print(f"[red]{escape(str(e))}[/]", highlight=False)
+            raise typer.Exit(1)
         finally:
             p.close()
 
@@ -457,7 +463,7 @@ def approve(
     Check the artifact first: work/privacy_review.md, work/etl_spec.md, or work/mappings/*.csv.
     `omop-agent run --recorded-approvals` (and runs started from the web app) continue past a
     review gate only while what was approved is unchanged."""
-    from .approvals import GATES, record_approval
+    from .approvals import GATES, ApprovalConflict, record_approval
     from .privacy_review import REVIEW_MD, refresh, sends_to_llm
     from .workspace import Workspace
 
@@ -472,8 +478,32 @@ def approve(
             return
         if refresh(cfg, ws) is not None:
             console.print(f"Approving {ws.root / REVIEW_MD} as it is now (rebuilt from the current profile and settings).")
+    expected = None
+    if stage == "design" and ws.spec_yaml.exists():  # a design with errors passes no review
+        from .db import Schemas, connect
+        from .design.gate import check_design
+
+        opened = []
+
+        def open_conn():
+            opened.append(connect(cfg.target.url, connect_timeout=10))
+            return opened[-1]
+
+        try:
+            check = check_design(cfg, ws, Schemas.from_config(cfg.target), open_conn)
+        finally:
+            for c in opened:
+                c.close()
+        if not check.ok:
+            fix = f"edit {ws.spec_yaml} and approve it again, or redraft it with `omop-agent run --redesign`."
+            console.print(f"[red]{escape(check.message(fix))}[/]", highlight=False)
+            raise typer.Exit(1)
+        expected = check.digest  # approve the spec that was checked, not one edited since
     try:
-        a = record_approval(ws, stage, by, note)
+        a = record_approval(ws, stage, by, note, expected_digest=expected)
+    except ApprovalConflict:
+        console.print(f"[red]{ws.spec_yaml} changed while it was being checked. Approve it again.[/]")
+        raise typer.Exit(1)
     except FileNotFoundError as e:
         console.print(f"[red]{e}[/]")
         raise typer.Exit(1)
@@ -500,9 +530,15 @@ def demo(
     )
     console.print(f"Demo project written to {directory} (config {cfg_path})")
     if run_pipeline:
+        from .pipeline import SpecInvalid
+
         p = _pipeline(cfg_path, "skip")
         with _exclusive(p):
-            report = p.run_all(fresh=True)
+            try:
+                report = p.run_all(fresh=True)
+            except SpecInvalid as e:  # a live model's design with errors stops at the design gate
+                console.print(f"[red]{escape(str(e))}[/]", highlight=False)
+                raise typer.Exit(1)
         console.print(f"\n[bold {'green' if report.passed else 'red'}]{'PASSED' if report.passed else 'FAILED'}[/] -> {p.ws.report_html}")
         raise typer.Exit(0 if report.passed else 1)
 
