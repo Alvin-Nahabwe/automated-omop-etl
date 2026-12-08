@@ -95,7 +95,7 @@ def fragment_issues(fragment: str | None) -> list[str]:
         (_DENIED_FUNCTIONS, calls, "calls a function that is not allowed in ETL SQL: {}()"),
         (_INTERNAL_FUNCTIONS, calls, "calls an internal function of the build, which ETL SQL may not call: {}()"),
         (_DENIED_SCHEMAS, calls, "uses a keyword or schema that is not allowed in ETL SQL: {}"),
-        (_CATALOG_NAMES, calls, "uses a server catalog name, which ETL SQL may not use: {}"),
+        (_CATALOG_NAMES, calls, "uses a server catalog name, which ETL SQL may not use (a source column named pg_... needs its table alias): {}"),
         (_DENIED_WORDS, bare, "uses a keyword or schema that is not allowed in ETL SQL: {}"),
     ):
         seen: set[str] = set()

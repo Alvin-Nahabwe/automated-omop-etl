@@ -257,6 +257,18 @@ def test_privacy_gate_stops_until_on_premises_is_declared(tmp_path):
     assert ws.stage_status("privacy") == "done"
 
 
+def test_a_declared_server_still_needs_a_profiled_source(tmp_path):
+    """The on-premises declaration lifts the privacy review, not the profile: the columns that
+    identify people, which the repair agent's tools never show to any model, are found by it. A
+    model is called only after the source is profiled; with no model (none, replay) nothing is
+    asked."""
+    local = _openai_cfg(tmp_path, base_url="http://127.0.0.1:8080/v1", on_premises=True)
+    with pytest.raises(RuntimeError, match="Profile the source first"):
+        Pipeline(local, approver=recorded_approver(Workspace(local.workdir)), log=lambda m: None)._privacy_gate()
+    offline = _project(tmp_path, provider="none")
+    Pipeline(offline, approver=recorded_approver(Workspace(offline.workdir)), log=lambda m: None)._privacy_gate()
+
+
 def test_on_premises_warnings_advise_but_never_decide(tmp_path, monkeypatch):
     from omop_agent.privacy_review import on_premises_warnings, sends_to_llm
 
@@ -267,6 +279,8 @@ def test_on_premises_warnings_advise_but_never_decide(tmp_path, monkeypatch):
     assert warnings and "llm.example.org" in warnings[0]
     assert not any(secret in w or "user:" in w for w in warnings)  # no credentials in the message
     assert not sends_to_llm(public)  # advisory only: the operator's declaration stands
+    ws = Workspace(tmp_path / "work")
+    ws.save_json(ws.profile_json, _profile())  # the gate refuses any live model before the profile
     logged: list[str] = []
     p = Pipeline(public, approver=recorded_approver(Workspace(tmp_path / "w")), log=logged.append)
     p._privacy_gate()
@@ -285,8 +299,6 @@ def test_on_premises_warnings_advise_but_never_decide(tmp_path, monkeypatch):
     from rich.console import Console
 
     odd = _openai_cfg(tmp_path, base_url="https://llm.example.org/v1", model="[/]x:cloud", on_premises=True)
-    ws = Workspace(tmp_path / "work")
-    ws.save_json(ws.profile_json, _profile())
     Pipeline(odd, approver=recorded_approver(ws), log=lambda m: Console(file=io.StringIO()).print(m, highlight=False))._privacy_gate()
     # not declared, or not this provider: the review applies, nothing to warn about
     assert on_premises_warnings(_openai_cfg(tmp_path, base_url="https://llm.example.org/v1")) == []

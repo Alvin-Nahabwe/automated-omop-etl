@@ -116,6 +116,13 @@ class Pipeline:
 
         if self._privacy_checked:
             return
+        if self.cfg.llm.provider not in ("replay", "none") and not self.ws.profile_json.exists():
+            # also when the review is not needed: the profile finds the columns that identify
+            # people, which the repair agent's tools keep from any model (quality/repair.py)
+            raise RuntimeError(
+                "Profile the source first (`omop-agent profile`): it finds the columns that identify "
+                "people, which are kept from the model wherever it runs."
+            )
         for warning in on_premises_warnings(self.cfg):
             self.log(f"  ! {warning}")
         if not sends_to_llm(self.cfg):
