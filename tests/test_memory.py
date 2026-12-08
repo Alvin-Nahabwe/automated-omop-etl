@@ -68,7 +68,7 @@ def test_record_replaces_a_projects_entries(tmp_path):
     mem.record("/p/one", "one", [decision("AL", "AL 20/120 tabs", AL_TAB, status="REJECTED")])
     fresh = MappingMemory(mem.path)
     assert fresh.stats() == {"mappings": 1, "projects": 1, "concepts": 1}
-    assert [r.target_concept_id for r in fresh.same("paracetamol 500 MG tab")] == [PCM_TAB]
+    assert [r.target_concept_id for r in fresh.same("paracetamol 500 MG tab", "SRC_DRUG")] == [PCM_TAB]
     with sqlite3.connect(mem.path) as conn:
         assert conn.execute("SELECT project, reviewed_by FROM mapping").fetchall() == [("/p/two", "amina")]
 
@@ -80,8 +80,9 @@ def test_same_and_similar(tmp_path):
         decision("PCM", "Paracetamol 500mg tablet", PCM_TAB),
         decision("1", "1", WEIGHT, svid="SRC_SEX"),
     ])
-    assert [r.source_code for r in mem.same("al 20/120 TABS")] == ["AL"]
-    assert mem.same("1") == [] and mem.similar("1") == []  # local codes are never matched
+    assert [r.source_code for r in mem.same("al 20/120 TABS", "SRC_DRUG")] == ["AL"]
+    assert mem.same("al 20/120 TABS", "SRC_RX") == []  # the same words in another source vocabulary
+    assert mem.same("1", "SRC_SEX") == [] and mem.similar("1") == []  # local codes are never matched
     sim = mem.similar("Paracetamol 500 mg tabs")
     assert [r.target_concept_id for r in sim] == [PCM_TAB] and 0.6 <= sim[0].score < 1
     assert mem.similar("ceftriaxone injection") == []
@@ -132,26 +133,37 @@ def term(code: str, name: str, freq: int = 40, domain: str = "Drug", svid: str =
                       target_domain=domain, **kw)
 
 
-@pytest.mark.postgres
-def test_a_term_reviewers_mapped_before_is_reused(staged, tmp_path):
-    conn, schemas, cfg = staged
+def _remember_earlier(tmp_path, svid="SRC_RX"):
     mem = MappingMemory(tmp_path / "m.sqlite")
     mem.record("/p/earlier", "Kisumu HDSS", [
-        decision("AL", "Coartem tabs", AL_TAB),
-        decision("PCM", "Panadol", PCM_TAB),
-        decision("PCM2", "Panadol", AL_TAB),              # reviewers disagree: not reused
-        decision("MAL", "Fever tabs", MALARIA, domain="Condition"),   # another domain: not reused for a drug
-        decision("ICD", "Old code tabs", ICD10_MALARIA),  # no longer a standard concept
-        decision("1", "1", AL_TAB),                       # a bare local code
+        decision("AL", "Coartem tabs", AL_TAB, svid=svid),
+        decision("PCM", "Panadol", PCM_TAB, svid=svid),
+        decision("PCM2", "Panadol", AL_TAB, svid=svid),              # reviewers disagree: not reused
+        decision("MAL", "Fever tabs", MALARIA, domain="Condition", svid=svid),  # another domain: not reused for a drug
+        decision("ICD", "Old code tabs", ICD10_MALARIA, svid=svid),  # no longer a standard concept
+        decision("1", "1", AL_TAB, svid=svid),                       # a bare local code
     ])
+    return mem
+
+
+def _map_earlier_terms(staged, mem):
+    conn, schemas, cfg = staged
     llm = CapturingLLM()
     terms = [term("X1", "coartem TABS"), term("X2", "Panadol"), term("X3", "Fever tabs"), term("X4", "Old code tabs"),
              term("1", "1"), term("X5", "Coartem tabs", freq=2)]
     by = {d.source_code: d for d in map_terms(conn, schemas, terms, llm, cfg, memory=mem)}
+    return by, llm
+
+
+@pytest.mark.postgres
+def test_a_reused_mapping_waits_for_a_reviewer_by_default(staged, tmp_path):
+    assert MappingConfig().memory_auto_approve is False
+    by, llm = _map_earlier_terms(staged, _remember_earlier(tmp_path))
 
     for code in ("X1", "X5"):  # reused without the model, even below the small-cell threshold
         d = by[code]
-        assert (d.method, d.target_concept_id, d.status, d.confidence) == ("memory", AL_TAB, "APPROVED", 1.0)
+        assert (d.method, d.target_concept_id, d.status) == ("memory", AL_TAB, "UNCHECKED")
+        assert d.confidence < 1.0  # no model was certain of this: it is the wording similarity, as for 'lexical'
         assert "Kisumu HDSS by amina on 2026-11-01" in d.rationale
         assert d.candidates[0].concept_id == AL_TAB
     for code in ("X2", "X3", "X4", "1"):
@@ -161,14 +173,47 @@ def test_a_term_reviewers_mapped_before_is_reused(staged, tmp_path):
 
 
 @pytest.mark.postgres
+def test_a_reused_mapping_is_approved_when_memory_auto_approve_is_true(staged, tmp_path):
+    conn, schemas, cfg = staged
+    cfg.mapping.memory_auto_approve = True
+    by, _ = _map_earlier_terms(staged, _remember_earlier(tmp_path))
+    for code in ("X1", "X5"):
+        d = by[code]
+        assert (d.method, d.target_concept_id, d.status, d.confidence) == ("memory", AL_TAB, "APPROVED", 1.0)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("auto", [False, True])
+def test_a_mapping_is_not_reused_in_another_source_vocabulary(staged, tmp_path, auto):
+    conn, schemas, cfg = staged
+    cfg.mapping.memory_auto_approve = auto  # the strongest setting must not make it cross vocabularies
+    mem = _remember_earlier(tmp_path, svid="SRC_DRUG")  # remembered under SRC_DRUG, the terms are SRC_RX
+    by, llm = _map_earlier_terms(staged, mem)
+    assert "memory" not in {d.method for d in by.values()}
+    assert by["X5"].method == "suppressed"  # below the small-cell threshold and nothing reusable: held back
+    assert by["X1"].method == "llm" and llm.prompts  # the first term went to the model
+
+
+@pytest.mark.postgres
 def test_reused_concepts_wait_for_a_reviewer_when_configured(staged, tmp_path):
     conn, schemas, cfg = staged
-    cfg.mapping.memory_auto_approve = False
+    cfg.mapping.memory_auto_approve = True  # even on, a field that mixes domains needs a reviewer
     mem = MappingMemory(tmp_path / "m.sqlite")
-    mem.record("/p/a", "a", [decision("AL", "Coartem tabs", AL_TAB)])
+    mem.record("/p/a", "a", [decision("AL", "Coartem tabs", AL_TAB, svid="SRC_RX")])
     mixed = term("X1", "Coartem tabs", accepted_domains=["Drug", "Observation"], auto_approve=False)
     [d] = map_terms(conn, schemas, [mixed], CapturingLLM(), cfg, memory=mem)
     assert (d.method, d.status) == ("memory", "UNCHECKED")
+
+
+@pytest.mark.postgres
+def test_similar_terms_are_still_retrieved_across_source_vocabularies(staged, tmp_path):
+    conn, schemas, cfg = staged
+    mem = MappingMemory(tmp_path / "m.sqlite")
+    mem.record("/p/a", "a", [decision("AL", "Artemether lumefantrine 20/120 tabs", AL_TAB, svid="SRC_DRUG")])
+    llm = CapturingLLM({"AL6": AL_TAB})
+    [d] = map_terms(conn, schemas, [term("AL6", "Artemether lumefantrine tabs x6")], llm, cfg, memory=mem)
+    assert "approved by reviewers in earlier projects:" in llm.prompts[0]  # a hint for the model, not a decision
+    assert d.method == "llm"
 
 
 @pytest.mark.postgres

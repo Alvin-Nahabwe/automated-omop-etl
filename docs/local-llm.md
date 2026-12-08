@@ -165,12 +165,15 @@ looked up, not reasoned. omop-agent retrieves where it matters most:
   deployment `/srv/data/mapping_memory.sqlite`, shared by all projects), or to
   `$OMOP_AGENT_MAPPING_MEMORY`.
   * A term whose description reviewers already mapped (the same text after normalising case,
-    spacing and punctuation; every reviewer chose the same concept; the concept is still a valid
-    standard concept of a domain the field accepts) takes that concept with no model call. The
-    decision says who approved it in which project. Set `mapping.memory_auto_approve: false` to
-    have such decisions wait for a reviewer.
+    spacing and punctuation; in the same source vocabulary; every reviewer chose the same
+    concept; the concept is still a valid standard concept of a domain the field accepts) takes
+    that concept with no model call. The decision says who approved it in which project, and it
+    is UNCHECKED (method `memory`, confidence = how alike the wording is) for a reviewer to
+    confirm; it is loaded into the ETL meanwhile when `mapping.use_unchecked_in_etl` is true.
+    Set `mapping.memory_auto_approve: true` to approve such decisions without a reviewer.
   * For the other terms, the concepts reviewers chose for the three most similar remembered terms
-    join the candidates, and the prompt lists them as reviewed examples.
+    (in any source vocabulary) join the candidates, and the prompt lists them as reviewed
+    examples. They are a hint the model weighs, never a decision.
   * Local codes without a word of three or more letters ("1", "M") are never matched: they mean
     different things in different sources.
   * Only decisions a person approved are kept (a reviewer's own concept, or a suggestion approved

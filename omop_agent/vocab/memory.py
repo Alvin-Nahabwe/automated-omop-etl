@@ -12,12 +12,14 @@ left out.
 
 When terms are mapped (``vocab.mapper``), the memory is used in two ways:
 
-* **reuse**: a term whose description is the same as a remembered one (after normalisation),
-  where every remembered answer names the same concept and that concept is still a valid
-  standard concept of a domain the term accepts, takes that concept (method ``memory``)
-  without asking the model;
+* **reuse**: a term whose description is the same as a remembered one (after normalisation) *in
+  the same source vocabulary*, where every remembered answer names the same concept and that
+  concept is still a valid standard concept of a domain the term accepts, takes that concept
+  (method ``memory``) without asking the model. The mapping is UNCHECKED for a reviewer to
+  confirm, unless ``mapping.memory_auto_approve`` is true;
 * **retrieval**: for the terms the model maps, the concepts reviewers chose for the most similar
-  remembered terms are added to the candidates, and listed in the prompt as reviewed examples.
+  remembered terms (in any source vocabulary: they are a hint the model weighs, never a decision)
+  are added to the candidates, and listed in the prompt as reviewed examples.
 
 A description without a word of three or more letters ("1", "M", "2b") is never reused or
 retrieved: such local codes mean different things in different sources.
@@ -177,13 +179,15 @@ class MappingMemory:
                         self._by_prefix.setdefault(p, set()).add(i)
         return self._rows
 
-    def same(self, source_name: str) -> list[Remembered]:
-        """Remembered terms with the same (normalised, meaningful) description."""
+    def same(self, source_name: str, source_vocabulary_id: str) -> list[Remembered]:
+        """Remembered terms of the same source vocabulary with the same (normalised, meaningful)
+        description. The vocabulary is required: the same words mean different things in different
+        source vocabularies, so a mapping is only ever reused within the one it was approved in."""
         key = name_key(source_name)
         if not meaningful(key):
             return []
         rows = self._all()
-        return [rows[i] for i in self._by_key.get(key, [])]
+        return [rows[i] for i in self._by_key.get(key, []) if rows[i].source_vocabulary_id == source_vocabulary_id]
 
     def similar(self, source_name: str, limit: int = SIMILAR_LIMIT, min_score: float = SIMILAR_MIN_SCORE
                 ) -> list[Remembered]:

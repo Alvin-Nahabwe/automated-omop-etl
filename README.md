@@ -144,7 +144,7 @@ example WHO `ICD10` when only `ICD10CM` was selected).
   [docs/local-llm.md](docs/local-llm.md).
 * `privacy`: `min_cell_count` (default 5), `send_values_to_llm`, extra `pii_columns`.
 * `mapping.memory_path`: the mapping memory shared by the projects on a server (see "How the LLM is
-  used"); `mapping.memory_auto_approve`.
+  used"); `mapping.memory_auto_approve` (default false: a reused mapping waits for a reviewer).
 * `mapping.auto_approve_confidence`, `quality.max_repair_iterations`, `quality.blocking_severities`, `quality.use_r_dqd`.
 * `cdm_source`: the `cdm_source` row; `source_release_date` is the date of the data extract.
   Observation periods still open there (no exit date) end on it. Unset, the build derives it from
@@ -330,10 +330,11 @@ Whichever model is used, mapping is **retrieval first**: candidates come from yo
 vocabulary and the model only chooses among real concepts. The **mapping memory**
 (`mapping.memory_path`, `omop_agent/vocab/memory.py`) adds what reviewers decided before. It is
 a SQLite file shared by the projects on a server, holding every mapping a person approved. A
-term whose description reviewers already mapped takes their concept without a model call (method
-`memory`; approved unless `mapping.memory_auto_approve: false`), and for other terms the concepts
-chosen for the most similar reviewed terms join the candidates and are listed in the prompt as
-examples. Only human approvals are remembered, only terms seen at least `min_cell_count` times,
+term whose description reviewers already mapped, in the same source vocabulary, takes their concept
+without a model call (method `memory`). It is UNCHECKED for a reviewer to confirm, unless
+`mapping.memory_auto_approve: true`. For other terms the concepts chosen for the most similar
+reviewed terms (from any source vocabulary) join the candidates and are listed in the prompt as
+examples; they are a hint for the model, never a decision. Only human approvals are remembered, only terms seen at least `min_cell_count` times,
 and the remembered descriptions go into prompts only when the model runs on your own servers.
 
 With **Claude** (`provider: anthropic`), through the official `anthropic` Python SDK:
@@ -372,6 +373,17 @@ measures the build on synthetic sources of a million people and a full Athena vo
 "Measured performance" in `docs/architecture.md`).
 
 ## Upgrading
+
+**Mappings reused from the mapping memory are now UNCHECKED, and only within the same source
+vocabulary.** `mapping.memory_auto_approve` now defaults to `false`, and a remembered mapping is
+reused only for a term of the source vocabulary it was approved in (it used to be reused for the
+same description in any vocabulary). A site that relied on the old default will see reused mappings
+(method `memory`) as UNCHECKED in the review sheet, the web app and the report; they are still
+loaded into the ETL while `mapping.use_unchecked_in_etl` is true (its default), flagged for review.
+Set `mapping.memory_auto_approve: true` to approve them automatically as before. Mappings already
+approved in a project's `decisions.json` stay approved; the change applies when terms are mapped
+again. A term whose only remembered match is in another vocabulary now goes to the model, with the
+remembered concept offered as a candidate.
 
 **The default LLM is now a self-hosted open-weight model.** `llm.provider` defaults to
 `openai_compatible` (a model server at `http://127.0.0.1:8080/v1`, model `gpt-oss-120b`). A
