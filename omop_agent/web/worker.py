@@ -58,7 +58,7 @@ def run_job(job_path: Path) -> Job:
 def _run(job: Job, cfg, ws: Workspace, store: JobStore) -> None:
     import psycopg
 
-    from ..etl.runner import _server_hint
+    from ..etl.runner import server_hint
     from ..pipeline import Pipeline, PipelineStopped, SpecInvalid
     from .projects import schema_conflicts_for
 
@@ -101,7 +101,7 @@ def _run(job: Job, cfg, ws: Workspace, store: JobStore) -> None:
     except SystemExit:
         job.status, job.message = "cancelled", "The run was stopped."
     except psycopg.errors.LockNotAvailable as e:  # a lock_timeout of the role or the server (design/validate.py)
-        job.status, job.message = "failed", _server_hint(e)
+        job.status, job.message = "failed", f"{server_hint(e)} ({str(e).strip()[:300]})"
     except Exception as e:
         traceback.print_exc()
         job.status, job.message = "failed", f"{type(e).__name__}: {str(e)[:500]}"

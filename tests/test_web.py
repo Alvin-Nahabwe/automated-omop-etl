@@ -434,6 +434,7 @@ def test_a_run_stopped_by_a_lock_wait_says_so(site, monkeypatch):
     worker._run(job, load_config(cfg_path), ws, store)
     assert job.status == "failed" and "lock_timeout" in job.message, job.message
     assert "not a problem of the ETL spec" in job.message and not job.message.startswith("LockNotAvailable")
+    assert "canceling statement due to lock timeout" in job.message
 
 
 def test_report_is_served_with_a_strict_policy(site):

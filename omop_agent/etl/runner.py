@@ -292,7 +292,7 @@ def _run_step(conn: psycopg.Connection, step: CompiledStep, cfg: ProjectConfig |
         res.error = f"{short_error(e)}. {_privilege_hint(cfg)}"[:1000]
         res.repairable = False  # a grant, not the spec: never sent to the repair agent
     except psycopg.Error as e:
-        hint = _server_hint(e)
+        hint = server_hint(e)
         res.error = f"{short_error(e)}. {hint}"[:1000] if hint else short_error(e)
         if hint:
             res.repairable = False  # the server's limits, not the spec: the repair agent cannot help
@@ -309,7 +309,7 @@ def _run_step(conn: psycopg.Connection, step: CompiledStep, cfg: ProjectConfig |
     return res
 
 
-def _server_hint(e: psycopg.Error) -> str | None:
+def server_hint(e: psycopg.Error) -> str | None:
     """What to do when a step was stopped by the database server rather than by its SQL: out of
     disk, memory or connections (SQLSTATE class 53), a lock it waited for too long (55P03), a
     statement timeout, an administrator's cancel or a shutdown (class 57). None for other errors.

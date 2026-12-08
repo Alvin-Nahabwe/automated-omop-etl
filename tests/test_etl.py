@@ -22,7 +22,7 @@ from omop_agent.etl.compiler import (
     step_label,
     target_tables,
 )
-from omop_agent.etl.runner import _analyzed_after, _run_step, _server_hint, run_etl
+from omop_agent.etl.runner import _analyzed_after, _run_step, server_hint, run_etl
 from omop_agent.report.inspection import _link_stats
 from omop_agent.etl.session import session_sql
 from omop_agent.models import CustomSQL, ETLSpec, FieldMapping, JoinSpec, TableLoadResult, TableMapping
@@ -1804,11 +1804,11 @@ def test_server_limits_are_not_spec_errors():
     """Errors of the database server's limits get a hint naming the setting or resource; others none."""
     import psycopg
 
-    assert "disk space" in _server_hint(psycopg.errors.DiskFull("could not write to file"))
-    assert "memory" in _server_hint(psycopg.errors.OutOfMemory("out of memory"))
-    assert "lock_timeout" in _server_hint(psycopg.errors.LockNotAvailable("canceling statement due to lock timeout"))
-    assert "statement_timeout" in _server_hint(
+    assert "disk space" in server_hint(psycopg.errors.DiskFull("could not write to file"))
+    assert "memory" in server_hint(psycopg.errors.OutOfMemory("out of memory"))
+    assert "lock_timeout" in server_hint(psycopg.errors.LockNotAvailable("canceling statement due to lock timeout"))
+    assert "statement_timeout" in server_hint(
         psycopg.errors.QueryCanceled("canceling statement due to statement timeout"))
-    assert "administrator" in _server_hint(psycopg.errors.QueryCanceled("canceling statement due to user request"))
-    assert _server_hint(psycopg.errors.DivisionByZero("division by zero")) is None
-    assert _server_hint(psycopg.errors.UndefinedColumn("column x does not exist")) is None
+    assert "administrator" in server_hint(psycopg.errors.QueryCanceled("canceling statement due to user request"))
+    assert server_hint(psycopg.errors.DivisionByZero("division by zero")) is None
+    assert server_hint(psycopg.errors.UndefinedColumn("column x does not exist")) is None
