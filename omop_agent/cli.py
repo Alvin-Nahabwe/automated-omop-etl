@@ -171,7 +171,7 @@ llm:
   # itself runs on infrastructure you control: not when a local address forwards to a remote model
   # (an SSH tunnel, a gateway or VPN, an Ollama ":cloud" model).
   # on_premises: true
-  # reasoning_effort: high     # gpt-oss: low | medium | high
+  reasoning_effort: medium     # gpt-oss: low | medium | high; on a CPU, high costs much more time
   # timeout_seconds: 3600      # CPU inference is slow; one call may take minutes
   # record_dir: ./recordings   # save live answers for offline replay
 

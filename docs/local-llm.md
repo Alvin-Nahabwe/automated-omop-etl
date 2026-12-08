@@ -87,14 +87,14 @@ llm:
   provider: openai_compatible
   base_url: http://127.0.0.1:8080/v1   # llama-server; Ollama: http://127.0.0.1:11434/v1
   model: gpt-oss-120b                  # the name the server knows the model by
-  reasoning_effort: high               # gpt-oss: low | medium | high (unset: the server's default)
+  reasoning_effort: medium             # gpt-oss: low | medium | high (unset: the server's default)
   # temperature: 0.2
   # max_tokens: 16384                  # longest answer
   # timeout_seconds: 3600              # one request; CPU answers can take many minutes
   # structured_output: json_schema     # json_schema | json_object | prompt
   # http_retries: 3                    # a dropped connection, 429, 502, 503 or 504 is retried
   # structured_retries: 2              # invalid answers are sent back with the errors
-  # extra_body: {chat_template_kwargs: {reasoning_effort: high}}   # anything else the server reads
+  # extra_body: {chat_template_kwargs: {reasoning_effort: medium}} # anything else the server reads
   # record_dir: ./recordings           # keep the answers for replay and audit
 ```
 
