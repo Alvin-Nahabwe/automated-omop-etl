@@ -3,9 +3,9 @@
 omop-agent needs an LLM for four things: interpreting the source profile, drafting the ETL design,
 choosing standard concepts for source codes, and the repair agent's tool loop. Since this version
 the default is a **self-hosted open-weight model** served on your own machine through an
-OpenAI-compatible API (`llm.provider: openai_compatible`). Prompts never leave your
-infrastructure, so no data goes to a third party and the privacy review gate is not required
-(see "Privacy" below). Claude (`provider: anthropic`) remains available.
+OpenAI-compatible API (`llm.provider: openai_compatible`). Prompts need never leave your
+infrastructure. Once you declare that with `llm.on_premises: true`, no data goes to a third
+party and the privacy review gate is not required (see "Privacy" below). Claude (`provider: anthropic`) remains available.
 
 ## Choosing a model for a CPU-only server
 
@@ -139,13 +139,22 @@ Raise `timeout_seconds` if a single call (a large design table) times out.
 
 ## Privacy
 
-With `provider: openai_compatible` the privacy review gate depends on where the model runs:
+With `provider: openai_compatible`, whether the privacy review gate applies depends on what the
+operator declares, not on the server's address:
 
-* `base_url` on this machine or a private network (`127.0.0.1`, `localhost`, `10.x`, `172.16-31.x`,
-  `192.168.x`, `*.internal`, `*.local`): prompts stay on your infrastructure, so no review is
-  required.
-* any other address: the review is required, as with Claude. If that address is your own server
-  (an internal DNS name, say), set `llm.on_premises: true`.
+* `llm.on_premises: true`: the model runs on infrastructure you control, so prompts stay there.
+  No review is required, and the mapping memory's remembered descriptions from other projects
+  may go into prompts.
+* unset or `false`: the review is required, as with Claude, and the remembered descriptions are
+  left out of prompts. This holds whatever `base_url` is.
+
+A local address does not prove the model is local. `127.0.0.1` can be an SSH tunnel to a rented
+GPU; a private or dotless name can be a gateway or VPN to a hosted API. An Ollama cloud model
+(a model name ending in `:cloud` or `-cloud`) runs in Ollama's cloud while being served through
+the local Ollama API. Set `on_premises: true` only when the model itself runs on your machines.
+`omop-agent status`, `llm-check` and the pipeline log print a warning (and never change the gate)
+when a declared server has a public host or a cloud model name. They also say how to declare
+it when the setting is missing.
 
 The data-minimisation rules apply whatever the model: no patient rows, small-cell suppression,
 identifier columns withheld, and the repair agent can only count.

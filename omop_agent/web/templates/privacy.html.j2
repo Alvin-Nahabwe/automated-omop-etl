@@ -5,6 +5,9 @@
 <h1>Privacy review</h1>
 <p class="sub">What this project sends to the model. Identifier columns are detected automatically, but the rules can miss a column, so a reviewer checks this before the first call, and again whenever the source or the privacy settings change.</p>
 
+{% if undeclared %}
+<div class="card"><p class="small">This project uses a model server whose location has not been declared (<code>llm.on_premises</code> is not set), so this review applies. If the model itself runs on infrastructure you control, not behind a tunnel, a gateway or an Ollama cloud model, set <code>on_premises: true</code> under <code>llm:</code> in the project's <code>omop_agent.yaml</code> and no review is needed.</p></div>
+{% endif %}
 {% if not sends %}
 <div class="card"><p>Not needed: this project's prompts do not leave your own servers (<code>llm.provider: {{ project.cfg.llm.provider }}</code>).</p></div>
 {% elif problem %}

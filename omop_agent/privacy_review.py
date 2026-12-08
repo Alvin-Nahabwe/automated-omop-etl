@@ -10,9 +10,9 @@ identifiers or free text are withheld from then on; they are listed, but they on
 from what was approved, so they don't need a new approval (``also_withheld`` is left out of the
 digest).
 
-Only projects whose prompts leave infrastructure you control need the review: ``llm.provider``
-``anthropic``, or ``openai_compatible`` with a model server elsewhere (see ``llm.on_premises``). A
-self-hosted model on your own server, ``replay`` and ``none`` need none.
+Every project that calls a model needs the review, unless its operator declared the model server
+on premises (``openai_compatible`` with ``llm.on_premises: true``). ``replay`` and ``none`` call no
+model and need none. Where the server's address points is not taken as evidence either way.
 """
 
 from __future__ import annotations
@@ -41,18 +41,62 @@ LATER_SENDS = [
 ]
 
 
-def sends_to_llm(cfg: ProjectConfig) -> bool:
-    """True when this project's prompts leave infrastructure you control (an external LLM API)."""
-    if cfg.llm.provider == "anthropic":
-        return True
-    if cfg.llm.provider == "openai_compatible":
-        from .llm.openai_compatible import endpoint_is_private
+DECLARE_ON_PREMISES = (
+    "llm.on_premises is not set, so the privacy review applies. If the model itself runs on "
+    "infrastructure you control (not a tunnel, gateway or cloud model behind a local address), "
+    "set `on_premises: true` under `llm:` in omop_agent.yaml and no review is needed."
+)
 
-        on_premises = cfg.llm.on_premises
-        if on_premises is None:
-            on_premises = endpoint_is_private(cfg.llm.base_url)
-        return not on_premises
-    return False
+
+def sends_to_llm(cfg: ProjectConfig) -> bool:
+    """True unless this project's prompts are known to stay on infrastructure you control.
+
+    Known means: no model is called (``replay``, ``none``), or the operator declared an
+    ``openai_compatible`` server on premises (``llm.on_premises: true``). The address of the model
+    server is not evidence: a local address can front a remote model (an SSH tunnel, a gateway, an
+    Ollama cloud model), so it only feeds the advisory :func:`on_premises_warnings`.
+    """
+    if cfg.llm.provider in ("replay", "none"):
+        return False
+    if cfg.llm.provider == "openai_compatible":
+        return cfg.llm.on_premises is not True
+    return True
+
+
+def declare_hint(cfg: ProjectConfig) -> str | None:
+    """How to declare the model server on premises, for a project that has not said either way."""
+    if cfg.llm.provider == "openai_compatible" and cfg.llm.on_premises is None:
+        return DECLARE_ON_PREMISES
+    return None
+
+
+def on_premises_warnings(cfg: ProjectConfig) -> list[str]:
+    """Reasons to doubt a declared ``llm.on_premises: true``. Advisory: they never change the gate.
+
+    They name the server's host only (never the full URL, which can carry a user and password)."""
+    llm = cfg.llm
+    if llm.provider != "openai_compatible" or llm.on_premises is not True:
+        return []
+    from urllib.parse import urlparse
+
+    from .llm.openai_compatible import endpoint_is_private
+
+    out = []
+    try:
+        host = urlparse(llm.base_url or "").hostname
+    except ValueError:  # a malformed address: reported below; the gate does not depend on it
+        host = None
+    if not host:
+        out.append("llm.on_premises is true, but no host could be read from llm.base_url: check where the model runs.")
+    elif not endpoint_is_private(f"http://[{host}]" if ":" in host else f"http://{host}"):
+        out.append(f"llm.on_premises is true, but the model server's host ({host}) is a public address: "
+                   "check that it is your own server.")
+    model = (llm.model or "").lower()
+    if model.endswith((":cloud", "-cloud")):
+        # the name is not echoed: it is free text, and the log is printed with markup
+        out.append("llm.on_premises is true, but llm.model ends in ':cloud' or '-cloud': an Ollama cloud "
+                   "model runs in Ollama's cloud, not on the server at base_url.")
+    return out
 
 
 def review_path(ws: Workspace) -> Path:

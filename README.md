@@ -9,7 +9,7 @@ in code or drafted by an LLM and then checked in code. The agent stops for human
 judgement matters, and it keeps fixing its own ETL until the data-quality gate passes.
 
 The LLM is a **self-hosted open-weight model** by default (gpt-oss-120b on a CPU server, served
-by llama.cpp, Ollama or vLLM), so prompts never leave your infrastructure. Claude can be used
+by llama.cpp, Ollama or vLLM), so prompts need never leave your infrastructure. Claude can be used
 instead. See [docs/local-llm.md](docs/local-llm.md).
 
 | OHDSI pipeline step | Tool you would use | What `omop-agent` does |
@@ -139,7 +139,8 @@ example WHO `ICD10` when only `ICD10CM` was selected).
 * `vocabulary.athena_dir`: an unzipped Athena download.
 * `llm`: `provider` (`openai_compatible` (default) | `anthropic` | `replay` | `none`), `model`,
   `base_url` (default `http://127.0.0.1:8080/v1`, llama-server), `reasoning_effort`,
-  `timeout_seconds`, `structured_retries`, `on_premises`, `record_dir`/`replay_dir`. With
+  `timeout_seconds`, `structured_retries`, `on_premises` (`true` only when the model runs on your
+  own machines; see "Privacy and safety"), `record_dir`/`replay_dir`. With
   `anthropic`: `model` (default `claude-opus-5-5`) and `effort`. See
   [docs/local-llm.md](docs/local-llm.md).
 * `privacy`: `min_cell_count` (default 5), `send_values_to_llm`, extra `pii_columns`.
@@ -231,11 +232,16 @@ Health data is sensitive, so these rules are enforced in code rather than left t
   mapping; the validator rejects them. List extra identifier columns in `privacy.pii_columns`,
   and columns flagged by mistake (a CD4 count) in `privacy.not_pii_columns` (their values are
   collected the next time the source is profiled).
-* **Prompts stay on your servers by default.** With a self-hosted model on this machine or a
-  private network address, nothing leaves your infrastructure.
-* **A person checks what will be sent before an external model is first called.** Detection is
-  heuristic, so a project whose prompts leave your servers (Claude, or a model server at a
-  public address not marked `llm.on_premises: true`) stops for a *privacy review*: the withheld
+* **Prompts stay on your servers by default.** With a self-hosted model that runs on your own
+  machines, nothing leaves your infrastructure. The operator declares that with
+  `llm.on_premises: true`. The model server's address is not taken as proof: a local address
+  can forward to a remote model (an SSH tunnel, a gateway, an Ollama `:cloud` model). A
+  declaration that looks doubtful gets a warning but is not overridden: a public host, or a
+  model name ending in `:cloud` or `-cloud`.
+* **A person checks what will be sent before a model not declared on premises is first called.**
+  Detection is heuristic, so a project whose prompts may leave your servers stops for a
+  *privacy review*. That covers Claude, and an `openai_compatible` server without
+  `llm.on_premises: true`. The review shows the withheld
   columns and the profile exactly as the model will see it (`work/privacy_review.md`, or the
   Privacy tab of the web app). Nothing is sent until a reviewer approves it, and a re-staged
   source or a changed privacy setting needs a new approval.
@@ -334,7 +340,8 @@ term whose description reviewers already mapped takes their concept without a mo
 `memory`; approved unless `mapping.memory_auto_approve: false`), and for other terms the concepts
 chosen for the most similar reviewed terms join the candidates and are listed in the prompt as
 examples. Only human approvals are remembered, only terms seen at least `min_cell_count` times,
-and the remembered descriptions go into prompts only when the model runs on your own servers.
+and the remembered descriptions go into prompts only for a model declared to run on your own
+servers (`llm.on_premises: true`).
 
 With **Claude** (`provider: anthropic`), through the official `anthropic` Python SDK:
 
@@ -378,8 +385,19 @@ measures the build on synthetic sources of a million people and a full Athena vo
 project whose `omop_agent.yaml` names no provider used Claude before and uses the local server
 now: add `provider: anthropic` to keep Claude, or start a model server (see
 [docs/local-llm.md](docs/local-llm.md)) and run `omop-agent llm-check`. Projects that name
-`anthropic`, `replay` or `none` are unchanged. With a local server the privacy review gate is no
-longer required, since nothing leaves your infrastructure.
+`anthropic`, `replay` or `none` are unchanged.
+
+**Where the model runs is now declared, not inferred from its address.** Earlier versions skipped
+the privacy review for an `openai_compatible` server at a loopback, private-network,
+`.local`/`.internal` or dotless address (such as the compose `llm` service at
+`http://llm:8080/v1`). They also put other projects' remembered source descriptions into its
+prompts. Such an address can forward to a model elsewhere, so both now need
+`llm.on_premises: true` in the project's `omop_agent.yaml`. Without that line, a project that
+skipped the review before stops at it on its next model call, and the mapping memory still
+supplies concepts but not the remembered descriptions. If the model really runs on your own
+machines, add the line under `llm:` in each project; otherwise have a reviewer approve the
+privacy review. `omop-agent status` says which applies. Projects created with `omop-agent init`
+now carry the line commented out.
 
 Updating to the version with the conventions above ("What the build does beyond the mappings")
 changes the CDM that an unchanged spec builds. The first build of a project after the update says

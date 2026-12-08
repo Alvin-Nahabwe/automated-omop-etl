@@ -106,14 +106,19 @@ class Pipeline:
 
     def _privacy_gate(self) -> None:
         """Before any step that sends source data to the model: the privacy review must be approved."""
-        from .privacy_review import REVIEW_MD, refresh, sends_to_llm
+        from .privacy_review import REVIEW_MD, declare_hint, on_premises_warnings, refresh, sends_to_llm
 
         if self._privacy_checked:
             return
+        for warning in on_premises_warnings(self.cfg):
+            self.log(f"  ! {warning}")
         if not sends_to_llm(self.cfg):
             if self.ws.stage_status("privacy") == "awaiting_review":
                 self.ws.mark("privacy", "done", note="prompts do not leave your own servers")
             return
+        hint = declare_hint(self.cfg)
+        if hint:
+            self.log(f"  {hint}")
         if not self.ws.profile_json.exists() or refresh(self.cfg, self.ws) is None:
             raise RuntimeError(
                 "Profile the source first (`omop-agent profile`): the privacy review is built from the "
