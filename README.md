@@ -420,13 +420,10 @@ now: add `provider: anthropic` to keep Claude, or start a model server (see
 [docs/local-llm.md](docs/local-llm.md)) and run `omop-agent llm-check`. Projects that name
 `anthropic`, `replay` or `none` are unchanged.
 
-**The bundle's model server image is pinned.** `deploy/compose.yaml` now runs
-`ghcr.io/ggml-org/llama.cpp:server-b13043`, pinned by digest, instead of the moving `:server` tag,
-with the prompt cache in RAM off (`LLM_CACHE_RAM`, default 0). An install that set
-`LLAMA_CPP_IMAGE` keeps its own image. To move to a newer llama.cpp release, set
-`LLAMA_CPP_IMAGE` in `.env` to its `server-bNNNNN` tag and digest and run `omop-agent llm-check`.
-Projects created with `omop-agent init` now set `reasoning_effort: medium` (gpt-oss's own
-default); existing projects are unchanged.
+The deploy bundle's `llm` service runs llama.cpp release b13043, pinned by digest, with its
+prompt cache in RAM off (`LLM_CACHE_RAM`, default 0); `LLAMA_CPP_IMAGE` in `.env` selects another
+release (docs/deploy.md, "Updating"). Projects created with `omop-agent init` set
+`reasoning_effort: medium`, gpt-oss's own default; existing projects are unchanged.
 
 **Where the model runs is now declared, not inferred from its address.** Earlier versions skipped
 the privacy review for an `openai_compatible` server at a loopback, private-network,

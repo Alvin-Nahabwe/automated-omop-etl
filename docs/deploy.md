@@ -67,6 +67,8 @@ Edit `.env`:
 * `LLM_MODEL_FILE`, `LLM_MODEL_NAME`, `LLM_CONTEXT`: the model's GGUF file in `models/` (the first
   part, for a model split into several files), the
   name projects use for it, and its context length. The defaults are for gpt-oss-120b.
+* `LLAMA_CPP_IMAGE`: only to run another llama.cpp release than the pinned one, or to pull it
+  from a mirror (see "Updating").
 * `ANTHROPIC_API_KEY`: your Claude API key, only if projects will use Claude.
 * `ATHENA_DOWNLOAD_URL`: the link Athena e-mails you, if you download the vocabulary here.
   Treat it like a password.
@@ -267,6 +269,30 @@ docker compose up -d --build
 ```
 
 Accounts, projects, approvals and the database are kept.
+
+`docker compose up` leaves the model server alone, because it is in the `llm` profile. After an
+update that changes it, or after setting `LLAMA_CPP_IMAGE`, recreate it:
+
+```bash
+docker compose --profile llm up -d llm
+```
+
+The bundle runs llama.cpp release b13043, pinned by digest. To move to a newer release, read the
+digest of its `server-b<release>` tag from the `Digest:` line of:
+
+```bash
+docker buildx imagetools inspect ghcr.io/ggml-org/llama.cpp:server-b13043
+```
+
+with that release's number in place of 13043. Set
+`LLAMA_CPP_IMAGE=ghcr.io/ggml-org/llama.cpp:server-b<release>@sha256:<digest>` in `.env`, recreate
+the service as above, and check it with
+`docker compose run --rm app llm-check -c /srv/projects/<name>/omop_agent.yaml`. When a digest is
+given the tag is not checked: a new tag with the old digest still runs the old image.
+
+Run on 2026-12-08: the `imagetools inspect` command, which printed
+`Digest: sha256:fd349ea1bebb5b2eb1e31987260d955261d6c9f2d72bf7768d7922e76f0dcb1a`. Not run: the
+`--profile llm up` and `llm-check` commands inside the bundle.
 
 An update can change the CDM that an unchanged design builds. The update that added one row per
 key, the observation-period merge, routing by domain and the eras does: the first build of each

@@ -45,8 +45,9 @@ llama-server -m /models/gpt-oss-120b-MXFP4.gguf \
 Run on 2026-12-08 with gpt-oss-20b (`-t 4`) on a 4-core, 15 GB machine: `/health` answered
 `{"status":"ok"}` and `omop-agent llm-check` passed 6 of 6 checks. Not run with the 120b.
 Run again the same day on `llama-server` built from tag b13043 (commit 6606b17, the source
-revision of the pinned image), with the compose file's arguments, `LLAMA_ARG_CACHE_RAM=0` and
-`reasoning_effort: medium`: `llm-check` passed 6 of 6. The image itself was not pulled here.
+revision of the pinned image), on amd64, with gpt-oss-20b, `--jinja -c 32768 -np 1 -t 4`,
+`LLAMA_ARG_CACHE_RAM=0` and `reasoning_effort: medium`: `llm-check` passed 6 of 6. The image
+itself was not pulled or run here.
 
 * `--jinja` uses the model's own chat template. It is required: without it llama-server does not
   return tool calls, and the repair agent cannot work.
