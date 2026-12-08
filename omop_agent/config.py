@@ -224,7 +224,10 @@ class MappingConfig(_Base):
         "(vocab/memory.py): reused for the same terms and shown to the model for similar ones. Unset: no memory.",
     )
     memory_auto_approve: bool = Field(
-        True, description="Approve a concept reused from the mapping memory (otherwise it is UNCHECKED)."
+        False,
+        description="Approve a concept reused from the mapping memory without a reviewer (default false: it is "
+        "UNCHECKED, loaded into the ETL while mapping.use_unchecked_in_etl is on, and flagged for review). "
+        "Reuse is only within the same source vocabulary.",
     )
 
     @field_validator("memory_path", mode="before")

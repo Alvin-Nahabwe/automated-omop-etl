@@ -1029,9 +1029,10 @@ class _VocabMapper:
         return cand.model_copy(update={"score": score})
 
     def _reuse(self, t: SourceTerm) -> MappingDecision | None:
-        """The concept reviewers chose for the same description, when they all chose the same one
-        and it is still valid for ``t``."""
-        same = self.memory.same(t.source_name) if self.memory is not None else []
+        """The concept reviewers chose for the same description in the same source vocabulary, when
+        they all chose the same one and it is still valid for ``t``. It is approved only when
+        ``mapping.memory_auto_approve`` is on; otherwise a reviewer confirms it."""
+        same = self.memory.same(t.source_name, t.source_vocabulary_id) if self.memory is not None else []
         if not same or len({r.target_concept_id for r in same}) != 1:
             return None
         cand = self._remembered_concept(t, same[0])
@@ -1056,7 +1057,9 @@ class _VocabMapper:
             hits,
             **_target(cand),
             equivalence=(r.equivalence if r.equivalence and r.equivalence != "UNMATCHED" else "EQUIVALENT"),
-            confidence=1.0,
+            # an approval keeps 1.0 (a person chose it); a mapping waiting for review shows how
+            # alike the wording is, as 'lexical' does, not a certainty nobody has given
+            confidence=1.0 if auto else cand.score,
             status="APPROVED" if auto else "UNCHECKED",
             method="memory",
             rationale=why + ("" if t.auto_approve else MIXED_DOMAINS_NOTE),

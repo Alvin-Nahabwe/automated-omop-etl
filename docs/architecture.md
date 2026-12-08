@@ -498,6 +498,31 @@ stands even for an expression that converts explicitly (`::timestamptz AT TIME Z
 which keeps the instant): such a column needs `etl.timezone`, and the design prompt says so. Offsets
 too rare to list count towards "several" only next to a listed one.
 
+## Mapping codes: the mapping memory
+
+The mapping stage (`vocab/mapper.py`) has no section of its own above; this records one decision
+in it. The mapping memory (`vocab/memory.py`) is used in two ways, with different trust:
+
+* **Reuse** (`MappingMemory.same(name, source_vocabulary_id)`, `_VocabMapper._reuse`): a term takes
+  the concept reviewers chose for the same normalised description, and only from remembered
+  entries of the **same source vocabulary**. The same words mean different things in different
+  source vocabularies (a code system's own meaning of "Potassium" or "1"), and a lookup that
+  ignored the vocabulary would carry an approval across them. The argument is required, so a
+  caller cannot leave it out. The reused mapping is **UNCHECKED** (method `memory`) unless
+  `mapping.memory_auto_approve` is true; the default was true before and is now false, because a
+  person approved the concept for a term in another project, not for this one. Its confidence
+  is the wording similarity of the term and the concept (as for `lexical`), 1.0 only when it is
+  auto-approved. UNCHECKED mappings are loaded into the ETL while `mapping.use_unchecked_in_etl`
+  is true, and the report flags them.
+* **Retrieval** (`MappingMemory.similar`, `_VocabMapper._recall`): the concepts of similar
+  remembered terms join the candidates and the prompt's examples. This stays across source
+  vocabularies: it only offers candidates the model weighs and a reviewer sees, and a decision
+  still comes from a model answer or a person, never from the memory alone.
+
+Consequences for existing sites are in the README, "Upgrading". Not changed here: which flags a
+remembered entry carries for the LLM boundary, the near-miss similarity score, and the order of
+the small-cell check against reuse (`docs/deferred.md`, row 2).
+
 ## Quality gate and repair loop
 
 The built-in checks re-implement the Data Quality Dashboard field- and table-level checks in
