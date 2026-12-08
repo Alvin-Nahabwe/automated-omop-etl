@@ -824,7 +824,10 @@ dotless addresses. That was wrong whenever a local address fronts a remote model
 tunnel, a gateway or VPN, or an Ollama `:cloud` model served through the local API. So the
 address now feeds only `on_premises_warnings`, which is advisory. It flags a declared server
 whose host is public or whose model name ends in `:cloud`/`-cloud`, and names the host only,
-never the URL with its credentials. `init` writes the line commented out, so a new project
+never the URL with its credentials. Nor does a log line: httpx logs each request at INFO with the
+full URL, so `llm/base.py` sets the `httpx` logger (the `openai_compatible` client, and the
+Anthropic SDK before 2.x) and the `httpx2` logger (the Anthropic SDK 2.x) to WARNING whatever the
+root logger's level; a person tracing requests sets them back after import. `init` writes the line commented out, so a new project
 gates until someone declares it. The demo does not declare it either: its data is synthetic and
 it runs with gates skipped, so the only effect is that it does not send other projects'
 remembered text. This is a behaviour change for existing sites (README, "Upgrading"). The

@@ -208,8 +208,9 @@ class OpenAICompatibleLLM(LLMClient):
         if self.cfg.reasoning_effort:
             body.setdefault("reasoning_effort", self.cfg.reasoning_effort)
         url = f"{self.base_url}/chat/completions"
-        # encoded here, as httpx would (json=), so that a body that cannot be UTF-8 (an unpaired
-        # surrogate in a prompt) is not mistaken for an unusable llm.base_url below
+        # encoded here, with the settings httpx 0.28+ uses for json= (compact, UTF-8; httpx 0.27
+        # sent ASCII escapes with spaces, the same JSON), so that a body that cannot be UTF-8 (an
+        # unpaired surrogate in a prompt) is not mistaken for an unusable llm.base_url below
         try:
             content = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
         except UnicodeEncodeError as e:

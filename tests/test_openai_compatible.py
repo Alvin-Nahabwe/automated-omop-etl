@@ -503,17 +503,26 @@ def test_the_served_model_lookup_names_the_server_without_credentials(caplog):
     assert "pw-secret" not in caplog.text
 
 
-def test_a_request_that_cannot_be_encoded_is_not_called_a_url_problem():
+def test_a_request_that_cannot_be_encoded_is_not_called_a_url_problem(tmp_path):
     """A lone surrogate in the prompt cannot be sent as UTF-8: the error says so, rather than
-    blaming llm.base_url (both are UnicodeErrors), and nothing is sent or retried."""
+    blaming llm.base_url (both are UnicodeErrors), and nothing is sent or retried. With a workspace
+    (every pipeline run) the call record and the audit line are still written, so the error that
+    reaches the stage is this LLMError, not a UnicodeEncodeError from writing the record."""
+    ws = Workspace(tmp_path / "w")
     server = Server(reply('{"value": 1}'))
     sleeps: list[float] = []
     with pytest.raises(LLMError) as e:
-        llm_for(server, sleeps=sleeps).structured(stage="s", key="k", system="", prompt="bad \ud800 text", output=Answer)
+        llm_for(server, ws, sleeps).structured(stage="s", key="k\udcff", system="", prompt="bad \ud800 text",
+                                               output=Answer)
     msg = str(e.value)
     assert "llm.base_url" not in msg and "could not be encoded" in msg, msg
     assert server.requests == [] and sleeps == []
     assert e.value.__cause__ is None and e.value.__suppress_context__
+    [path] = (ws.root / "llm_calls").glob("*.json")
+    record = json.loads(path.read_text())
+    assert record["prompt"] == "bad \ud800 text" and "could not be encoded" in record["error"]
+    [logged] = [a for a in ws.read_audit() if a["event"] == "llm_call"]
+    assert logged["key"] == "k\udcff" and "could not be encoded" in logged["error"]
 
 
 @pytest.mark.parametrize("level", ["INFO", "DEBUG"])
@@ -534,11 +543,22 @@ def test_no_credential_reaches_the_log_at_any_level(level, caplog):
 
 
 def test_the_anthropic_client_does_not_log_request_urls_either(caplog):
-    """The Anthropic SDK sends through httpx too, and llm.base_url may name a gateway with credentials:
-    httpx's request lines stay off with the root logger at INFO."""
-    import logging
+    """The Anthropic SDK has its own HTTP client (httpx2 in anthropic 2.x, httpx before), and
+    llm.base_url may name a gateway with credentials: with the root logger at INFO, no request
+    line carries them."""
+    anthropic = pytest.importorskip("anthropic")
+    httpx2 = pytest.importorskip("httpx2")
 
-    import omop_agent.llm.anthropic_client  # noqa: F401
+    from omop_agent.llm.anthropic_client import AnthropicLLM
+
+    def gateway(request):
+        return httpx2.Response(200, json={
+            "id": "m", "type": "message", "role": "assistant", "model": "x", "content": [{"type": "text", "text": "hi"}],
+            "stop_reason": "end_turn", "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}})
 
     caplog.set_level("INFO")
-    assert not logging.getLogger("httpx").isEnabledFor(logging.INFO)
+    client = anthropic.Anthropic(base_url="http://user:pw-secret@gw.local:8443/?key=q-secret", api_key="sk-x",
+                                 max_retries=0, http_client=httpx2.Client(transport=httpx2.MockTransport(gateway)))
+    llm = AnthropicLLM(LLMConfig(provider="anthropic"), client=client)
+    llm.client.messages.create(model="x", max_tokens=5, messages=[{"role": "user", "content": "hi"}])
+    assert "pw-secret" not in caplog.text and "q-secret" not in caplog.text, caplog.text
