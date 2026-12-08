@@ -14,7 +14,7 @@ from omop_agent.db import Schemas, execute, list_columns, list_tables, row_count
 from omop_agent.design.designer import DESIGN_SYSTEM, design_etl, reference_concepts_text
 from omop_agent.design.render import render_spec_md
 from omop_agent.design.validate import SpecIssue, sql_safety_issues, validate_spec, validate_table_mapping
-from omop_agent.llm import NullLLM, ReplayLLM
+from omop_agent.llm import LLMError, LLMUnavailable, NullLLM, ReplayLLM
 from omop_agent.llm.replay import save_recording
 from omop_agent.models import (
     ColumnProfile,
@@ -861,6 +861,136 @@ def test_design_keeps_remaining_issues(staged, tmp_path):
     issues = json.loads((ws.root / "design_issues.json").read_text())
     assert any(i["severity"] == "error" and i["target_field"] == "death_date" for i in issues)
     assert [e["key"] for e in ws.read_audit() if e["event"] == "design_revision_unavailable"] == ["table:death:revision1"]
+
+
+class _FlakyModel(ReplayLLM):
+    """Recorded answers from a 'model' that fails once on the calls listed in ``fail_on``, and that
+    takes part in the answer journal like a live provider does."""
+
+    def __init__(self, replay_dir, ws, fail_on=()):
+        super().__init__(replay_dir, ws)
+        self.fail_on = set(fail_on)
+        self.asked: list[str] = []
+
+    def answer_identity(self):
+        return {"provider": "flaky", "model": "test"}
+
+    def structured(self, *, stage, key, system, prompt, output):
+        self.asked.append(key)
+        if key in self.fail_on:
+            self.fail_on.discard(key)
+            raise LLMError(f"{stage}/{key}: RemoteProtocolError: Server disconnected without sending a response")
+        return super().structured(stage=stage, key=key, system=system, prompt=prompt, output=output)
+
+
+@pytest.mark.postgres
+def test_a_design_that_failed_part_way_resumes(staged, tmp_path):
+    """The model server died on the fifth table (measurement): the rerun asks only for it and the rest."""
+    conn, schemas, cfg = staged
+    ref = load_ref()
+    replay = tmp_path / "replay"
+    record_reference(replay, ref)
+    ws = Workspace(tmp_path / "work")
+    profile = profile_from_db(conn, schemas)
+    order = ["plan", "table:person", "table:visit_occurrence", "table:condition_occurrence", "table:drug_exposure",
+             "table:measurement", "table:death", "table:observation_period"]  # the drafting order
+
+    first = _FlakyModel(replay, ws, fail_on={"table:measurement"})
+    with pytest.raises(LLMError, match="Server disconnected"):
+        design_etl(profile, None, cfg, first, conn, schemas, ws)
+    assert first.asked == order[:6] and not ws.spec_yaml.exists()
+    assert len(list((ws.llm_answers_dir / "design").glob("*.json"))) == 5
+
+    again = _FlakyModel(replay, ws)
+    spec = design_etl(profile, None, cfg, again, conn, schemas, ws)
+    assert again.asked == order[5:]  # nothing asked again for the plan and the four tables already drafted
+    assert spec.model_dump() == ref.model_dump()
+    assert [e["key"] for e in ws.read_audit() if e["event"] == "llm_answer_reused"] == order[:5]
+    # a finished design leaves nothing behind, so the next one is a new draft
+    assert list((ws.llm_answers_dir / "design").glob("*.json")) == []
+    third = _FlakyModel(replay, ws)
+    design_etl(profile, None, cfg, third, conn, schemas, ws)
+    assert third.asked == order
+
+
+@pytest.mark.postgres
+def test_a_design_asked_to_start_over_does_not_resume(staged, tmp_path):
+    conn, schemas, cfg = staged
+    replay = tmp_path / "replay"
+    record_reference(replay, load_ref())
+    ws = Workspace(tmp_path / "work")
+    profile = profile_from_db(conn, schemas)
+    with pytest.raises(LLMError):
+        design_etl(profile, None, cfg, _FlakyModel(replay, ws, fail_on={"table:death"}), conn, schemas, ws)
+    assert list((ws.llm_answers_dir / "design").glob("*.json"))
+    again = _FlakyModel(replay, ws)
+    design_etl(profile, None, cfg, again, conn, schemas, ws, resume=False)
+    assert again.asked[0] == "plan" and len(again.asked) == 8
+    assert [e for e in ws.read_audit() if e["event"] == "llm_answer_reused"] == []
+
+
+@pytest.mark.postgres
+def test_a_changed_prompt_is_not_answered_from_the_journal(staged, tmp_path):
+    """E.g. a changed privacy setting changes what the prompts show: every call is made again."""
+    conn, schemas, cfg = staged
+    replay = tmp_path / "replay"
+    record_reference(replay, load_ref())
+    ws = Workspace(tmp_path / "work")
+    profile = profile_from_db(conn, schemas)
+    with pytest.raises(LLMError):
+        design_etl(profile, None, cfg, _FlakyModel(replay, ws, fail_on={"table:death"}), conn, schemas, ws)
+    annotations = SourceAnnotations(tables=[], columns=[], notes=["individuals.sex code 9 means unknown."])
+    again = _FlakyModel(replay, ws)
+    design_etl(profile, annotations, cfg, again, conn, schemas, ws)
+    assert len(again.asked) == 8
+
+
+@pytest.mark.postgres
+def test_a_server_that_goes_away_during_a_revision_stops_the_design(staged, tmp_path):
+    """A live server that cannot be reached for a revision (it was killed and did not come back within
+    the retries) stops the design so the rerun resumes; it is not saved with the error unrevised.
+    A recording that has no revision (replay) still keeps the remaining issue, as before."""
+    conn, schemas, cfg = staged
+    ref = load_ref()
+    replay = tmp_path / "replay"
+    record_reference(replay, ref)
+    broken = drop_field(ref, "person", "year_of_birth")
+    save_recording(replay, "design", "table:person",
+                   {"kind": "structured", "output": broken.mapping_for("person").model_dump(mode="json")})
+    save_recording(replay, "design", "table:person:revision1",
+                   {"kind": "structured", "output": ref.mapping_for("person").model_dump(mode="json")})
+    ws = Workspace(tmp_path / "work")
+    profile = profile_from_db(conn, schemas)
+
+    class Down(_FlakyModel):
+        def structured(self, *, stage, key, system, prompt, output):
+            if key == "table:person:revision1" and "down" in self.fail_on:
+                self.asked.append(key)
+                raise LLMUnavailable("cannot reach the model server at http://127.0.0.1:8080/v1 (connection refused)")
+            return super().structured(stage=stage, key=key, system=system, prompt=prompt, output=output)
+
+    with pytest.raises(LLMUnavailable, match="cannot reach"):
+        design_etl(profile, None, cfg, Down(replay, ws, fail_on={"down"}), conn, schemas, ws)
+    assert not ws.spec_yaml.exists()
+    again = Down(replay, ws)
+    spec = design_etl(profile, None, cfg, again, conn, schemas, ws)
+    assert again.asked == ["table:person:revision1"]  # the drafts were kept; only the revision is asked
+    assert spec.model_dump() == ref.model_dump()
+
+
+@pytest.mark.postgres
+def test_a_saved_design_whose_answers_cannot_be_removed_says_so(staged, tmp_path, monkeypatch):
+    """Otherwise the next `omop-agent design` would quietly reuse every answer instead of drafting anew."""
+    from omop_agent.llm.resume import AnswerJournal
+
+    conn, schemas, cfg = staged
+    replay = tmp_path / "replay"
+    record_reference(replay, load_ref())
+    ws = Workspace(tmp_path / "work")
+    monkeypatch.setattr(AnswerJournal, "clear", lambda self: False)
+    with pytest.raises(RuntimeError, match="cannot be removed"):
+        design_etl(profile_from_db(conn, schemas), None, cfg, _FlakyModel(replay, ws), conn, schemas, ws)
+    assert ws.spec_yaml.exists()
 
 
 def test_design_needs_an_llm(tmp_path):

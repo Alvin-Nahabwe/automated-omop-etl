@@ -180,6 +180,13 @@ def test_api_key_env_fallback(monkeypatch):
     assert llm.client.api_key == "sk-ant-test"
 
 
+def test_anthropic_transport_retries_follow_the_setting(monkeypatch):
+    """The SDK retries 408, 409, 429 and 5xx itself; llm.http_retries sets how often."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    assert AnthropicLLM(LLMConfig(provider="anthropic")).client.max_retries == 3
+    assert AnthropicLLM(LLMConfig(provider="anthropic", http_retries=0)).client.max_retries == 0
+
+
 def _col(name, values=None, **kw):
     return ColumnProfile(
         name=name, inferred_type="string", n_rows=100, n_null=0, n_distinct=len(values or []), unique=False,

@@ -92,6 +92,7 @@ llm:
   # max_tokens: 16384                  # longest answer
   # timeout_seconds: 3600              # one request; CPU answers can take many minutes
   # structured_output: json_schema     # json_schema | json_object | prompt
+  # http_retries: 3                    # a dropped connection, 429, 502, 503 or 504 is retried
   # structured_retries: 2              # invalid answers are sent back with the errors
   # extra_body: {chat_template_kwargs: {reasoning_effort: high}}   # anything else the server reads
   # record_dir: ./recordings           # keep the answers for replay and audit
@@ -145,6 +146,23 @@ once and reviewed by people, and the build, the checks and re-runs do not call t
 
 The calls are independent of each other's timing, so a slow server only makes the stages slower.
 Raise `timeout_seconds` if a single call (a large design table) times out.
+
+When the server fails during a call:
+
+* **The same request is sent again** after a dropped or refused connection (the server was killed
+  and is restarting), or an HTTP 429, 502, 503 (llama-server answers 503 "Loading model" while it
+  loads) or 504: up to `http_retries` times (default 3), after 5, 10 and 20 seconds, or the
+  server's `Retry-After` (at most 60 s). Not after 400 (e.g. the prompt is longer than the
+  context), 401/403, 500, or a read timeout: the server worked on the request for
+  `timeout_seconds`, and the same request would take as long again. Each retry is logged as
+  `llm_http_retry` in `work/audit.jsonl`.
+* **A design that fails part-way resumes.** Each validated design answer is kept in
+  `work/llm_answers/design/` (readable by its owner only) until the design is saved. The next
+  `omop-agent run` (or `omop-agent design`) answers the requests it has already answered from
+  there, logged as `llm_answer_reused`, and asks the model only for the rest. A request is reused
+  only if it is identical: the same provider, model, `base_url`, sampling settings, stage, key,
+  system prompt, prompt and schema. A changed privacy setting or note changes the prompts, so they
+  are asked again. `--redesign` and `--fresh` discard the kept answers and draft anew.
 
 ## Privacy
 

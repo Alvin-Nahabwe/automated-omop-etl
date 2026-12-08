@@ -42,12 +42,21 @@ class AnthropicLLM(LLMClient):
             api_key = next((os.environ[v] for v in cfg.api_key_env if os.environ.get(v)), None)
             # With no key in the listed variables, the SDK falls back to ANTHROPIC_AUTH_TOKEN or
             # an `ant auth login` profile.
-            kwargs: dict[str, Any] = {"base_url": cfg.base_url} if cfg.base_url else {}
+            # The SDK retries with backoff itself (408, 409, 429 and 5xx: _should_retry in anthropic 2.18).
+            kwargs: dict[str, Any] = {"max_retries": cfg.http_retries}
+            if cfg.base_url:
+                kwargs["base_url"] = cfg.base_url
             if api_key:
                 kwargs["api_key"] = api_key
             client = anthropic.Anthropic(**kwargs)
         self.client = client
         self.record_dir: Path | None = cfg.record_dir
+
+    def answer_identity(self) -> dict[str, Any] | None:
+        return {
+            "provider": self.provider, "model": self.cfg.model, "base_url": str(getattr(self.client, "base_url", self.cfg.base_url)),
+            "effort": self.cfg.effort, "use_fallbacks": self.cfg.use_fallbacks, "max_tokens": self.cfg.max_tokens,
+        }
 
     def _common(self, system: str) -> dict[str, Any]:
         kwargs: dict[str, Any] = {

@@ -25,7 +25,7 @@ import yaml
 from ..cdm.spec import DERIVED_ERAS, LOAD_ORDER, load_cdm_spec
 from ..config import EtlConfig, ProjectConfig
 from ..db import Schemas, fetch_all, qi, short_error
-from ..llm import LLMClient, LLMUnavailable
+from ..llm import LLMClient, LLMUnavailable, ReplayMissing
 from ..models import (
     ETLSpec,
     FieldMapping,
@@ -591,8 +591,23 @@ def design_etl(
     schemas: Schemas,
     ws: Workspace | None = None,
     max_revisions: int = 2,
+    resume: bool = True,
 ) -> ETLSpec:
-    """Plan, map each table, validate and revise. Returns the spec (also saved to ``ws``)."""
+    """Plan, map each table, validate and revise. Returns the spec (also saved to ``ws``).
+
+    With ``ws``, each answer is kept until the design is saved (``work/llm_answers/design``), so a
+    design that failed part-way (the model server was killed) resumes on the next run: a request
+    identical to one already answered is not sent again. ``resume=False`` (the user asked for a new
+    draft) discards the kept answers first.
+    """
+    journal = None
+    if ws is not None:
+        from ..llm.resume import AnswerJournal
+
+        journal = AnswerJournal(ws, "design")
+        if not resume:
+            journal.clear()  # if that fails, the journal is not used (see AnswerJournal.clear)
+        llm = journal.wrap(llm)
     system = design_system(reference_concepts_text(conn, schemas), _vocabularies_text(conn, schemas), annotations, cfg)
 
     try:
@@ -664,7 +679,10 @@ def design_etl(
                     prompt=_revision_prompt(prompts[i], spec.table_mappings[i], errors),
                     output=TableMapping,
                 )
-            except LLMUnavailable as e:
+            except ReplayMissing as e:
+                # a recording without this revision: keep the issue for the reviewer. A live server that
+                # cannot be reached stops the design instead (the rerun resumes from the kept answers),
+                # rather than saving a design with an error a revision might have fixed.
                 if ws is not None:
                     ws.audit("design_revision_unavailable", key=rkey, error=str(e))
                 break
@@ -685,6 +703,11 @@ def design_etl(
             issues=[str(x) for x in issues],
             errors=sum(x.severity == "error" for x in issues),
             warnings=sum(x.severity == "warning" for x in issues),
+        )
+    if journal is not None and not journal.clear():  # the design is saved: the next one is a new draft
+        raise RuntimeError(
+            f"The design is saved, but the model answers kept for it in {journal.root} cannot be removed, so "
+            "the next draft would reuse them. Remove that folder."
         )
     return spec
 

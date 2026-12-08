@@ -49,9 +49,11 @@ def call(name, args, id_="c1"):
     return {"id": id_, "type": "function", "function": {"name": name, "arguments": json.dumps(args) if isinstance(args, dict) else args}}
 
 
-def llm_for(server, ws=None, **cfg) -> OpenAICompatibleLLM:
+def llm_for(server, ws=None, sleeps=None, **cfg) -> OpenAICompatibleLLM:
     cfg.setdefault("base_url", "http://127.0.0.1:8080/v1")
-    return OpenAICompatibleLLM(LLMConfig(**cfg), ws, client=httpx.Client(transport=httpx.MockTransport(server)))
+    llm = OpenAICompatibleLLM(LLMConfig(**cfg), ws, client=httpx.Client(transport=httpx.MockTransport(server)))
+    llm._sleep = (sleeps if sleeps is not None else []).append  # no real waiting between retries
+    return llm
 
 
 def test_defaults_and_factory():
@@ -126,6 +128,83 @@ def test_truncation_and_server_errors():
 
     with pytest.raises(LLMUnavailable, match="cannot reach the model server"):
         llm_for(down).structured(stage="s", key="k", system="", prompt="p", output=Answer)
+
+
+def test_a_server_that_is_loading_is_retried_with_backoff(tmp_path):
+    ws = Workspace(tmp_path / "w")
+    server = Server(httpx.Response(503, json={"error": {"message": "Loading model"}}), reply('{"value": 3}'))
+    sleeps: list[float] = []
+    out = llm_for(server, ws, sleeps).structured(stage="design", key="plan", system="", prompt="p", output=Answer)
+    assert out.value == 3 and len(server.requests) == 2 and sleeps == [5.0]
+    retries = [e for e in ws.read_audit() if e["event"] == "llm_http_retry"]
+    assert [(e["stage"], e["key"], e["attempt"], e["reason"]) for e in retries] == [("design", "plan", 1, "HTTP 503")]
+
+
+def test_a_dropped_connection_is_retried():
+    """The model server was killed mid-answer (out of memory) and restarted."""
+    answers = iter([httpx.RemoteProtocolError("Server disconnected without sending a response"),
+                    httpx.ConnectError("connection refused"), reply('{"value": 1}')])
+    seen: list[str] = []
+
+    def server(request):
+        seen.append(str(request.url))
+        a = next(answers)
+        if isinstance(a, Exception):
+            raise a
+        return httpx.Response(200, json=a)
+
+    sleeps: list[float] = []
+    assert llm_for(server, sleeps=sleeps).structured(stage="s", key="k", system="", prompt="p", output=Answer).value == 1
+    assert seen == ["http://127.0.0.1:8080/v1/chat/completions"] * 3  # the same endpoint every time
+    assert sleeps == [5.0, 10.0]
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 500])
+def test_errors_that_a_repeat_would_not_fix_are_not_retried(status):
+    server = Server(httpx.Response(status, text="the request exceeds the available context size"), reply('{"value": 1}'))
+    with pytest.raises((LLMError, LLMUnavailable)):
+        llm_for(server).structured(stage="s", key="k", system="", prompt="p", output=Answer)
+    assert len(server.requests) == 1
+
+
+def test_a_read_timeout_is_not_retried():
+    """The server worked on the answer for llm.timeout_seconds: the same request would take as long."""
+    n = []
+
+    def slow(request):
+        n.append(1)
+        raise httpx.ReadTimeout("timed out")
+
+    with pytest.raises(LLMError, match="did not answer within"):
+        llm_for(slow).structured(stage="s", key="k", system="", prompt="p", output=Answer)
+    assert len(n) == 1
+
+
+def test_retries_are_bounded_and_honour_retry_after():
+    server = Server(*[httpx.Response(429, headers={"Retry-After": "7"}) for _ in range(2)],
+                    httpx.Response(503, headers={"Retry-After": "3600"}), httpx.Response(503))
+    sleeps: list[float] = []
+    with pytest.raises(LLMError, match="HTTP 503"):
+        llm_for(server, sleeps=sleeps, http_retries=3).structured(stage="s", key="k", system="", prompt="p", output=Answer)
+    assert len(server.requests) == 4 and sleeps == [7.0, 7.0, 60.0]  # Retry-After, capped at a minute
+    server = Server(httpx.Response(503), reply('{"value": 1}'))
+    with pytest.raises(LLMError, match="HTTP 503"):
+        llm_for(server, http_retries=0).structured(stage="s", key="k", system="", prompt="p", output=Answer)
+    assert len(server.requests) == 1
+    with pytest.raises(ValueError):
+        LLMConfig(http_retries=-1)
+
+
+def test_a_server_that_stays_down_is_unavailable_after_the_retries():
+    n = []
+
+    def down(request):
+        n.append(1)
+        raise httpx.ConnectError("connection refused")
+
+    with pytest.raises(LLMUnavailable, match="cannot reach the model server"):
+        llm_for(down, http_retries=2).structured(stage="s", key="k", system="", prompt="p", output=Answer)
+    assert len(n) == 3
 
 
 def test_api_key_comes_from_the_configured_variable(monkeypatch):

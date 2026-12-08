@@ -139,7 +139,7 @@ example WHO `ICD10` when only `ICD10CM` was selected).
 * `vocabulary.athena_dir`: an unzipped Athena download.
 * `llm`: `provider` (`openai_compatible` (default) | `anthropic` | `replay` | `none`), `model`,
   `base_url` (default `http://127.0.0.1:8080/v1`, llama-server), `reasoning_effort`,
-  `timeout_seconds`, `structured_retries`, `on_premises`, `record_dir`/`replay_dir`. With
+  `timeout_seconds`, `http_retries`, `structured_retries`, `on_premises`, `record_dir`/`replay_dir`. With
   `anthropic`: `model` (default `claude-opus-5-5`) and `effort`. See
   [docs/local-llm.md](docs/local-llm.md).
 * `privacy`: `min_cell_count` (default 5), `send_values_to_llm`, extra `pii_columns`.
@@ -321,6 +321,14 @@ With a **self-hosted open-weight model** (`provider: openai_compatible`,
   server (llama.cpp, Ollama, vLLM, SGLang) can only produce JSON of that shape.
 * **Validate and retry**: an answer that still fails validation goes back to the model with the
   errors (`llm.structured_retries`, default 2).
+* **Transient failures**: a request whose connection failed or dropped, or that the server answered
+  429, 502, 503 ("Loading model") or 504, is sent again after 5, 10, 20 s (`llm.http_retries`,
+  default 3; each retry is logged as `llm_http_retry` in `audit.jsonl`).
+* **Resuming a design**: each design answer is kept in `work/llm_answers/design/` until the design
+  is saved, so a design that failed part-way (the model server was killed) resumes on the next
+  `omop-agent run` or `omop-agent design` instead of asking the plan and every table again. Only
+  an identical request (same model, endpoint, settings, prompt and schema) is answered from it;
+  `--redesign` and `--fresh` discard the kept answers.
 * **Tool use**: the repair agent's loop runs in omop-agent, so every tool call is validated the
   same way whichever model proposes it.
 * `omop-agent llm-check` tests a server before use: every schema, a code-mapping task with known

@@ -63,7 +63,7 @@ flowchart LR
 | Privacy review | `privacy.py`, `privacy_review.py` | `privacy_review.json`, `privacy_review.md` |
 | Interpret | `profiling/annotate.py` | `annotations.json` |
 | Load vocabulary | `vocab/loader.py` | vocabulary tables |
-| Design | `design/designer.py`, `design/validate.py`, `design/render.py` | `etl_spec.yaml`, `etl_spec.md` |
+| Design | `design/designer.py`, `design/validate.py`, `design/render.py`, `llm/resume.py` | `etl_spec.yaml`, `etl_spec.md`; `llm_answers/design/` while unfinished |
 | Evaluate vocabulary | `vocab/evaluate.py` | `vocab_evaluation.json` |
 | Map codes | `vocab/mapper.py`, `vocab/review.py` | `mappings/*.csv`, `etl.source_to_concept_map` |
 | Build | `etl/compiler.py`, `etl/runner.py`, `etl/tolerant.py`, `etl/policies.py`, `etl/routing.py`, `etl/session.py`, `etl/functions.sql` | `sql/*.sql`, CDM tables, `etl_run.json` |
@@ -131,6 +131,44 @@ truncated to `n` characters. The `cdm_source` row is generated from `cdm_source`
 `cdm_version_concept_id` is looked up in the vocabulary (CDM vocabulary, code `CDM v5.4.0` or
 `CDM v5.4`), or 0 if that vocabulary isn't loaded. Placeholders `{cdm}`, `{vocab}`, `{src}`,
 `{etl}`, `{results}` in expressions and custom SQL resolve to the configured schemas.
+
+### Resuming a design that failed part-way
+
+Decision (2026-12-08). On a CPU-served open-weight model one design call takes 8-28 minutes and a
+design is about 16 calls; a live run lost 67 minutes of answers when the model server was killed
+(out of memory) during the fifth table, because the drafted tables lived only in memory and the
+rerun drafted the plan and every table again. Two mechanisms, both provider-neutral:
+
+* **Transport retries** (`llm.http_retries`, default 3). `OpenAICompatibleLLM._post` sends the same
+  request to the same endpoint again after a dropped or refused connection, a connect timeout, or
+  HTTP 429/502/503/504, waiting 5, 10, 20 s or the server's `Retry-After` (at most 60 s); with
+  `anthropic` the setting is the SDK's `max_retries`. Not retried: 400 (context overflow), 401/403,
+  404, 500 (assumed to come from the request itself, not checked against each server's source; a
+  crashed server drops the connection instead), and read timeouts (the server worked on the request
+  for `timeout_seconds`; the same request would take as long again). Schema-validation failures
+  keep their own loop (`structured_retries`). The retry is in `_post`, so it also covers the repair
+  agent's turns and `omop-agent llm-check`. A server that stays unreachable through the retries
+  during a revision call now stops the design (the rerun resumes) instead of saving the mapping
+  unrevised; only a replay with no recorded revision (`ReplayMissing`) still keeps the issue.
+* **An answer journal** (`omop_agent/llm/resume.py`). `design_etl` wraps its client in
+  `AnswerJournal(ws, "design")`: each validated answer is written, after the normal call returned
+  it, to `work/llm_answers/design/<sha256>.json` (folder 0700, files 0600, holding the answer and
+  the digest, not the prompt). The digest covers the provider's `answer_identity()` (provider,
+  model, endpoint, sampling settings; never a key), stage, key, system prompt, prompt and output
+  schema, so only a byte-identical request in the same project is answered from it. A table's
+  prompt lists the tables drafted before it, so a resumed run reproduces the same prompts and
+  continues where the failure was. The journal is emptied when the design is saved, and when a run
+  is asked for `--redesign` or `--fresh` (at the start of that run, before any gate; if it cannot
+  be emptied the run stops). An unreadable or mismatched entry is a miss, logged as
+  `llm_answer_unreadable`; a reused answer is logged as `llm_answer_reused` and makes no
+  `llm_calls/` record, since nothing was sent. `replay` and `none` do not take part
+  (`answer_identity()` is None), and `run_agent` is passed through: the repair agent's tool calls
+  change the project as they run.
+
+Not chosen: catching the error in `design_etl` and continuing with the tables that were drafted (a
+design missing a table is not what the reviewer should approve), and journalling every stage's
+calls (the mapper and repair agent have their own reuse rules: the mapping memory and earlier
+decisions).
 
 ### The order of the build steps
 
