@@ -38,8 +38,11 @@ Build `llama-server` from https://github.com/ggml-org/llama.cpp (or use the
 
 ```bash
 llama-server -m /models/gpt-oss-120b-MXFP4.gguf \
-  --jinja -c 32768 -np 1 -t 32 --host 127.0.0.1 --port 8080
+  --jinja -c 32768 -np 1 -t 32 --cache-ram 0 --host 127.0.0.1 --port 8080
 ```
+
+Run on 2026-12-08 with gpt-oss-20b (`-t 4`) on a 4-core, 15 GB machine: `/health` answered
+`{"status":"ok"}` and `omop-agent llm-check` passed 6 of 6 checks. Not run with the 120b.
 
 * `--jinja` uses the model's own chat template. It is required: without it llama-server does not
   return tool calls, and the repair agent cannot work.
@@ -47,6 +50,12 @@ llama-server -m /models/gpt-oss-120b-MXFP4.gguf \
 * `-np 1` serves one request at a time: omop-agent calls the model sequentially, and one slot
   gets the whole context.
 * `-t` is the number of threads: the number of physical cores (not hyper-threads).
+* `--cache-ram 0` turns off llama-server's extra prompt cache in RAM, which defaults to 8 GB on
+  top of the model. On a machine sized for the model it can run the server out of memory: in a
+  2026-12-08 run, gpt-oss-20b (12 GB) on a 15 GB machine was killed by the kernel during the design
+  stage with the default, and stayed at 13.6 GB for four hours with `--cache-ram 0`. The prefix
+  cache in the next point still works without it. Raise it only if RAM is well beyond the model's
+  size.
 * Keep the server on `127.0.0.1` (or a private address) and do not expose it to the internet. To
   require a key, add `--api-key <key>` and set `OMOP_AGENT_LLM_API_KEY` for omop-agent.
 * On a two-socket server, `numactl --interleave=all llama-server ...` (or llama.cpp's `--numa`

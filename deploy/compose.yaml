@@ -85,6 +85,10 @@ services:
     restart: unless-stopped
     volumes:
       - ./models:/models:ro
+    environment:
+      # llama-server's extra prompt cache in RAM (MiB). Its default, 8192, comes on top of the
+      # model and can run the server out of memory; 0 turns it off (docs/local-llm.md).
+      LLAMA_ARG_CACHE_RAM: "${LLM_CACHE_RAM:-0}"
     command:
       - -m
       - /models/${LLM_MODEL_FILE:-gpt-oss-120b-MXFP4.gguf}
