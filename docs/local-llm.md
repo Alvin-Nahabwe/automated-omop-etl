@@ -97,7 +97,7 @@ llm:
   # max_tokens: 16384                  # longest answer
   # timeout_seconds: 3600              # one request; CPU answers can take many minutes
   # structured_output: json_schema     # json_schema | json_object | prompt
-  # http_retries: 3                    # a dropped connection, 429, 502, 503 or 504 is retried
+  # http_retries: 3                    # short blips (refused, quick drop, 429/502/503/504) are retried
   # structured_retries: 2              # invalid answers are sent back with the errors
   # extra_body: {chat_template_kwargs: {reasoning_effort: medium}} # anything else the server reads
   # record_dir: ./recordings           # keep the answers for replay and audit
@@ -154,20 +154,33 @@ Raise `timeout_seconds` if a single call (a large design table) times out.
 
 When the server fails during a call:
 
-* **The same request is sent again** after a dropped or refused connection (the server was killed
-  and is restarting), or an HTTP 429, 502, 503 (llama-server answers 503 "Loading model" while it
-  loads) or 504: up to `http_retries` times (default 3), after 5, 10 and 20 seconds, or the
-  server's `Retry-After` (at most 60 s). Not after 400 (e.g. the prompt is longer than the
-  context), 401/403, 500, or a read timeout: the server worked on the request for
-  `timeout_seconds`, and the same request would take as long again. Each retry is logged as
-  `llm_http_retry` in `work/audit.jsonl`.
+* **Short blips are retried.** The same request is sent again after a refused connection, or a
+  connection that dropped or an HTTP 429, 502, 503 (llama-server answers 503 "Loading model" while
+  it loads) or 504 within 30 s of sending it: up to `http_retries` times (default 3), after 5, 10
+  and 20 seconds (about 35 s in all), or the server's `Retry-After` (at most 60 s; llama-server
+  sends none). A model restart that takes longer than that ends the call; the rerun resumes the
+  design (below). Not retried: 400 (e.g. the prompt is longer than the context), 401/403, 500, a
+  read timeout, or a drop after 30 s or more (the server had started on the answer and may fail
+  the same way again, as a server killed for lack of memory on a large table does). The longest a
+  call can take is about `timeout_seconds` plus `http_retries` × 90 s. Each retry is logged as
+  `llm_http_retry` in `work/audit.jsonl`. Once a call found the server unreachable through its
+  retries (`llm_server_down`), later calls on that run try once each, without waiting, until the
+  server answers again, so the stages that carry on without the model are not slowed down.
 * **A design that fails part-way resumes.** Each validated design answer is kept in
   `work/llm_answers/design/` (readable by its owner only) until the design is saved. The next
-  `omop-agent run` (or `omop-agent design`) answers the requests it has already answered from
-  there, logged as `llm_answer_reused`, and asks the model only for the rest. A request is reused
-  only if it is identical: the same provider, model, `base_url`, sampling settings, stage, key,
-  system prompt, prompt and schema. A changed privacy setting or note changes the prompts, so they
-  are asked again. `--redesign` and `--fresh` discard the kept answers and draft anew.
+  `omop-agent run` or `omop-agent design` answers the requests it has already answered from
+  there, logged as `llm_answer_reused`, and asks the model only for the rest. A failed
+  `omop-agent design` is recorded as a pending redesign, so a plain `omop-agent run` continues it
+  rather than building the old spec, unless `etl_spec.yaml` was written or edited since (e.g. by
+  hand, after a draft failed for want of a model): then that spec is used. A request is reused
+  only if it is identical: the same provider, configured model, `base_url`, request settings (temperature, reasoning effort,
+  `extra_body`, `max_tokens`, `structured_output`), stage, key, system prompt, prompt and schema,
+  and the same model the server reports serving (`GET /v1/models`, and llama-server's `/props`
+  model file). If the server does not say which model it serves, nothing is kept. A changed privacy
+  setting or note changes the prompts, so they are asked again. Server settings outside the request
+  are not covered: the chat template, context size, and sampling defaults when `temperature` is
+  unset. After changing those, start over with `omop-agent run --redesign` (or `--fresh`), which
+  discards the kept answers.
 
 ## Privacy
 

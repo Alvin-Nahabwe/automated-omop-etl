@@ -166,10 +166,13 @@ class LLMConfig(_Base):
         3,
         ge=0,
         le=10,
-        description="How many times one request is sent again after a transient failure: the connection "
-        "failed or dropped, or the server answered 429, 502, 503 (e.g. 'Loading model') or 504. Waits 5, "
-        "10, 20 ... seconds in between (or the server's Retry-After, at most 60). Never after 400, 401, "
-        "403, 500 or a read timeout. anthropic: the SDK's max_retries.",
+        description="How many times one request is sent again after a short, transient failure. "
+        "openai_compatible: the connection was refused, or it dropped or the server answered 429, 502, "
+        "503 (e.g. 'Loading model') or 504 within 30 s of sending; waits 5, 10, 20 ... seconds in between "
+        "(or the server's Retry-After, at most 60), about 35 s in all by default. Never after 400, 401, "
+        "403, 500, a read timeout or a failure after 30 s of work. Once a call found the server "
+        "unreachable, later calls try once each until it answers. anthropic: the SDK's max_retries "
+        "(the SDK's own rules; its default is 2).",
     )
     structured_retries: int = Field(
         2,

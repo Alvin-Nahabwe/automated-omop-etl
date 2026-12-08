@@ -605,8 +605,11 @@ def design_etl(
         from ..llm.resume import AnswerJournal
 
         journal = AnswerJournal(ws, "design")
-        if not resume:
-            journal.clear()  # if that fails, the journal is not used (see AnswerJournal.clear)
+        if not resume and not journal.clear():
+            raise RuntimeError(
+                f"A new design was asked for, but the answers kept from an earlier draft in {journal.root} cannot "
+                "be removed. Remove that folder and run again with --redesign."
+            )
         llm = journal.wrap(llm)
     system = design_system(reference_concepts_text(conn, schemas), _vocabularies_text(conn, schemas), annotations, cfg)
 

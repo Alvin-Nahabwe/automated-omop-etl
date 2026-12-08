@@ -428,7 +428,7 @@ def _reviews(
     artifacts nobody approved, or that changed after approval (for example by automatic repairs),
     and unreviewed mappings that were loaded."""
     from ..approvals import GATES, gate_state
-    from ..privacy_review import refresh, sends_to_llm
+    from ..privacy_review import not_needed_reason, refresh, sends_to_llm
 
     sends = sends_to_llm(cfg)
     if sends:
@@ -442,7 +442,7 @@ def _reviews(
     caveats: list[str] = []
     for stage, label in GATES.items():
         if stage == "privacy" and not sends:
-            rows.append({"gate": label, "state": "not needed", "by": "", "at": "", "note": "prompts do not leave your own servers",
+            rows.append({"gate": label, "state": "not needed", "by": "", "at": "", "note": not_needed_reason(cfg),
                          "last_pass": ""})
             continue
         g = gate_state(ws, stage)

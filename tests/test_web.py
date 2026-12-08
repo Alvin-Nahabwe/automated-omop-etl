@@ -801,7 +801,9 @@ def test_privacy_review_page(site):
                                      "llm: {provider: openai_compatible, base_url: 'http://llm:8080/v1'}"))
     page = client.get("/p/demo/privacy").text
     assert "on_premises: true" in page and "deceased_name" in page
+    assert "http://llm:8080" in page  # where the data goes
     cfg_path.write_text(text.replace(
         "llm: {provider: anthropic}",
         "llm: {provider: openai_compatible, base_url: 'http://llm:8080/v1', on_premises: true}"))
-    assert "Not needed" in client.get("/p/demo/privacy").text
+    page = client.get("/p/demo/privacy").text
+    assert "Not needed" in page and "declared on premises" in page

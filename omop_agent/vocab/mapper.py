@@ -938,7 +938,7 @@ class _VocabMapper:
     """Maps the terms of one source vocabulary."""
 
     def __init__(self, searcher: _Searcher, llm: LLMClient, cfg: ProjectConfig, svid: str,
-                 memory: MappingMemory | None = None, memory_text: bool = True,):
+                 memory: MappingMemory | None = None, memory_text: bool = False):
         self.s = searcher
         self.llm = llm
         self.cfg = cfg
@@ -1204,7 +1204,7 @@ def map_terms(
     cfg: ProjectConfig,
     ws: Workspace | None = None,
     memory: MappingMemory | None = None,
-    memory_text: bool = True,
+    memory_text: bool = False,
 ) -> list[MappingDecision]:
     """Map every term to a standard concept (or 0). Returns decisions in the order of ``terms``.
 

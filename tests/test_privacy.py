@@ -484,3 +484,95 @@ def test_sparse_identifier_columns_are_still_detected(pg, tmp_path):
         c = cols[name]
         assert (c.n_rows - c.n_null, c.is_pii, c.top_values) == (40, True, []), name
         assert reason in (c.pii_reason or ""), name
+
+
+def test_review_shows_where_the_data_goes_outside_the_digest(tmp_path):
+    """The reviewer sees the destination (scheme, host, port; never a user, password, path or query).
+    It is kept out of the approval's digest: moving base_url does not withdraw an approval."""
+    from omop_agent.privacy_review import digest_payload, render_md
+
+    ws = Workspace(tmp_path / "work")
+    ws.save_json(ws.profile_json, _profile())
+    cfg = _openai_cfg(tmp_path, base_url="https://user:pw-secret@gpu.example.com:8443/v1?key=q-secret")
+    review = build_review(cfg, ws)
+    assert review["destination"] == "https://gpu.example.com:8443"
+    md = render_md(review)
+    assert "https://gpu.example.com:8443" in md
+    assert not any(s in md for s in ("pw-secret", "q-secret", "user@", "/v1"))
+    assert "destination" not in digest_payload(review)
+
+    refresh(cfg, ws)
+    record_approval(ws, "privacy", "rita")
+    moved = _openai_cfg(tmp_path, base_url="http://llm:8080/v1")
+    refresh(moved, ws)
+    assert gate_state(ws, "privacy").current  # tracked separately (docs/deferred.md), not by the digest
+    assert "http://llm:8080" in (ws.root / REVIEW_MD).read_text()
+
+
+def test_claude_destination_follows_the_sdk(tmp_path, monkeypatch):
+    """With no llm.base_url the Anthropic SDK (2.18.0, anthropic/_client.py) reads
+    ANTHROPIC_BASE_URL, then a profile, then api.anthropic.com: the review says what it can know."""
+    from omop_agent.privacy_review import destination
+
+    claude = _project(tmp_path)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://u:pw-secret@gateway.example.com:9443/anthropic?k=q")
+    assert destination(claude) == "https://gateway.example.com:9443"
+    monkeypatch.delenv("ANTHROPIC_BASE_URL")
+    assert destination(claude) == ("the Anthropic SDK's default (api.anthropic.com unless ANTHROPIC_BASE_URL "
+                                   "or a profile says otherwise)")
+    explicit = claude.model_copy(update={"llm": LLMConfig(provider="anthropic", base_url="https://proxy.example.org/v1")})
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gateway.example.com")
+    assert destination(explicit) == "https://proxy.example.org"  # llm.base_url is passed to the SDK first
+
+
+def test_a_declared_skip_is_recorded(tmp_path):
+    from omop_agent.report.inspection import _reviews
+
+    # port 1 on loopback refuses at once: no DNS lookup, no wait
+    declared = _openai_cfg(tmp_path, base_url="http://user:pw-secret@127.0.0.1:1/v1", on_premises=True,
+                           http_retries=0)  # the refusal is final at once: no backoff to wait out
+    ws = Workspace(declared.workdir)
+    ws.save_json(ws.profile_json, _profile())
+    Pipeline(declared, approver=recorded_approver(ws), log=lambda m: None)._privacy_gate()
+    [e] = [e for e in ws.read_audit() if e["event"] == "privacy_review_not_needed"]
+    assert "llm.on_premises: true" in e["reason"] and e["destination"] == "http://127.0.0.1:1"
+    import psycopg
+
+    with pytest.raises(psycopg.OperationalError):  # no database here: only the start is recorded
+        Pipeline(declared, log=lambda m: None).run_all()
+    [start] = [e for e in ws.read_audit() if e["event"] == "pipeline_start"]
+    assert start["on_premises"] is True and start["destination"] == "http://127.0.0.1:1"
+    # nothing the run wrote (the audit, including the model client's connection error, and the
+    # model-call records) carries the credentials in the URL
+    written = [ws.audit_log, *(ws.root / "llm_calls").glob("*")]
+    assert len(written) > 1 and any("cannot reach the model server" in p.read_text() for p in written)
+    assert not [p for p in written if "pw-secret" in p.read_text()]
+    [down] = [e for e in ws.read_audit() if e["event"] == "llm_server_down"]  # the breaker opened
+    assert down["destination"] == "http://127.0.0.1:1"
+    rows, _ = _reviews(declared, ws, ws.read_audit(), None, None)
+    [row] = [r for r in rows if r["state"] == "not needed"]
+    assert "llm.on_premises" in row["note"]
+    replay = _project(tmp_path, provider="replay")
+    rows, _ = _reviews(replay, Workspace(replay.workdir), [], None, None)
+    assert "llm.on_premises" not in [r for r in rows if r["state"] == "not needed"][0]["note"]
+
+
+def test_on_premises_has_no_effect_for_other_providers(tmp_path):
+    from omop_agent.privacy_review import on_premises_warnings, sends_to_llm
+
+    for provider in ("anthropic", "replay", "none"):
+        cfg = _project(tmp_path, provider=provider)
+        cfg = cfg.model_copy(update={"llm": cfg.llm.model_copy(update={"on_premises": True})})
+        [w] = on_premises_warnings(cfg)
+        assert "no effect" in w and provider in w
+    claude = _project(tmp_path).model_copy(update={"llm": LLMConfig(provider="anthropic", on_premises=True)})
+    assert sends_to_llm(claude)
+
+
+def test_vocabulary_mapper_keeps_remembered_text_out_by_default():
+    import inspect
+
+    from omop_agent.vocab.mapper import _VocabMapper, map_terms
+
+    assert inspect.signature(map_terms).parameters["memory_text"].default is False
+    assert inspect.signature(_VocabMapper).parameters["memory_text"].default is False

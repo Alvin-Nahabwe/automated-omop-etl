@@ -43,14 +43,18 @@ from .replay import save_recording
 
 log = logging.getLogger(__name__)
 
-# Transient failures, worth sending the same request again (llm.http_retries times): the server is
-# loading the model or restarting (a killed server drops the connection, then refuses it), or a
-# gateway in front of it is. Not a read timeout: the server took the request and worked on it for
-# llm.timeout_seconds, so the same request would take as long again. Not 500: an internal error
-# that we assume (not checked against each server's source) comes from the request itself, which a
-# repeat does not change; a server that crashes drops the connection instead. Not 400/401/403/404.
+# Transient failures, worth sending the same request again (llm.http_retries times): a short blip
+# (the server is loading the model, a gateway in front of it hiccuped, the connection was refused or
+# dropped at once). A failure that came after QUICK_FAILURE_SECONDS or more is not retried (except a
+# refused connection or a connect timeout, which send nothing): the server had started on the answer,
+# so the same request would do that work again and may fail the same way (a server killed for lack
+# of memory on a large table). Likewise never a read timeout. Not 500: an internal error that we
+# assume (not checked against each server's source) comes from the request itself; a crashed server
+# drops the connection instead. Not 400/401/403/404.
 _TRANSIENT = (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ConnectTimeout, httpx.PoolTimeout)
+_NOTHING_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 RETRY_STATUS = frozenset({429, 502, 503, 504})
+QUICK_FAILURE_SECONDS = 30.0
 BACKOFF_FIRST_SECONDS = 5.0
 BACKOFF_MAX_SECONDS = 60.0
 
@@ -75,7 +79,54 @@ def endpoint_is_private(base_url: str | None) -> bool:
     ``.internal``, ``.local`` or ``.localhost``, or a name without dots (a Docker service such as
     ``llm``, or a host on the local network): none of these is reachable on the public internet.
     """
-    host = (urlparse(base_url or "").hostname or "").lower().rstrip(".")
+    return host_is_private(urlparse(base_url or "").hostname)
+
+
+def safe_url(url: str | None) -> str:
+    """A model server's address as it may be shown or logged: scheme, host and port only. A user,
+    password, path or query (any of which can carry a credential) is never included."""
+    try:
+        parts = urlparse(url or "")
+        host = parts.hostname
+    except ValueError:  # a malformed address: say so, show nothing of it
+        host = None
+    if not host:
+        return "(llm.base_url could not be read)"
+    try:
+        port = parts.port
+    except ValueError:  # an out-of-range port: show the host without it
+        port = None
+    name = f"[{host}]" if ":" in host else host
+    return f"{parts.scheme or 'http'}://{name}" + (f":{port}" if port else "")
+
+
+def url_secrets(url: str | None) -> list[str]:
+    """The parts of ``url`` that can carry a credential, in every form a message could quote them:
+    the user and password (as written, decoded, and as httpx sends them, Basic-auth encoded) and
+    the query string. Longest first, so that a part inside another is replaced after it."""
+    import base64
+    from urllib.parse import unquote
+
+    try:
+        parts = urlparse(url or "")
+        netloc = parts.netloc
+    except ValueError:
+        return [url] if url else []  # unreadable: the whole text is withheld
+    found: set[str] = set()
+    if "@" in netloc:
+        userinfo = netloc.rsplit("@", 1)[0]
+        user, _, password = userinfo.partition(":")
+        found |= {userinfo + "@", unquote(userinfo) + "@"}
+        found |= {p for p in (password, unquote(password)) if p}
+        found.add(base64.b64encode(f"{unquote(user)}:{unquote(password)}".encode()).decode())
+    if parts.query:
+        found |= {parts.query, unquote(parts.query)}
+    return sorted(found, key=len, reverse=True)
+
+
+def host_is_private(host: str | None) -> bool:
+    """:func:`endpoint_is_private` for a host name or IP address already read from a URL."""
+    host = (host or "").lower().rstrip(".")
     if not host:
         return False
     if "." not in host and ":" not in host:
@@ -129,7 +180,10 @@ class OpenAICompatibleLLM(LLMClient):
         self.cfg = cfg
         self.model = cfg.model
         self.base_url = (cfg.base_url or "").rstrip("/")
+        self.server = safe_url(self.base_url)  # how messages name the server
         api_key = next((os.environ[v] for v in cfg.api_key_env if os.environ.get(v)), None)
+        # a server may echo the Authorization header in an error body
+        self._secrets = sorted({*url_secrets(self.base_url), *([api_key] if api_key else [])}, key=len, reverse=True)
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self.client = client or httpx.Client(
             headers=headers,
@@ -139,6 +193,9 @@ class OpenAICompatibleLLM(LLMClient):
         )
         self.record_dir: Path | None = cfg.record_dir
         self._sleep = time.sleep
+        self._clock = time.monotonic
+        self._served: dict[str, str] | None = None  # the model the server reports (answer_identity)
+        self._down = False  # a call found the server unreachable through all its retries (see _post)
 
     # ---- HTTP ----------------------------------------------------------------------------
     def _post(self, payload: dict[str, Any], stage: str, key: str) -> dict[str, Any]:
@@ -148,49 +205,110 @@ class OpenAICompatibleLLM(LLMClient):
         if self.cfg.reasoning_effort:
             body.setdefault("reasoning_effort", self.cfg.reasoning_effort)
         url = f"{self.base_url}/chat/completions"
-        retries = self.cfg.http_retries
+        # once a call found the server unreachable through all its retries, later calls make one
+        # attempt each until the server answers again (stages that carry on without the model, such
+        # as the mapping batches, would otherwise wait out the whole backoff on every call).
+        # httpx's own messages and a server's error body can quote the request URL: every message
+        # below goes through _scrub, and names the server by self.server
+        retries = 0 if self._down else self.cfg.http_retries
         for attempt in range(retries + 1):
+            started = self._clock()
             try:
                 r = self.client.post(url, json=body)
             except _TRANSIENT as e:
-                if attempt < retries:
+                quick = isinstance(e, _NOTHING_SENT) or self._clock() - started < QUICK_FAILURE_SECONDS
+                if attempt < retries and quick:
                     self._wait_before_retry(stage, key, attempt + 1, type(e).__name__, None)
                     continue
-                raise self._transport_error(e, stage, key) from e
+                if isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)) and not self._down:
+                    self._down = True
+                    log.warning("the model server at %s cannot be reached; later calls try once each, "
+                                "without waiting, until it answers again", self.server)
+                    if self.workspace is not None:
+                        self.workspace.audit("llm_server_down", stage=stage, key=key, destination=self.server,
+                                             error=type(e).__name__)
+                raise self._transport_error(e, stage, key) from None
             except httpx.HTTPError as e:
-                raise self._transport_error(e, stage, key) from e
-            if r.status_code in RETRY_STATUS and attempt < retries:
+                raise self._transport_error(e, stage, key) from None
+            except (httpx.InvalidURL, UnicodeError) as e:  # an unusable llm.base_url (IDNA, control characters)
+                raise LLMError(self._scrub(f"{stage}/{key}: llm.base_url cannot be used ({type(e).__name__}: {e})")) from None
+            self._down = False  # the server answered
+            quick = self._clock() - started < QUICK_FAILURE_SECONDS
+            if r.status_code in RETRY_STATUS and attempt < retries and quick:
                 self._wait_before_retry(stage, key, attempt + 1, f"HTTP {r.status_code}", _retry_after(r))
                 continue
             break
         if r.status_code in (401, 403):
-            raise LLMUnavailable(f"the model server at {self.base_url} refused the credentials (HTTP {r.status_code})")
+            raise LLMUnavailable(f"the model server at {self.server} refused the credentials (HTTP {r.status_code})") from None
+        # scrubbed before it is cut, so that no head of a secret survives at the cut
         if r.status_code >= 400:
-            raise LLMError(f"{stage}/{key}: the model server answered HTTP {r.status_code}: {r.text[:500]}")
+            raise LLMError(f"{stage}/{key}: the model server answered HTTP {r.status_code}: "
+                           f"{self._scrub(r.text)[:500]}") from None
         try:
             data = r.json()
             data["choices"][0]["message"]
-        except (ValueError, KeyError, IndexError, TypeError) as e:
-            raise LLMError(f"{stage}/{key}: unexpected response from the model server: {r.text[:500]}") from e
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise LLMError(f"{stage}/{key}: unexpected response from the model server: {self._scrub(r.text)[:500]}") from None
         return data
 
     def answer_identity(self) -> dict[str, Any] | None:
+        """The request settings plus the model the server reports serving: llama-server answers with
+        the model it loaded whatever the request's ``model`` says. None (nothing is kept for a resumed
+        design) when the server does not say which model it serves. Server flags outside the request
+        (chat template, context size, sampling defaults when ``llm.temperature`` is unset) are not
+        covered."""
+        served = self._served_model()
+        if served is None:
+            return None
         c = self.cfg
         return {
             "provider": self.provider, "model": c.model, "base_url": self.base_url, "temperature": c.temperature,
             "reasoning_effort": c.reasoning_effort, "structured_output": c.structured_output,
-            "extra_body": c.extra_body, "max_tokens": c.max_tokens,
+            "extra_body": c.extra_body, "max_tokens": c.max_tokens, **served,
         }
+
+    def _served_model(self) -> dict[str, str] | None:
+        """``GET {base_url}/models`` (data[0].id) and, from llama-server, ``GET /props`` (model_path),
+        once per client, through the same client (credentials, proxy settings) as the completions.
+        A failure is not remembered, so the next call asks again."""
+        if self._served is not None:
+            return self._served
+        if self._down:
+            return None  # not worth another wait; nothing is kept until the server answers again
+        try:
+            r = self.client.get(f"{self.base_url}/models", timeout=30.0)
+            r.raise_for_status()
+            served = r.json()["data"][0]["id"]
+        except (httpx.HTTPError, httpx.InvalidURL, UnicodeError, ValueError, KeyError, IndexError, TypeError) as e:
+            log.warning("the model server at %s did not say which model it serves (%s); design answers "
+                        "are not kept for a resumed run", self.server, type(e).__name__)
+            return None
+        if not isinstance(served, str) or not served:
+            return None
+        out = {"served_model": served}
+        if self.base_url.endswith("/v1"):  # llama-server: which file is loaded under that name
+            try:
+                p = self.client.get(f"{self.base_url[:-3]}/props", timeout=30.0)
+                path = p.json().get("model_path") if p.status_code == 200 else None
+            except (httpx.HTTPError, httpx.InvalidURL, UnicodeError, ValueError, AttributeError):
+                path = None  # Ollama, vLLM: no /props; the name above is what they report
+            if isinstance(path, str) and path:
+                out["served_model_path"] = path
+        self._served = out
+        return out
 
     def _transport_error(self, e: httpx.HTTPError, stage: str, key: str) -> LLMError | LLMUnavailable:
         if isinstance(e, httpx.ConnectError):
-            return LLMUnavailable(
-                f"cannot reach the model server at {self.base_url} ({e}). Start it (e.g. llama-server "
+            return LLMUnavailable(self._scrub(
+                f"cannot reach the model server at {self.server} ({e}). Start it (e.g. llama-server "
                 "--jinja ...) or set llm.base_url."
-            )
+            ))
+        if isinstance(e, httpx.ConnectTimeout):
+            return LLMError(self._scrub(f"{stage}/{key}: could not connect to the model server at {self.server} ({e})"))
         if isinstance(e, httpx.TimeoutException):
-            return LLMError(f"{stage}/{key}: the model server did not answer within llm.timeout_seconds ({e})")
-        return LLMError(f"{stage}/{key}: {type(e).__name__}: {e}")
+            return LLMError(self._scrub(
+                f"{stage}/{key}: the model server did not answer within llm.timeout_seconds ({e})"))
+        return LLMError(self._scrub(f"{stage}/{key}: {type(e).__name__}: {e}"))
 
     def _wait_before_retry(self, stage: str, key: str, attempt: int, reason: str, retry_after: float | None) -> None:
         """Wait before sending the same request to the same endpoint again (logged in the audit trail)."""
@@ -201,6 +319,13 @@ class OpenAICompatibleLLM(LLMClient):
         if self.workspace is not None:
             self.workspace.audit("llm_http_retry", stage=stage, key=key, attempt=attempt, reason=reason, wait_seconds=wait)
         self._sleep(wait)
+
+    def _scrub(self, text: str) -> str:
+        """``text`` with the server's URL shown as :func:`safe_url` and every credential part of it removed."""
+        text = text.replace(self.base_url, self.server) if self.base_url else text
+        for secret in self._secrets:
+            text = text.replace(secret, "***")
+        return text
 
     def _response_format(self, output: type[pydantic.BaseModel]) -> dict[str, Any] | None:
         mode = self.cfg.structured_output
