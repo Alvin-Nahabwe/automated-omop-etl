@@ -287,6 +287,12 @@ approved. Things to check after an update:
   the pipeline**. A project that sends data to Claude then needs a new privacy review. Don't use
   **Start over** for this: it also redrafts the ETL design and maps every code again. Set
   `source.na_values: []` in the project's config to keep these values as data.
+* A project on the `llm` service (or another model server) no longer skips the privacy review
+  because its address is local (`http://llm:8080/v1`). If the model runs on machines you
+  control, add `on_premises: true` under `llm:` in `projects/<name>/omop_agent.yaml`; otherwise
+  a reviewer approves the **Privacy** tab at the next run. Until one of the two happens, the
+  project stops at the privacy review. `docker compose run --rm app status -c
+  /srv/projects/<name>/omop_agent.yaml` says which applies. Not run.
 * Set `cdm_source.source_release_date` and, where needed, `etl.timezone` (see "A first real
   project", step 3), and read the new failed checks in the report: the build now reports what it
   could not read, what it merged and what it moved.

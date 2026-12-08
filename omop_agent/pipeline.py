@@ -115,6 +115,7 @@ class Pipeline:
         if not sends_to_llm(self.cfg):
             if self.ws.stage_status("privacy") == "awaiting_review":
                 self.ws.mark("privacy", "done", note="prompts do not leave your own servers")
+            self._privacy_checked = True  # the config does not change within a run: decided once
             return
         hint = declare_hint(self.cfg)
         if hint:

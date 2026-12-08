@@ -267,6 +267,11 @@ def test_on_premises_warnings_advise_but_never_decide(tmp_path, monkeypatch):
     assert warnings and "llm.example.org" in warnings[0]
     assert not any(secret in w or "user:" in w for w in warnings)  # no credentials in the message
     assert not sends_to_llm(public)  # advisory only: the operator's declaration stands
+    logged: list[str] = []
+    p = Pipeline(public, approver=recorded_approver(Workspace(tmp_path / "w")), log=logged.append)
+    p._privacy_gate()
+    p._privacy_gate()  # every stage that calls the model passes the gate: the warning is said once per run
+    assert sum("public address" in m for m in logged) == 1, logged
 
     for model in ("gpt-oss:120b-cloud", "qwen3-coder:480b-cloud", "deepseek-v3.1:cloud"):
         cloud = _openai_cfg(tmp_path, base_url="http://127.0.0.1:11434/v1", model=model, on_premises=True)
