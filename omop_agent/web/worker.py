@@ -58,6 +58,7 @@ def run_job(job_path: Path) -> Job:
 def _run(job: Job, cfg, ws: Workspace, store: JobStore) -> None:
     import psycopg
 
+    from ..db import short_error
     from ..etl.runner import server_error
     from ..pipeline import Pipeline, PipelineStopped, SpecInvalid
     from .projects import schema_conflicts_for
@@ -104,7 +105,10 @@ def _run(job: Job, cfg, ws: Workspace, store: JobStore) -> None:
         job.status, job.message = "failed", server_error(e)
     except Exception as e:
         traceback.print_exc()
-        job.status, job.message = "failed", f"{type(e).__name__}: {str(e)[:500]}"
+        # a database error's str() carries the statement excerpt, with the SQL's literals; viewers
+        # of the project see job messages
+        detail = short_error(e) if isinstance(e, psycopg.Error) else str(e)
+        job.status, job.message = "failed", f"{type(e).__name__}: {detail[:500]}"
     finally:
         signal.signal(signal.SIGTERM, previous)
         if p is not None:

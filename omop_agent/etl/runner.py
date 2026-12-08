@@ -292,9 +292,9 @@ def _run_step(conn: psycopg.Connection, step: CompiledStep, cfg: ProjectConfig |
         res.error = f"{short_error(e)}. {_privilege_hint(cfg)}"[:1000]
         res.repairable = False  # a grant, not the spec: never sent to the repair agent
     except psycopg.Error as e:
-        hint = server_error(e)
-        res.error = hint[:1000] if hint else short_error(e)
-        if hint:
+        limit = server_error(e)
+        res.error = (limit or short_error(e))[:1000]
+        if limit:
             res.repairable = False  # the server's limits, not the spec: the repair agent cannot help
     except _UnreadableResult as e:
         res.error = str(e)

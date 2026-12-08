@@ -695,3 +695,26 @@ def test_a_lock_wait_outside_the_gate_is_reported_without_a_traceback(designed, 
     out = " ".join(r.output.split())  # the console wraps long lines
     assert "lock_timeout" in out and "not a problem of the ETL spec" in out
     assert "canceling statement due to lock timeout" in out  # the server's own error, beside the hint
+
+
+@pytest.mark.postgres
+def test_a_failed_stage_keeps_the_sql_out_of_what_viewers_see(designed, monkeypatch):
+    """A database error stopping a stage is recorded (state.json, the stage_failed audit event) and
+    printed without the statement excerpt it carries: viewers see both on the project's pages."""
+    from tests.conftest import SQL_LITERAL, real_lock_wait
+
+    error = real_lock_wait()
+
+    def wait(self):
+        raise error
+
+    monkeypatch.setattr(Pipeline, "validated_spec", wait)
+    r = CliRunner().invoke(app, ["build", "--no-repair", "-c", str(designed)])  # through _run_stage
+    assert r.exit_code == 1 and isinstance(r.exception, SystemExit), (r.output, r.exception)
+    out = " ".join(r.output.split())
+    assert "canceling statement due to lock timeout" in out and SQL_LITERAL not in out
+    ws = Workspace(load_config(designed).workdir)
+    state = (ws.root / "state.json").read_text()
+    assert "lock timeout" in state and SQL_LITERAL not in state and "LINE 1" not in state
+    failed = [e for e in ws.read_audit() if e["event"] == "stage_failed"]
+    assert failed and all(SQL_LITERAL not in json.dumps(e) for e in failed)

@@ -1819,30 +1819,9 @@ def test_a_server_error_message_keeps_the_sql_out():
     """The message shown for a server limit (a lock wait here) gives the server's message and the
     hint, not the statement excerpt (LINE/QUERY/CONTEXT) the error carries, which can hold the
     literals of the SQL that was waiting."""
-    import uuid
-
-    import psycopg
-
-    from omop_agent.db import connect
     from omop_agent.etl.runner import server_error
-    from tests.conftest import DB_URL
+    from tests.conftest import SQL_LITERAL, real_lock_wait
 
-    schema = f"t{uuid.uuid4().hex[:8]}lock"
-    admin = connect(DB_URL, autocommit=True)  # type: ignore[arg-type]
-    execute(admin, f"CREATE SCHEMA {schema}; CREATE TABLE {schema}.t (name text)")
-    holder = connect(DB_URL)  # type: ignore[arg-type]
-    waiter = connect(DB_URL)  # type: ignore[arg-type]
-    try:
-        execute(holder, f"LOCK TABLE {schema}.t IN ACCESS EXCLUSIVE MODE")
-        execute(waiter, "SET lock_timeout = 200")
-        with pytest.raises(psycopg.errors.LockNotAvailable) as caught:
-            execute(waiter, f"SELECT * FROM {schema}.t WHERE name = 'Nakato Sarah'")
-        assert "Nakato Sarah" in str(caught.value)  # the raw error does carry the statement excerpt
-        message = server_error(caught.value)
-        assert message and "lock timeout" in message and "lock_timeout" in message  # message and hint
-        assert "Nakato Sarah" not in message and "LINE" not in message
-    finally:
-        holder.rollback(), waiter.rollback()
-        holder.close(), waiter.close()
-        execute(admin, f"DROP SCHEMA {schema} CASCADE")
-        admin.close()
+    message = server_error(real_lock_wait())  # type: ignore[arg-type]
+    assert message and "lock timeout" in message and "lock_timeout" in message  # message and hint
+    assert SQL_LITERAL not in message and "LINE" not in message

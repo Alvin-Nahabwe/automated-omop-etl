@@ -24,7 +24,7 @@ import psycopg
 
 from .cdm.ddl import create_cdm_tables, create_etl_tables
 from .config import ProjectConfig
-from .db import Schemas, connect
+from .db import Schemas, connect, short_error
 from .fsutil import atomic_write_text
 from .llm import LLMClient, make_llm
 from .models import DQReport, ETLRunResult, ETLSpec, MappingDecision, SourceAnnotations, SourceProfile, TableLoadResult
@@ -185,8 +185,11 @@ class Pipeline:
         try:
             result = fn()
         except Exception as e:
-            self.ws.mark(stage, "failed", error=str(e)[:500])
-            self.ws.audit("stage_failed", stage=stage, error=str(e)[:2000])
+            # a database error's str() carries the statement excerpt (LINE/QUERY/CONTEXT), with the
+            # literals of the SQL that failed; viewers see the stage state and the audit log
+            error = short_error(e) if isinstance(e, psycopg.Error) else str(e)
+            self.ws.mark(stage, "failed", error=error[:500])
+            self.ws.audit("stage_failed", stage=stage, error=error[:2000])
             raise
         self.ws.mark(stage, "done")
         return result

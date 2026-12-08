@@ -409,6 +409,7 @@ def test_a_passed_run_says_what_failed_without_failing_it(site, monkeypatch):
             "concept's domain") in job.message
 
 
+@pytest.mark.postgres
 def test_a_run_stopped_by_a_lock_wait_says_so(site, monkeypatch):
     """N1 R1: a lock_timeout from the role or the server ends the run with the server's hint, not
     with the exception's class name."""
@@ -423,8 +424,12 @@ def test_a_run_stopped_by_a_lock_wait_says_so(site, monkeypatch):
     _, ws, *_ = site
     cfg_path = ws.root.parent / "omop_agent.yaml"
 
+    from tests.conftest import SQL_LITERAL, real_lock_wait
+
+    error = real_lock_wait()
+
     def wait(self, **kw):
-        raise psycopg.errors.LockNotAvailable("canceling statement due to lock timeout")
+        raise error
 
     monkeypatch.setattr(Pipeline, "run_all", wait)
     monkeypatch.setattr(projects, "schema_conflicts_for", lambda *a: [])
@@ -435,6 +440,35 @@ def test_a_run_stopped_by_a_lock_wait_says_so(site, monkeypatch):
     assert job.status == "failed" and "lock_timeout" in job.message, job.message
     assert "not a problem of the ETL spec" in job.message and not job.message.startswith("LockNotAvailable")
     assert "canceling statement due to lock timeout" in job.message
+    assert SQL_LITERAL not in job.message and "LINE" not in job.message  # viewers see job messages
+
+
+@pytest.mark.postgres
+def test_a_run_stopped_by_a_database_error_keeps_the_sql_out(site, monkeypatch):
+    """Any database error that ends a run is shown to the project's viewers without the statement
+    excerpt it carries (LINE/QUERY/CONTEXT), which can hold the literals of the SQL."""
+    from datetime import datetime, timezone
+
+    from omop_agent.pipeline import Pipeline
+    from omop_agent.web import projects, worker
+    from omop_agent.web.jobs import Job
+    from tests.conftest import SQL_LITERAL, real_sql_error
+
+    _, ws, *_ = site
+    cfg_path = ws.root.parent / "omop_agent.yaml"
+    error = real_sql_error()
+
+    def fail(self, **kw):
+        raise error
+
+    monkeypatch.setattr(Pipeline, "run_all", fail)
+    monkeypatch.setattr(projects, "schema_conflicts_for", lambda *a: [])
+    store = JobStore(ws)
+    job = Job(id="20261208T064046-700b3a", kind="continue", by="olive", config_path=str(cfg_path),
+              created_at=datetime.now(timezone.utc))
+    worker._run(job, load_config(cfg_path), ws, store)
+    assert job.status == "failed" and "no_such_column" in job.message, job.message
+    assert SQL_LITERAL not in job.message and "LINE" not in job.message
 
 
 def test_report_is_served_with_a_strict_policy(site):
