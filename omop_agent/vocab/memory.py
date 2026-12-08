@@ -18,8 +18,10 @@ When terms are mapped (``vocab.mapper``), the memory is used in two ways:
   (method ``memory``) without asking the model. The mapping is UNCHECKED for a reviewer to
   confirm, unless ``mapping.memory_auto_approve`` is true;
 * **retrieval**: for the terms the model maps, the concepts reviewers chose for the most similar
-  remembered terms (in any source vocabulary: they are a hint the model weighs, never a decision)
-  are added to the candidates, and listed in the prompt as reviewed examples.
+  remembered terms (in any source vocabulary; a line from another one is marked as such) are added
+  to the candidates, and listed in the prompt as reviewed examples. A model answer that picks a
+  concept only the memory offered is UNCHECKED, like a reuse, unless ``mapping.memory_auto_approve``
+  is true.
 
 A description without a word of three or more letters ("1", "M", "2b") is never reused or
 retrieved: such local codes mean different things in different sources.

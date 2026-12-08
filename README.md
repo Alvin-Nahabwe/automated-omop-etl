@@ -333,8 +333,13 @@ a SQLite file shared by the projects on a server, holding every mapping a person
 term whose description reviewers already mapped, in the same source vocabulary, takes their concept
 without a model call (method `memory`). It is UNCHECKED for a reviewer to confirm, unless
 `mapping.memory_auto_approve: true`. For other terms the concepts chosen for the most similar
-reviewed terms (from any source vocabulary) join the candidates and are listed in the prompt as
-examples; they are a hint for the model, never a decision. Only human approvals are remembered, only terms seen at least `min_cell_count` times,
+reviewed terms (from any source vocabulary; a line from another one says so) join the candidates
+and are listed in the prompt as examples, a hint for the model. If the model picks a concept only
+the memory offered, the mapping is UNCHECKED too, unless `mapping.memory_auto_approve: true`. The
+source vocabulary id is the label the project's design gave the field (for example `SRC_DRUG`), so
+reuse across projects needs identical labels, and two projects using one label for different code
+systems still match. A project's own approved mappings stay approved when it maps again with
+`--remap`. Only human approvals are remembered, only terms seen at least `min_cell_count` times,
 and the remembered descriptions go into prompts only when the model runs on your own servers.
 
 With **Claude** (`provider: anthropic`), through the official `anthropic` Python SDK:
@@ -382,8 +387,13 @@ same description in any vocabulary). A site that relied on the old default will 
 loaded into the ETL while `mapping.use_unchecked_in_etl` is true (its default), flagged for review.
 Set `mapping.memory_auto_approve: true` to approve them automatically as before. Mappings already
 approved in a project's `decisions.json` stay approved; the change applies when terms are mapped
-again. A term whose only remembered match is in another vocabulary now goes to the model, with the
-remembered concept offered as a candidate.
+again. A term whose only remembered match is in another vocabulary no longer takes that concept:
+if it was seen at least `privacy.min_cell_count` times it goes to the model, with the remembered
+concept offered as a candidate (and an answer that picks only that concept is UNCHECKED); below
+`min_cell_count` it is suppressed (concept 0, manual review) until someone maps it. With
+`mapping.use_unchecked_in_etl: false`, newly reused mappings are not loaded until a reviewer
+approves them. On `--remap` the statuses of reused mappings change, so the mapping stage needs
+approving again (the approval digest covers each mapping's status).
 
 **The default LLM is now a self-hosted open-weight model.** `llm.provider` defaults to
 `openai_compatible` (a model server at `http://127.0.0.1:8080/v1`, model `gpt-oss-120b`). A

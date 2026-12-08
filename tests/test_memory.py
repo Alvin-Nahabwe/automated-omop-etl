@@ -146,9 +146,9 @@ def _remember_earlier(tmp_path, svid="SRC_RX"):
     return mem
 
 
-def _map_earlier_terms(staged, mem):
+def _map_earlier_terms(staged, mem, answers=None):
     conn, schemas, cfg = staged
-    llm = CapturingLLM()
+    llm = CapturingLLM(answers)
     terms = [term("X1", "coartem TABS"), term("X2", "Panadol"), term("X3", "Fever tabs"), term("X4", "Old code tabs"),
              term("1", "1"), term("X5", "Coartem tabs", freq=2)]
     by = {d.source_code: d for d in map_terms(conn, schemas, terms, llm, cfg, memory=mem)}
@@ -165,6 +165,7 @@ def test_a_reused_mapping_waits_for_a_reviewer_by_default(staged, tmp_path):
         assert (d.method, d.target_concept_id, d.status) == ("memory", AL_TAB, "UNCHECKED")
         assert d.confidence < 1.0  # no model was certain of this: it is the wording similarity, as for 'lexical'
         assert "Kisumu HDSS by amina on 2026-11-01" in d.rationale
+        assert "similarity of the term to the concept's name" in d.rationale
         assert d.candidates[0].concept_id == AL_TAB
     for code in ("X2", "X3", "X4", "1"):
         assert by[code].method == "llm"
@@ -187,15 +188,22 @@ def test_a_reused_mapping_is_approved_when_memory_auto_approve_is_true(staged, t
 def test_a_mapping_is_not_reused_in_another_source_vocabulary(staged, tmp_path, auto):
     conn, schemas, cfg = staged
     cfg.mapping.memory_auto_approve = auto  # the strongest setting must not make it cross vocabularies
+    cfg.mapping.candidates_per_term = 3  # the concept is then not among the term's own search hits
     mem = _remember_earlier(tmp_path, svid="SRC_DRUG")  # remembered under SRC_DRUG, the terms are SRC_RX
-    by, llm = _map_earlier_terms(staged, mem)
+    by, llm = _map_earlier_terms(staged, mem, {"X1": AL_TAB})
     assert "memory" not in {d.method for d in by.values()}
     assert by["X5"].method == "suppressed"  # below the small-cell threshold and nothing reusable: held back
     assert by["X1"].method == "llm" and llm.prompts  # the first term went to the model
+    # the model answers the remembered concept at 0.95: with only the memory behind it, a reviewer confirms it
+    assert by["X1"].target_concept_id == AL_TAB
+    assert by["X1"].status == ("APPROVED" if auto else "UNCHECKED")
+    if not auto:
+        assert "remembered from another project" in by["X1"].rationale
+    assert "(approved for another source vocabulary)" in "\n".join(llm.prompts)
 
 
 @pytest.mark.postgres
-def test_reused_concepts_wait_for_a_reviewer_when_configured(staged, tmp_path):
+def test_a_reused_mapping_in_a_field_that_mixes_domains_waits_for_a_reviewer(staged, tmp_path):
     conn, schemas, cfg = staged
     cfg.mapping.memory_auto_approve = True  # even on, a field that mixes domains needs a reviewer
     mem = MappingMemory(tmp_path / "m.sqlite")
@@ -203,17 +211,6 @@ def test_reused_concepts_wait_for_a_reviewer_when_configured(staged, tmp_path):
     mixed = term("X1", "Coartem tabs", accepted_domains=["Drug", "Observation"], auto_approve=False)
     [d] = map_terms(conn, schemas, [mixed], CapturingLLM(), cfg, memory=mem)
     assert (d.method, d.status) == ("memory", "UNCHECKED")
-
-
-@pytest.mark.postgres
-def test_similar_terms_are_still_retrieved_across_source_vocabularies(staged, tmp_path):
-    conn, schemas, cfg = staged
-    mem = MappingMemory(tmp_path / "m.sqlite")
-    mem.record("/p/a", "a", [decision("AL", "Artemether lumefantrine 20/120 tabs", AL_TAB, svid="SRC_DRUG")])
-    llm = CapturingLLM({"AL6": AL_TAB})
-    [d] = map_terms(conn, schemas, [term("AL6", "Artemether lumefantrine tabs x6")], llm, cfg, memory=mem)
-    assert "approved by reviewers in earlier projects:" in llm.prompts[0]  # a hint for the model, not a decision
-    assert d.method == "llm"
 
 
 @pytest.mark.postgres
@@ -233,6 +230,21 @@ def test_similar_reviewed_terms_are_retrieved_for_the_model(staged, tmp_path, me
     assert "a similar term ->" in prompt if not memory_text else True
     assert prompt.count(f"   {AL_TAB} | ") == 1  # among the (2) candidates shown
     assert (d.method, d.target_concept_id) == ("llm", AL_TAB)
+    assert d.status == "APPROVED"  # the term's own search lists the concept too: the memory is not its only support
+    assert "(approved for another source vocabulary)" in prompt
+    assert "similarity" in prompt  # the similarity note stays
+
+
+@pytest.mark.postgres
+def test_a_remembered_concept_the_search_also_found_is_approved_by_the_model(staged, tmp_path):
+    conn, schemas, cfg = staged
+    mem = MappingMemory(tmp_path / "m.sqlite")
+    mem.record("/p/a", "a", [decision("AL", "Artemether lumefantrine 20/120 tabs", AL_TAB)])
+    # the term's own search hits include AL_TAB, so memory is not the only evidence
+    llm = CapturingLLM({"AL6": AL_TAB})
+    [d] = map_terms(conn, schemas, [term("AL6", "artemether 20 MG / lumefantrine 120 MG Oral Tablet")], llm, cfg,
+                    memory=mem)
+    assert (d.target_concept_id, d.status) == (AL_TAB, "APPROVED")
 
 
 @pytest.mark.postgres
@@ -249,3 +261,53 @@ def test_pipeline_records_reviewed_mappings(staged, tmp_path):
     cfg.mapping.memory_path = tmp_path  # a directory: cannot be opened as a database
     assert p.remember_mappings([decision("AL", "Coartem tabs", AL_TAB)]) is None
     p.close()
+
+
+# --------------------------------------------------------------------------------------
+# a project's own reviewed mappings on a remap
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("workspace_given,own_key", [(True, True), (True, False), (False, False)])
+def test_a_projects_own_reviewed_mapping_stays_approved_on_a_remap(staged, tmp_path, workspace_given, own_key):
+    from omop_agent.workspace import Workspace
+
+    conn, schemas, cfg = staged
+    ws = Workspace(tmp_path / "proj")
+    mem = MappingMemory(tmp_path / "m.sqlite")
+    mem.record(str(ws.root) if own_key else str(tmp_path / "other"), "p",
+               [decision("AL", "Coartem tabs", AL_TAB, svid="SRC_RX")])
+    [d] = map_terms(conn, schemas, [term("X1", "Coartem tabs")], CapturingLLM(), cfg,
+                    ws=ws if workspace_given else None, memory=mem)
+    assert (d.method, d.target_concept_id) == ("memory", AL_TAB)
+    if own_key:
+        assert (d.status, d.confidence) == ("APPROVED", 1.0)
+        assert (d.reviewed_by, d.reviewed_at) == ("amina", "2026-11-01T10:00:00Z")
+    else:  # another project's row, or no workspace to tell: the stricter rule applies
+        assert (d.status, d.reviewed_by) == ("UNCHECKED", None)
+
+
+@pytest.mark.postgres
+def test_a_project_key_that_only_starts_like_ours_is_not_ours(staged, tmp_path):
+    from omop_agent.workspace import Workspace
+
+    conn, schemas, cfg = staged
+    ws = Workspace(tmp_path / "proj")
+    mem = MappingMemory(tmp_path / "m.sqlite")
+    mem.record(str(ws.root) + "-2", "p2", [decision("AL", "Coartem tabs", AL_TAB, svid="SRC_RX")])
+    [d] = map_terms(conn, schemas, [term("X1", "Coartem tabs")], CapturingLLM(), cfg, ws=ws, memory=mem)
+    assert d.status == "UNCHECKED"
+
+
+@pytest.mark.postgres
+def test_a_mixed_own_and_foreign_memory_is_not_own(staged, tmp_path):
+    from omop_agent.workspace import Workspace
+
+    conn, schemas, cfg = staged
+    ws = Workspace(tmp_path / "proj")
+    mem = MappingMemory(tmp_path / "m.sqlite")
+    mem.record(str(ws.root), "p", [decision("AL", "Coartem tabs", AL_TAB, svid="SRC_RX")])
+    mem.record("/p/other", "o", [decision("AL", "Coartem tabs", AL_TAB, svid="SRC_RX")])
+    [d] = map_terms(conn, schemas, [term("X1", "Coartem tabs")], CapturingLLM(), cfg, ws=ws, memory=mem)
+    assert d.status == "UNCHECKED"
