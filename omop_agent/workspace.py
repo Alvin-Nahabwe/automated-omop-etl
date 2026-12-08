@@ -180,7 +180,9 @@ class Workspace:
     def audit(self, event: str, **fields: Any) -> None:
         record = {"ts": utcnow().isoformat(), "event": event, **fields}
         line = json.dumps(record, default=str, ensure_ascii=False)
-        with self._lock, self.audit_log.open("a") as fh:
+        # a lone surrogate (from a prompt or a source value) is written as its \uXXXX escape, which
+        # JSON reads back as the same string, rather than failing the step that is being audited
+        with self._lock, self.audit_log.open("a", errors="backslashreplace") as fh:
             fh.write(line + "\n")
 
     def read_audit(self) -> list[dict[str, Any]]:

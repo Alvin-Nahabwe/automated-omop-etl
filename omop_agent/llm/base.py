@@ -27,9 +27,12 @@ from pydantic import BaseModel
 from ..workspace import Workspace
 
 # httpx logs every request at INFO with the full URL, and llm.base_url can carry a user, password
-# or query token: both clients send through httpx, so its request lines stay off whatever level the
-# root logger is given. Our own retry and breaker lines (WARNING) name the server without them.
-logging.getLogger("httpx").setLevel(logging.WARNING)
+# or query token. The openai_compatible client sends through httpx; the Anthropic SDK through its
+# own fork, httpx2 (anthropic 2.x), or httpx (older releases, which pyproject still allows). Their
+# request lines stay off whatever level the root logger is given. Our own retry and breaker lines
+# (WARNING) name the server without them.
+for _name in ("httpx", "httpx2"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -135,7 +138,9 @@ class LLMClient(ABC):
         }
         n = len(list(calls_dir.glob("*.json"))) + 1
         path = calls_dir / f"{n:04d}_{safe_key(stage)}_{safe_key(key)}.json"
-        path.write_text(json.dumps(record, indent=2, default=str, ensure_ascii=False))
+        # a lone surrogate (text that cannot be UTF-8) is written as its \uXXXX escape, which JSON
+        # reads back as the same string: the record never fails in place of the call's own error
+        path.write_text(json.dumps(record, indent=2, default=str, ensure_ascii=False), errors="backslashreplace")
         self.workspace.audit(
             "llm_call",
             stage=stage,
@@ -143,7 +148,7 @@ class LLMClient(ABC):
             provider=self.provider,
             model=self.model,
             kind=kind,
-            prompt_sha256=hashlib.sha256((system + "\n" + prompt).encode()).hexdigest(),
+            prompt_sha256=hashlib.sha256((system + "\n" + prompt).encode("utf-8", "surrogatepass")).hexdigest(),
             prompt_chars=len(system) + len(prompt),
             seconds=round(time.time() - started, 2),
             usage=usage or {},
