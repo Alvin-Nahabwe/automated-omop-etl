@@ -183,7 +183,8 @@ looked up, not reasoned. omop-agent retrieves where it matters most:
   * For the other terms, the concepts reviewers chose for the three most similar remembered terms
     (in any source vocabulary) join the candidates, and the prompt lists them as reviewed
     examples; a line from another source vocabulary says so. They are a hint the model weighs. If
-    it picks a concept only the memory offered, the mapping is UNCHECKED unless
+    it picks a concept that the memory offered and the term's own search does not score strongly,
+    the mapping is UNCHECKED unless
     `mapping.memory_auto_approve` is true.
   * Local codes without a word of three or more letters ("1", "M") are never matched: they mean
     different things in different sources.
