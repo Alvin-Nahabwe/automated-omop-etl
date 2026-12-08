@@ -286,9 +286,9 @@ class Pipeline:
             self.log(f"▶ design: using the existing {self.ws.spec_yaml.name} (pass --redesign to redraft)")
             self.ws.audit("design_reused", tables=[m.target_table for m in spec.table_mappings])
         else:
-            pending = self._pending()
-            if not pending.get("redesign"):
-                self._save_pending({**pending, "redesign": True}, spec=self._spec_digest())
+            # recorded over the spec as it is now, on every request: a later plain run continues
+            # this draft unless etl_spec.yaml changes after it (run_all)
+            self._save_pending({**self._pending(), "redesign": True}, spec=self._spec_digest())
             self._privacy_gate()
 
             def run() -> ETLSpec:

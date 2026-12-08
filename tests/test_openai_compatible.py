@@ -501,3 +501,44 @@ def test_the_served_model_lookup_names_the_server_without_credentials(caplog):
     for host in ("ll\x00m", "ex\udcff.com"):
         assert llm_for(Server(), base_url=f"http://user:pw-secret@{host}:8080/v1").answer_identity() is None
     assert "pw-secret" not in caplog.text
+
+
+def test_a_request_that_cannot_be_encoded_is_not_called_a_url_problem():
+    """A lone surrogate in the prompt cannot be sent as UTF-8: the error says so, rather than
+    blaming llm.base_url (both are UnicodeErrors), and nothing is sent or retried."""
+    server = Server(reply('{"value": 1}'))
+    sleeps: list[float] = []
+    with pytest.raises(LLMError) as e:
+        llm_for(server, sleeps=sleeps).structured(stage="s", key="k", system="", prompt="bad \ud800 text", output=Answer)
+    msg = str(e.value)
+    assert "llm.base_url" not in msg and "could not be encoded" in msg, msg
+    assert server.requests == [] and sleeps == []
+    assert e.value.__cause__ is None and e.value.__suppress_context__
+
+
+@pytest.mark.parametrize("level", ["INFO", "DEBUG"])
+def test_no_credential_reaches_the_log_at_any_level(level, caplog):
+    """httpx logs every request at INFO with the full URL (user, password, query): with logging
+    configured at INFO or below (a --verbose flag, basicConfig), no credential is written."""
+
+    def ok(request):
+        if request.method == "GET":  # /models
+            return httpx.Response(200, json={"data": [{"id": "m"}]})
+        return httpx.Response(200, json=reply('{"value": 1}'))
+
+    caplog.set_level(level)  # the root logger, as basicConfig(level=...) sets it
+    llm = llm_for(ok, base_url=SECRET_URL)
+    assert llm.answer_identity()["served_model"] == "m"
+    assert llm.structured(stage="s", key="k", system="", prompt="p", output=Answer).value == 1
+    assert "pw-secret" not in caplog.text and "q-secret" not in caplog.text, caplog.text
+
+
+def test_the_anthropic_client_does_not_log_request_urls_either(caplog):
+    """The Anthropic SDK sends through httpx too, and llm.base_url may name a gateway with credentials:
+    httpx's request lines stay off with the root logger at INFO."""
+    import logging
+
+    import omop_agent.llm.anthropic_client  # noqa: F401
+
+    caplog.set_level("INFO")
+    assert not logging.getLogger("httpx").isEnabledFor(logging.INFO)

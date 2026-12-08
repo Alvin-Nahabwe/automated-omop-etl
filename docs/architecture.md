@@ -180,7 +180,10 @@ rerun drafted the plan and every table again. Two mechanisms, both provider-neut
   before drafting, with the digest of `etl_spec.yaml` (or "absent") as `redesign_over_spec`, so a
   plain `run` after a failed `design` continues the draft; if the spec on disk no longer has that
   digest (written or edited by hand since), `run` uses it, drops the request and logs
-  `redesign_dropped`. The journal's folders must not be symbolic links (`clear` fails, `lookup` misses, `store` skips); a symbolic-link
+  `redesign_dropped`. Each `omop-agent design` records the digest afresh, so asking again after
+  editing the spec keeps the request. The check is on the bytes, not on who wrote them: a spec the
+  repair loop rewrote or restored in the meantime (`quality/repair.py`, `Pipeline.build`) also
+  drops a pending redesign (Deferred register, row 10). The journal's folders must not be symbolic links (`clear` fails, `lookup` misses, `store` skips); a symbolic-link
   entry is a miss. An unreadable or mismatched entry is a miss, logged as `llm_answer_unreadable`; a
   reused answer is logged as `llm_answer_reused` and makes no `llm_calls/` record, since nothing
   was sent. `replay` and `none` do not take part (`answer_identity()` is None), and `run_agent` is
