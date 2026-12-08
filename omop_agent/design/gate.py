@@ -88,11 +88,13 @@ def check_design(
         spec = ETLSpec.model_validate(yaml.safe_load(text))
     except (ValueError, yaml.YAMLError) as e:  # pydantic's ValidationError is a ValueError
         return _unchecked(None, digest, f"{ws.spec_yaml.name} is not a valid ETL spec: {str(e)[:1500]}")
+    if not ws.profile_json.exists():  # without it the validator cannot tell which columns identify people
+        return _unchecked(spec, digest, f"the source has not been profiled ({ws.profile_json.name} is missing), "
+                                        "so the columns that identify people cannot be checked; run "
+                                        "`omop-agent profile` first")
     try:  # the privacy decisions decide which columns are identifiers that must not be loaded
-        profile = None
-        if ws.profile_json.exists():
-            ann = ws.load_json(ws.annotations_json, SourceAnnotations) if ws.annotations_json.exists() else None
-            profile = apply_overrides(ws.load_json(ws.profile_json, SourceProfile), cfg.privacy, ann)
+        ann = ws.load_json(ws.annotations_json, SourceAnnotations) if ws.annotations_json.exists() else None
+        profile = apply_overrides(ws.load_json(ws.profile_json, SourceProfile), cfg.privacy, ann)
     except (OSError, ValueError) as e:
         return _unchecked(spec, digest, f"the source profile cannot be read ({type(e).__name__})")
     conn = None

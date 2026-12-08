@@ -348,6 +348,26 @@ def test_errors_never_carry_the_url_credentials(failure, tmp_path, caplog):
         assert "http://llm:8080 cannot be reached" in caplog.text
 
 
+@pytest.mark.parametrize("path", ["/tenant/PATHSECRET/v1", "/tenant/PATH%2FSECRET/v1"])
+def test_errors_never_carry_a_key_in_the_url_path(path, tmp_path):
+    """Some gateways take their key in the URL path; a server that echoes the request path (as an
+    Express "Cannot POST <path>" page does) must not put it into the error, the audit trail or the
+    reports that quote errors."""
+
+    def server(request: httpx.Request) -> httpx.Response:
+        # as sent and as decoded, the two ways a server can quote it
+        return httpx.Response(404, text=f"Cannot POST {request.url.raw_path.decode()} ({request.url.path})")
+
+    ws = Workspace(tmp_path / "w")
+    with pytest.raises(LLMError) as e:
+        llm_for(server, ws, base_url=f"http://llm:8080{path}").structured(
+            stage="s", key="k", system="", prompt="p", output=Answer)
+    audit = ws.audit_log.read_text() if ws.audit_log.exists() else ""
+    for text in (str(e.value), audit):
+        assert "PATHSECRET" not in text and "PATH%2FSECRET" not in text and "PATH/SECRET" not in text, text
+    assert "HTTP 404" in str(e.value), str(e.value)
+
+
 def test_errors_never_carry_the_api_key(monkeypatch):
     monkeypatch.setenv("OMOP_AGENT_LLM_API_KEY", "sk-BEARERSECRET")
 

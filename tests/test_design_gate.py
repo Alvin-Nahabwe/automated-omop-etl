@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 import psycopg
@@ -26,6 +27,7 @@ from omop_agent.config import ProjectConfig, load_config
 from omop_agent.db import connect, execute, qi
 from omop_agent.demo import create_demo_project
 from omop_agent.design.validate import SpecIssue
+from omop_agent.models import SourceProfile
 from omop_agent.pipeline import Pipeline, SpecInvalid, auto_approve
 from omop_agent.workspace import Workspace
 
@@ -173,6 +175,9 @@ def _offline(tmp_path) -> ProjectConfig:
         "target": {"url": "postgresql://nobody@127.0.0.1:1/none?connect_timeout=2"}, "llm": {"provider": "none"}})
     ws = Workspace(cfg.workdir)
     shutil.copy(SPEC, ws.spec_yaml)
+    # a profiled source, without identifier columns: the gate refuses a source never profiled
+    ws.save_json(ws.profile_json, SourceProfile(source_type="csv", generated_at=datetime.now(timezone.utc),
+                                                min_cell_count=5, tables=[]))
     return cfg
 
 
@@ -187,6 +192,21 @@ def test_a_design_that_cannot_be_checked_does_not_pass(tmp_path):
 
     Workspace(cfg.workdir).spec_yaml.write_text("table_mappings: [\n")
     with pytest.raises(SpecInvalid, match="etl_spec.yaml"):
+        Pipeline(cfg, approver=spy, log=lambda m: None).design(redraft=False)
+    assert not spy.calls
+
+
+def test_a_source_never_profiled_does_not_pass(tmp_path, monkeypatch):
+    """Without work/profile.json the validator cannot tell which columns identify people, so the
+    check that keeps them out of the CDM would pass a spec loading names: the gate refuses instead,
+    whatever the validator says, and asks nobody."""
+    from omop_agent.design import gate
+
+    cfg = _offline(tmp_path)
+    Workspace(cfg.workdir).profile_json.unlink()
+    monkeypatch.setattr(gate, "validate_spec", lambda *a, **k: [])
+    spy = Spy("skip")
+    with pytest.raises(SpecInvalid, match="has not been profiled .* run `omop-agent profile` first"):
         Pipeline(cfg, approver=spy, log=lambda m: None).design(redraft=False)
     assert not spy.calls
 

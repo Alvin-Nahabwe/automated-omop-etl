@@ -62,7 +62,9 @@ itself was not pulled or run here.
   cache in the next point still works without it. Raise it only if RAM is well beyond the model's
   size.
 * Keep the server on `127.0.0.1` (or a private address) and do not expose it to the internet. To
-  require a key, add `--api-key <key>` and set `OMOP_AGENT_LLM_API_KEY` for omop-agent.
+  require a key, give llama-server the key in its environment (`LLAMA_API_KEY`) or in a file only
+  its user can read (`--api-key-file`), not with `--api-key` on the command line, where any user of
+  the machine can read it in the process list; set `OMOP_AGENT_LLM_API_KEY` for omop-agent.
 * On a two-socket server, `numactl --interleave=all llama-server ...` (or llama.cpp's `--numa`
   options) is usually 20-30 % faster. [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp), a
   CPU-optimised fork with the same command line, is often faster still.

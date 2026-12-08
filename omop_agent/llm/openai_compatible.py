@@ -106,7 +106,8 @@ def safe_url(url: str | None) -> str:
 def url_secrets(url: str | None) -> list[str]:
     """The parts of ``url`` that can carry a credential, in every form a message could quote them:
     the user and password (as written, decoded, and as httpx sends them, Basic-auth encoded) and
-    the query string. Longest first, so that a part inside another is replaced after it."""
+    the query string, and a path other than ``/v1`` (some gateways take their key in it), as written
+    and decoded. Longest first, so that a part inside another is replaced after it."""
     import base64
     from urllib.parse import unquote
 
@@ -124,6 +125,9 @@ def url_secrets(url: str | None) -> list[str]:
         found.add(base64.b64encode(f"{unquote(user)}:{unquote(password)}".encode()).decode())
     if parts.query:
         found |= {parts.query, unquote(parts.query)}
+    if parts.path.rstrip("/") not in ("", "/v1"):
+        path = parts.path.rstrip("/")
+        found |= {path, unquote(path)}
     return sorted(found, key=len, reverse=True)
 
 
