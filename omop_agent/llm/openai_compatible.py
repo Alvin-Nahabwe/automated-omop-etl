@@ -55,6 +55,9 @@ _TRANSIENT = (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ConnectTimeou
 _NOTHING_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 RETRY_STATUS = frozenset({429, 502, 503, 504})
 QUICK_FAILURE_SECONDS = 30.0
+# what httpx raises for an llm.base_url it cannot send to (IDNA, control characters): no retry, and
+# an unknown served model for answer_identity
+_UNUSABLE_URL = (httpx.InvalidURL, UnicodeError)
 BACKOFF_FIRST_SECONDS = 5.0
 BACKOFF_MAX_SECONDS = 60.0
 
@@ -205,6 +208,13 @@ class OpenAICompatibleLLM(LLMClient):
         if self.cfg.reasoning_effort:
             body.setdefault("reasoning_effort", self.cfg.reasoning_effort)
         url = f"{self.base_url}/chat/completions"
+        # encoded here, as httpx would (json=), so that a body that cannot be UTF-8 (an unpaired
+        # surrogate in a prompt) is not mistaken for an unusable llm.base_url below
+        try:
+            content = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        except UnicodeEncodeError as e:
+            raise LLMError(f"{stage}/{key}: the request could not be encoded as UTF-8 ({e.reason} at "
+                           f"position {e.start}); nothing was sent") from None
         # once a call found the server unreachable through all its retries, later calls make one
         # attempt each until the server answers again (stages that carry on without the model, such
         # as the mapping batches, would otherwise wait out the whole backoff on every call).
@@ -214,7 +224,7 @@ class OpenAICompatibleLLM(LLMClient):
         for attempt in range(retries + 1):
             started = self._clock()
             try:
-                r = self.client.post(url, json=body)
+                r = self.client.post(url, content=content, headers={"Content-Type": "application/json"})
             except _TRANSIENT as e:
                 quick = isinstance(e, _NOTHING_SENT) or self._clock() - started < QUICK_FAILURE_SECONDS
                 if attempt < retries and quick:
@@ -230,7 +240,7 @@ class OpenAICompatibleLLM(LLMClient):
                 raise self._transport_error(e, stage, key) from None
             except httpx.HTTPError as e:
                 raise self._transport_error(e, stage, key) from None
-            except (httpx.InvalidURL, UnicodeError) as e:  # an unusable llm.base_url (IDNA, control characters)
+            except _UNUSABLE_URL as e:
                 raise LLMError(self._scrub(f"{stage}/{key}: llm.base_url cannot be used ({type(e).__name__}: {e})")) from None
             self._down = False  # the server answered
             quick = self._clock() - started < QUICK_FAILURE_SECONDS
@@ -279,7 +289,7 @@ class OpenAICompatibleLLM(LLMClient):
             r = self.client.get(f"{self.base_url}/models", timeout=30.0)
             r.raise_for_status()
             served = r.json()["data"][0]["id"]
-        except (httpx.HTTPError, httpx.InvalidURL, UnicodeError, ValueError, KeyError, IndexError, TypeError) as e:
+        except (httpx.HTTPError, *_UNUSABLE_URL, ValueError, KeyError, IndexError, TypeError) as e:
             log.warning("the model server at %s did not say which model it serves (%s); design answers "
                         "are not kept for a resumed run", self.server, type(e).__name__)
             return None
@@ -290,7 +300,7 @@ class OpenAICompatibleLLM(LLMClient):
             try:
                 p = self.client.get(f"{self.base_url[:-3]}/props", timeout=30.0)
                 path = p.json().get("model_path") if p.status_code == 200 else None
-            except (httpx.HTTPError, httpx.InvalidURL, UnicodeError, ValueError, AttributeError):
+            except (httpx.HTTPError, *_UNUSABLE_URL, ValueError, AttributeError):
                 path = None  # Ollama, vLLM: no /props; the name above is what they report
             if isinstance(path, str) and path:
                 out["served_model_path"] = path

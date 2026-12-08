@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import time
 from abc import ABC, abstractmethod
@@ -24,6 +25,11 @@ from typing import Any, Callable, TypeVar
 from pydantic import BaseModel
 
 from ..workspace import Workspace
+
+# httpx logs every request at INFO with the full URL, and llm.base_url can carry a user, password
+# or query token: both clients send through httpx, so its request lines stay off whatever level the
+# root logger is given. Our own retry and breaker lines (WARNING) name the server without them.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 T = TypeVar("T", bound=BaseModel)
 

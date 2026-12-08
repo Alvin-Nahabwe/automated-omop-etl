@@ -236,6 +236,39 @@ def test_a_spec_written_by_hand_after_a_failed_draft_is_used(demo_project, tmp_p
 
 
 @pytest.mark.postgres
+def test_a_design_asked_for_again_over_an_edited_spec_is_continued(demo_project):
+    """`omop-agent design` fails; the person edits etl_spec.yaml and asks `omop-agent design` again,
+    which fails too. That second, explicit request is over the edited spec, so the next plain run
+    continues the redesign instead of taking the edit as a spec written since it was asked for."""
+    import hashlib
+
+    from omop_agent.llm import NullLLM
+
+    cfg = load_config(demo_project)
+    Pipeline(cfg, log=lambda m: None).run_all()
+    spec = cfg.workdir / "etl_spec.yaml"
+    p = Pipeline(cfg, log=lambda m: None)
+    p.llm = NullLLM()
+    with pytest.raises(RuntimeError, match="needs an LLM"):
+        p.design()
+    spec.write_text(spec.read_text() + "\n# edited by the person\n")
+    p = Pipeline(cfg, log=lambda m: None)
+    p.llm = NullLLM()
+    with pytest.raises(RuntimeError, match="needs an LLM"):
+        p.design()  # asked for again, over the edited spec
+    edited = hashlib.sha256(spec.read_bytes()).hexdigest()
+    assert json.loads(p.ws.pending_json.read_text())["redesign_over_spec"] == edited
+    lines: list[str] = []
+    p = Pipeline(cfg, log=lines.append)
+    p.llm = NullLLM()
+    with pytest.raises(RuntimeError, match="needs an LLM"):
+        p.run_all()  # continues the redesign (and fails again without a model)
+    assert not any("written or changed since" in line for line in lines), lines
+    assert not [e for e in p.ws.read_audit() if e["event"] == "redesign_dropped"]
+    assert _flags(p.ws)["redesign"] is True
+
+
+@pytest.mark.postgres
 def test_a_failed_redesign_over_an_unchanged_spec_is_still_continued(demo_project):
     from omop_agent.llm import NullLLM
 
