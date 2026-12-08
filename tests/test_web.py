@@ -767,3 +767,14 @@ def test_privacy_review_page(site):
     client.cookies.clear()
     login(client, "vera")
     assert "Approve the privacy review" not in client.get("/p/demo/privacy").text
+    assert "on_premises" not in page  # Claude: nothing to declare
+    # a local model server not declared on premises: the review applies, and the page says how to declare
+    text = cfg_path.read_text()
+    cfg_path.write_text(text.replace("llm: {provider: anthropic}",
+                                     "llm: {provider: openai_compatible, base_url: 'http://llm:8080/v1'}"))
+    page = client.get("/p/demo/privacy").text
+    assert "on_premises: true" in page and "deceased_name" in page
+    cfg_path.write_text(text.replace(
+        "llm: {provider: anthropic}",
+        "llm: {provider: openai_compatible, base_url: 'http://llm:8080/v1', on_premises: true}"))
+    assert "Not needed" in client.get("/p/demo/privacy").text

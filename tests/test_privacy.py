@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 
 import pytest
@@ -201,28 +202,95 @@ def test_no_privacy_review_without_claude(tmp_path):
         Pipeline(cfg, approver=recorded_approver(ws), log=lambda m: None)._privacy_gate()  # does not stop
 
 
-def test_privacy_review_follows_where_the_model_runs(tmp_path):
+# Every class of address the old rule read as "the model runs here", and a public one: none of them
+# says where the model runs (an SSH tunnel to a rented GPU, a gateway, an Ollama cloud model).
+ADDRESSES = (
+    "http://127.0.0.1:8080/v1", "http://localhost:11434/v1", "http://[::1]:8080/v1",  # loopback
+    "http://10.20.0.5:8000/v1", "http://172.16.4.2/v1", "http://192.168.1.40/v1",  # RFC 1918
+    "http://169.254.10.1/v1",  # link-local
+    "http://llm:8080/v1",  # no dot (a Docker service)
+    "http://gpu.local/v1", "http://llm.internal/v1", "http://0.0.0.0:8080/v1",
+    "https://llm.example.org/v1",  # public
+    None,  # the provider's default URL
+)
+
+
+def _openai_cfg(tmp_path, **llm):
+    return _project(tmp_path, provider="openai_compatible").model_copy(
+        update={"llm": LLMConfig(provider="openai_compatible", **llm)}
+    )
+
+
+def test_privacy_review_applies_unless_on_premises_is_declared(tmp_path):
     from omop_agent.privacy_review import sends_to_llm
 
-    def cfg(**llm):
-        return _project(tmp_path, provider="openai_compatible").model_copy(
-            update={"llm": LLMConfig(provider="openai_compatible", **llm)}
-        )
+    for url in ADDRESSES:
+        kw = {"base_url": url} if url else {}
+        # unset or false: the address alone never skips the review
+        assert sends_to_llm(_openai_cfg(tmp_path, **kw)), url
+        assert sends_to_llm(_openai_cfg(tmp_path, on_premises=False, **kw)), url
+        # declared on premises by the operator: no review, wherever the address points
+        assert not sends_to_llm(_openai_cfg(tmp_path, on_premises=True, **kw)), url
+    # Claude is never on premises, whatever the setting says
+    claude = _project(tmp_path).model_copy(update={"llm": LLMConfig(provider="anthropic", on_premises=True)})
+    assert sends_to_llm(claude)
+    for provider in ("replay", "none"):
+        assert not sends_to_llm(_project(tmp_path, provider=provider))
 
-    # a model on this machine or the institution's private network: prompts stay on site
-    for url in ("http://127.0.0.1:8080/v1", "http://localhost:11434/v1", "http://10.20.0.5:8000/v1",
-                "http://192.168.1.40/v1", "http://llm.internal/v1", "http://[::1]:8080/v1", "http://llm:8080/v1"):
-        assert not sends_to_llm(cfg(base_url=url)), url
-    assert not sends_to_llm(cfg())  # the default URL is local
-    # a public address needs the review unless it is declared on premises
-    assert sends_to_llm(cfg(base_url="https://llm.example.org/v1"))
-    assert not sends_to_llm(cfg(base_url="https://llm.example.org/v1", on_premises=True))
-    assert sends_to_llm(cfg(base_url="http://127.0.0.1:8080/v1", on_premises=False))
+
+def test_privacy_gate_stops_until_on_premises_is_declared(tmp_path):
     ws = Workspace(tmp_path / "work")
     ws.save_json(ws.profile_json, _profile())
-    local = cfg()
+    logged: list[str] = []
+    unset = _openai_cfg(tmp_path, base_url="http://127.0.0.1:8080/v1")
+    ws.mark("privacy", "awaiting_review")
+    with pytest.raises(PipelineStopped):
+        Pipeline(unset, approver=recorded_approver(ws), log=logged.append)._privacy_gate()
+    assert ws.stage_status("privacy") == "awaiting_review"  # never marked done without a review
+    assert any("on_premises: true" in m for m in logged), logged  # says how to declare it
+    assert refresh(unset, ws) == review_path(ws)
+
+    # declared: the review is not needed, as before
+    local = _openai_cfg(tmp_path, base_url="http://127.0.0.1:8080/v1", on_premises=True)
     assert refresh(local, ws) is None
     Pipeline(local, approver=recorded_approver(ws), log=lambda m: None)._privacy_gate()  # does not stop
+    assert ws.stage_status("privacy") == "done"
+
+
+def test_on_premises_warnings_advise_but_never_decide(tmp_path, monkeypatch):
+    from omop_agent.privacy_review import on_premises_warnings, sends_to_llm
+
+    secret = "s3cr3t-token-value"
+    monkeypatch.setenv("OMOP_AGENT_LLM_API_KEY", secret)
+    public = _openai_cfg(tmp_path, base_url=f"https://user:{secret}@llm.example.org/v1", on_premises=True)
+    warnings = on_premises_warnings(public)
+    assert warnings and "llm.example.org" in warnings[0]
+    assert not any(secret in w or "user:" in w for w in warnings)  # no credentials in the message
+    assert not sends_to_llm(public)  # advisory only: the operator's declaration stands
+    logged: list[str] = []
+    p = Pipeline(public, approver=recorded_approver(Workspace(tmp_path / "w")), log=logged.append)
+    p._privacy_gate()
+    p._privacy_gate()  # every stage that calls the model passes the gate: the warning is said once per run
+    assert sum("public address" in m for m in logged) == 1, logged
+
+    for model in ("gpt-oss:120b-cloud", "qwen3-coder:480b-cloud", "deepseek-v3.1:cloud"):
+        cloud = _openai_cfg(tmp_path, base_url="http://127.0.0.1:11434/v1", model=model, on_premises=True)
+        assert any("cloud" in w for w in on_premises_warnings(cloud)), model
+
+    assert on_premises_warnings(_openai_cfg(tmp_path, base_url="http://127.0.0.1:8080/v1", on_premises=True)) == []
+    assert on_premises_warnings(_openai_cfg(tmp_path, base_url="http://llm:8080/v1", on_premises=True)) == []
+    # a malformed address does not raise: it is reported, and the gate never depended on it
+    assert on_premises_warnings(_openai_cfg(tmp_path, base_url="http://[::1/v1", on_premises=True))
+    # the pipeline log is printed with markup (cli._pipeline): an odd model name must not break the run
+    from rich.console import Console
+
+    odd = _openai_cfg(tmp_path, base_url="https://llm.example.org/v1", model="[/]x:cloud", on_premises=True)
+    ws = Workspace(tmp_path / "work")
+    ws.save_json(ws.profile_json, _profile())
+    Pipeline(odd, approver=recorded_approver(ws), log=lambda m: Console(file=io.StringIO()).print(m, highlight=False))._privacy_gate()
+    # not declared, or not this provider: the review applies, nothing to warn about
+    assert on_premises_warnings(_openai_cfg(tmp_path, base_url="https://llm.example.org/v1")) == []
+    assert on_premises_warnings(_project(tmp_path)) == []
 
 
 def test_stage_commands_need_a_recorded_privacy_review(tmp_path):

@@ -184,9 +184,9 @@ class LLMConfig(_Base):
     )
     on_premises: bool | None = Field(
         None,
-        description="openai_compatible: true if the model server runs on infrastructure you control, so "
-        "prompts never leave it and no privacy review is required. Unset: true only for a loopback or "
-        "private-network address in base_url.",
+        description="openai_compatible: true if the model itself runs on infrastructure you control, so "
+        "prompts never leave it and no privacy review is required. Unset or false: the review applies, "
+        "whatever base_url points at (a local address can forward to a remote model).",
     )
     extra_body: dict[str, Any] = Field(
         default_factory=dict,

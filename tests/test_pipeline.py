@@ -193,6 +193,30 @@ def test_review_gate_stops(demo_project):
 
 
 @pytest.mark.postgres
+def test_memory_text_reaches_the_model_only_when_on_premises_is_declared(demo_project, monkeypatch):
+    """Other projects' remembered source text goes into prompts only for a model the operator
+    declared on premises (``llm.on_premises: true``); a local-looking address is not enough."""
+    import omop_agent.vocab.mapper as mapper
+    from omop_agent.config import LLMConfig
+
+    cfg = load_config(demo_project)
+    Pipeline(cfg, log=lambda m: None).run_all()  # replay: builds the vocabulary and the spec
+    seen: list[bool] = []
+
+    def fake_map_terms(*args, memory_text, **kw):
+        seen.append(memory_text)
+        return []
+
+    monkeypatch.setattr(mapper, "map_terms", fake_map_terms)
+    for on_premises, expected in ((None, False), (False, False), (True, True)):
+        llm = LLMConfig(provider="openai_compatible", base_url="http://127.0.0.1:8080/v1", on_premises=on_premises)
+        p = Pipeline(cfg.model_copy(update={"llm": llm}), log=lambda m: None)  # auto_approve, as `run --yes`
+        p.map_vocabulary(remap=True)
+        p.close()
+        assert seen[-1] is expected, on_premises
+
+
+@pytest.mark.postgres
 def test_start_over_survives_a_privacy_stop(demo_project, monkeypatch):
     """A run that stops at the privacy review is continued by a plain run: what the operator asked
     for (start over) still happens, and the approved review leaves no unfinished stage behind."""
@@ -255,6 +279,22 @@ def test_cli_init(tmp_path, monkeypatch):
     cfg = load_config(tmp_path / "on.yaml")
     assert cfg.etl.timezone == "Africa/Nairobi" and cfg.source.na_values == ["NA", "NULL", "\\N", "."]
     assert str(cfg.cdm_source.source_release_date) == "2024-06-30"
+    # A new project's prompts count as leaving the server until the operator declares otherwise,
+    # wherever the model server's URL points; uncommenting the line is that declaration.
+    from omop_agent.privacy_review import sends_to_llm
+
+    for url in ("http://127.0.0.1:8080/v1", "http://llm:8080/v1", "http://10.0.0.5:8080/v1", "https://llm.example.org/v1"):
+        monkeypatch.setenv("OMOP_AGENT_LLM_URL", url)
+        assert sends_to_llm(load_config(tmp_path / "omop_agent.yaml")), url
+        assert load_config(tmp_path / "omop_agent.yaml").llm.on_premises is None
+    assert "# on_premises: true" in text
+    (tmp_path / "declared.yaml").write_text(text.replace("# on_premises: true", "on_premises: true"))
+    assert not sends_to_llm(load_config(tmp_path / "declared.yaml"))
+    # `status` says how to declare it, and doubts a declaration for a public host (warning only)
+    out = CliRunner().invoke(app, ["status", "--config", str(tmp_path / "omop_agent.yaml")])
+    assert out.exit_code == 0 and "on_premises: true" in out.output, out.output
+    out = CliRunner().invoke(app, ["status", "--config", str(tmp_path / "declared.yaml")])
+    assert out.exit_code == 0 and "llm.example.org" in out.output and "public address" in out.output, out.output
     bad = CliRunner().invoke(app, ["init", str(tmp_path / "x"), "--source-type", "excel"])
     assert bad.exit_code != 0
 

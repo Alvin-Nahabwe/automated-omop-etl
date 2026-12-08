@@ -741,8 +741,8 @@ threshold, so both retrievals run, and the first one adds about a tenth to their
 
 The pipeline stops three times for people:
 
-* **privacy**: before the first call to a model outside your infrastructure (`llm.provider:
-  anthropic`, or `openai_compatible` at a public address not marked `llm.on_premises`). The
+* **privacy**: before the first call to a model not declared to run on your infrastructure
+  (`llm.provider: anthropic`, or `openai_compatible` without `llm.on_premises: true`). The
   reviewer sees the withheld columns and the profile text exactly as it will be sent. The
   digest covers that text and the privacy and LLM settings, so a new source extract or a
   changed setting needs a new approval;
@@ -763,6 +763,21 @@ errors. Decided after a live run whose design had an EXPLAIN error, passed `run 
 in the mapping stage with a traceback; the build already refused such a spec, so the gate is
 where the run now stops instead. The approval digest is unchanged, so earlier approvals stay
 valid.
+
+**Decision: "on premises" is declared, not inferred.** `sends_to_llm` (`privacy_review.py`) is
+false only for `replay`, `none`, and `openai_compatible` with `llm.on_premises: true`. It
+decides two things: whether the privacy gate applies, and whether the mapping memory's
+remembered source text goes into prompts. An earlier version also treated an unset
+`on_premises` as true for loopback, private-network, link-local, `.local`/`.internal` and
+dotless addresses. That was wrong whenever a local address fronts a remote model: an SSH
+tunnel, a gateway or VPN, or an Ollama `:cloud` model served through the local API. So the
+address now feeds only `on_premises_warnings`, which is advisory. It flags a declared server
+whose host is public or whose model name ends in `:cloud`/`-cloud`, and names the host only,
+never the URL with its credentials. `init` writes the line commented out, so a new project
+gates until someone declares it. The demo does not declare it either: its data is synthetic and
+it runs with gates skipped, so the only effect is that it does not send other projects'
+remembered text. This is a behaviour change for existing sites (README, "Upgrading"). The
+review's digest is unchanged, so earlier approvals still count.
 
 How a gate decides depends on how the pipeline is run:
 
