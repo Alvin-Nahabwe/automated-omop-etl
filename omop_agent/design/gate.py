@@ -16,6 +16,8 @@ nobody could check.
 
 from __future__ import annotations
 
+import sys
+import traceback
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Callable
@@ -33,7 +35,6 @@ from .validate import UNCHECKED_PREFIXES, SpecIssue, format_issues, validate_spe
 # A check waits this long for a lock another session holds, then gives up (and blocks): it must
 # not queue behind a build, nor hold locks a build then waits for.
 LOCK_TIMEOUT_MS = 3000
-LOCK_TIMEOUT_TEXT = "due to lock timeout"  # in PostgreSQL's message for an expired lock wait
 
 
 @dataclass
@@ -99,17 +100,22 @@ def check_design(
         conn = open_conn()
         conn.execute(f"SET LOCAL lock_timeout = {int(LOCK_TIMEOUT_MS)}")  # until the rollback below
         issues = validate_spec(spec, profile, conn, schemas, privacy=cfg.privacy, cfg=cfg)
+    except psycopg.errors.LockNotAvailable:  # the validator stops at the first lock wait that timed out
+        return _unchecked(spec, digest, "the database is busy (a table it needs is locked by another session, "
+                                        "e.g. a run); try again when it is done")
     except psycopg.Error as e:  # only the exception's type: a database message can quote values
         return _unchecked(spec, digest, f"the database could not be used ({type(e).__name__})")
     except Exception as e:  # noqa: BLE001 - any failure of the check blocks the gate; its type only
+        # the operator is told the type; the traceback, needed to find the cause, goes to the server's
+        # log and the audit log (the web app does not show it: web/app.py AUDIT_HIDDEN)
+        tb = traceback.format_exc()
+        print(f"design check failed:\n{tb}", file=sys.stderr, flush=True)
+        ws.audit("design_check_failed", error_type=type(e).__name__, traceback=tb)
         return _unchecked(spec, digest, f"the check failed ({type(e).__name__})")
     finally:
         if conn is not None and not conn.closed:
             with suppress(psycopg.Error):  # cleanup only: the outcome is decided above
                 conn.rollback()
-    if any(LOCK_TIMEOUT_TEXT in i.message for i in issues):
-        return _unchecked(spec, digest, "the database is busy (a table it needs is locked by another session, "
-                                        "e.g. a run); try again when it is done")
     blocking = [i for i in issues if i.severity == "error" or i.message.startswith(UNCHECKED_PREFIXES)]
     return DesignCheck(spec=spec, digest=digest, issues=issues, blocking=blocking)
 
@@ -141,15 +147,13 @@ def approve_design(
     """Check etl_spec.yaml and, if it may pass, record ``by``'s approval of the spec that was
     checked. Returns (check, approval), or (check, None) when the design may not pass.
 
-    Raises RunInProgress while a run of the project is queued or running (the check would compete
-    with it for the same tables; mapping edits are refused the same way), and ApprovalConflict when
-    the spec is not the one ``expected_digest`` names or changed during the check."""
+    Raises RunInProgress while a run holds the project's run lock (the check would compete with it
+    for the same tables), and ApprovalConflict when the spec is not the one ``expected_digest``
+    names or changed during the check. Callers also refuse while a web run is queued and has not
+    taken the lock yet (``web.jobs.JobStore.active``), as mapping edits do."""
     from ..approvals import ApprovalConflict, record_approval
-    from ..runlock import RunInProgress, run_lock
-    from ..web.jobs import JobStore
+    from ..runlock import run_lock
 
-    if JobStore(ws).active() is not None:
-        raise RunInProgress("a run of this project is in progress")
     with run_lock(ws, holder, wait_s=2):  # no run starts while the spec is checked and approved
         check = check_design_at(cfg, ws, connect_timeout)
         if expected_digest is not None and check.digest != expected_digest:

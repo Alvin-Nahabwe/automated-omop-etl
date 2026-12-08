@@ -88,7 +88,7 @@ NOTE_MAX = 1000
 FLASH_MAX = 1500  # characters of a refusal shown after a redirect (flash messages live in the session cookie)
 PASSWORD_MAX = 1024
 # Audit fields too large or too raw to show in the browser.
-AUDIT_HIDDEN = {"system", "prompt", "response", "transcript", "tool_calls", "sql"}
+AUDIT_HIDDEN = {"system", "prompt", "response", "transcript", "tool_calls", "sql", "traceback"}
 
 
 class LoginRequired(Exception):
@@ -472,6 +472,8 @@ def create_app(
                 from ..design.gate import approve_design
 
                 try:
+                    if JobStore(proj.ws).active() is not None:  # queued, not holding the run lock yet
+                        raise RunInProgress("a run of this project is in progress")
                     check, approval = approve_design(proj.cfg, proj.ws, user.name, note, expected_digest=expected,  # type: ignore[arg-type]
                                                      holder=f"design approval by {user.name}", connect_timeout=5)
                 except RunInProgress:

@@ -139,6 +139,14 @@ VOCABULARIES_UNCHECKED = "could not check vocabularies"
 UNCHECKED_PREFIXES = (EXPLAIN_UNAVAILABLE, CONCEPTS_UNCHECKED, VOCABULARIES_UNCHECKED)
 
 
+def _stop_on_lock_wait(e: psycopg.Error) -> None:
+    """Re-raise a lock wait that timed out: it says nothing about the spec, and every later
+    statement would wait as long again. Only a caller that set ``lock_timeout`` sees one (the
+    design gate, design/gate.py); it ends the whole check there."""
+    if isinstance(e, psycopg.errors.LockNotAvailable):
+        raise e
+
+
 def format_issues(issues: list[SpecIssue]) -> str:
     """One issue per line, for prompts and logs."""
     return "\n".join(f"- {i}" for i in issues)
@@ -171,7 +179,8 @@ class _SourceCatalog:
                 with self.conn.transaction():
                     rows = list_columns(self.conn, self.schemas.src, table)
                 cols = {r["column_name"].lower() for r in rows} or None
-            except psycopg.Error:
+            except psycopg.Error as e:
+                _stop_on_lock_wait(e)
                 cols = None
         self._cache[key] = cols
         return cols
@@ -1117,6 +1126,7 @@ def _db_concepts(tm: TableMapping, conn: psycopg.Connection, schemas: Schemas) -
                     (ids,),
                 )
         except psycopg.Error as e:
+            _stop_on_lock_wait(e)
             return issues + [SpecIssue(severity="warning", target_table=tt, message=f"{CONCEPTS_UNCHECKED}: {short_error(e)}")]
         found = {r["concept_id"]: r for r in rows}
         for field, cid in consts:
@@ -1149,6 +1159,7 @@ def _db_concepts(tm: TableMapping, conn: psycopg.Connection, schemas: Schemas) -
                     (vocabs,),
                 )
         except psycopg.Error as e:
+            _stop_on_lock_wait(e)
             return issues + [SpecIssue(severity="warning", target_table=tt, message=f"{VOCABULARIES_UNCHECKED}: {short_error(e)}")]
         present = {r["vocabulary_id"] for r in rows}
         for fm in tm.fields:
@@ -1164,6 +1175,7 @@ def _explain(conn: psycopg.Connection, sql: str) -> str | None:
             execute(conn, "EXPLAIN " + sql.rstrip().rstrip(";"))
         return None
     except psycopg.Error as e:
+        _stop_on_lock_wait(e)
         return short_error(e)
 
 
@@ -1224,6 +1236,7 @@ def _explain_all(
                     issues.append(SpecIssue(severity="error", target_table=cs.target_table,
                                             message=f"custom SQL '{cs.name}': EXPLAIN failed: {error}"))
     except psycopg.Error as e:
+        _stop_on_lock_wait(e)
         issues.append(SpecIssue(severity="warning", message=f"{EXPLAIN_UNAVAILABLE}: {short_error(e)}"))
     return issues
 

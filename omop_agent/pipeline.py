@@ -66,9 +66,9 @@ class Pipeline:
     llm: LLMClient = field(init=False)
     _conn: psycopg.Connection | None = field(default=None, init=False)
     _privacy_checked: bool = field(default=False, init=False)
-    # gate -> the digest of the artifact checked before the gate asks its approver (the design):
-    # an approver that records an approval records it of that artifact only (cli.py, interactive)
-    checked_digests: dict[str, str | None] = field(default_factory=dict, init=False)
+    # the digest of the spec the design gate checked, while it asks its approver: an approver that
+    # records an approval records it of that spec only (cli.py, the terminal prompt)
+    checked_design_digest: str | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         self.ws = Workspace(self.cfg.workdir)
@@ -287,7 +287,7 @@ class Pipeline:
             if reused:
                 self.ws.audit("design_reused", tables=[m.target_table for m in check.spec.table_mappings])  # type: ignore[union-attr]
                 reused = False
-            self.checked_digests["design"] = check.digest  # an approver records the approval of this spec only
+            self.checked_design_digest = check.digest
             try:
                 self._gate(
                     "design",
@@ -295,7 +295,7 @@ class Pipeline:
                     [str(self.ws.spec_md), str(self.ws.spec_yaml)],
                 )
             finally:
-                self.checked_digests.pop("design", None)
+                self.checked_design_digest = None
             if current_digest(self.ws) == check.digest:
                 return check.spec  # type: ignore[return-value]
             self.log(f"  {self.ws.spec_yaml.name} changed during the review: checking it again")
@@ -331,8 +331,9 @@ class Pipeline:
         self.ws.audit("design_blocked", errors=[str(i) for i in check.blocking])
         raise SpecInvalid(message)
 
-    def map_vocabulary(self, remap: bool = False) -> list[MappingDecision]:
-        """Evaluate the vocabulary and map source codes.
+    def map_vocabulary(self, remap: bool = False, spec: ETLSpec | None = None) -> list[MappingDecision]:
+        """Evaluate the vocabulary and map source codes. ``spec`` is the spec the design gate
+        checked in this run (``run_all``); without it, the spec on disk is checked first.
 
         Decisions from an earlier run, including a reviewer's CSV edits, are kept for terms that
         are still present; only new terms are mapped. ``remap=True`` maps everything again.
@@ -352,7 +353,8 @@ class Pipeline:
         self._privacy_gate()
         # the mapping reads source codes through the spec's SQL: a spec with errors (`omop-agent map`
         # skips the design gate) stops here, and what is mapped is the spec that was checked
-        spec = self._design_check().spec
+        if spec is None:
+            spec = self._design_check().spec
 
         def run() -> list[MappingDecision]:
             # the mapping's WHERE is read with the ETL helper functions (try_*): install this
@@ -705,8 +707,8 @@ class Pipeline:
             if todo["annotate"] or not self.ws.annotations_json.exists():
                 self.annotate()
             self.load_vocabulary()
-            self.design(redraft=todo["redesign"] or not self.ws.spec_yaml.exists())
-            self.map_vocabulary(remap=todo["remap"])
+            spec = self.design(redraft=todo["redesign"] or not self.ws.spec_yaml.exists())
+            self.map_vocabulary(remap=todo["remap"], spec=spec)  # the spec the design gate checked
             report = self.build_check_repair()
             self.report()
             self.ws.audit("pipeline_end", passed=report.passed)

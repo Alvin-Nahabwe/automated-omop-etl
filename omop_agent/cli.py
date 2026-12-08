@@ -79,7 +79,7 @@ def _pipeline(config: Path, mode: str = "stage"):
         if stage in GATES:
             try:  # the approval is of what was checked before the prompt (the design), not of an edit since
                 record_approval(p.ws, stage, f"{getpass.getuser()} (terminal)",
-                                expected_digest=p.checked_digests.get(stage))
+                                expected_digest=p.checked_design_digest if stage == "design" else None)
             except ApprovalConflict:
                 console.print(f"[yellow]The {GATE_PHRASES.get(stage, stage)} changed while you were reviewing it, so "
                               "it was not approved. Run again to check it and review it as it is now.[/]")
@@ -493,8 +493,11 @@ def approve(
         if stage == "design" and ws.spec_yaml.exists():  # a design with errors passes no review
             from .design.gate import approve_design
             from .runlock import RunInProgress
+            from .web.jobs import JobStore
 
             try:
+                if JobStore(ws).active() is not None:  # a web run queued, not holding the run lock yet
+                    raise RunInProgress("a run of this project is in progress")
                 check, a = approve_design(cfg, ws, by, note, holder=f"command line approval, pid {os.getpid()}")
             except RunInProgress as e:
                 console.print(f"[red]Not approved: {escape(str(e))}. Approve it when the run has finished.[/]")

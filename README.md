@@ -393,7 +393,8 @@ check refuses `omop-agent approve design` (exit 1) and the web app's design appr
 therefore now need the project's database; both are refused while a run of the project is in
 progress (`approve` exits 3) and can be repeated when it has finished. At the terminal prompt of
 `omop-agent run`, an `etl_spec.yaml` edited while the question was open is not approved: the run
-stops and the next one checks the edit. `omop-agent design` exits 1 when the draft has errors (the
+stops and the next one checks the edit. A spec that changed during the review exits 2 at the prompt
+and 1 with `--yes` (after three checks that each found it changed again). `omop-agent design` exits 1 when the draft has errors (the
 draft is kept). Approvals recorded earlier stay valid: what the approval digest covers is
 unchanged.
 

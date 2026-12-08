@@ -401,14 +401,14 @@ def test_approvals_are_refused_while_a_run_is_in_progress(designed, tmp_path):
         _, text = _approve(client)
         assert "in progress" in text and gate_state(ws, "design").approval is None
         r = CliRunner().invoke(app, ["approve", "design", "--by", "rita", "-c", str(designed)])
-        assert r.exit_code != 0 and "in progress" in r.output and gate_state(ws, "design").approval is None
+        assert r.exit_code == 3 and "in progress" in r.output and gate_state(ws, "design").approval is None
     store = JobStore(ws)
     job = store.start("continue", "olive", designed, command=["python3", "-c", "import time; time.sleep(30)"])
     try:
         _, text = _approve(client)
         assert "in progress" in text and gate_state(ws, "design").approval is None
         r = CliRunner().invoke(app, ["approve", "design", "--by", "rita", "-c", str(designed)])
-        assert r.exit_code != 0 and "in progress" in r.output and gate_state(ws, "design").approval is None
+        assert r.exit_code == 3 and "in progress" in r.output and gate_state(ws, "design").approval is None
     finally:
         job = store.get(job.id)
         if job.pid:
@@ -419,17 +419,33 @@ def test_approvals_are_refused_while_a_run_is_in_progress(designed, tmp_path):
 
 
 @pytest.mark.postgres
-def test_the_check_does_not_queue_behind_a_lock(designed):
-    """F2: a table another session holds makes the check fail fast and block, not wait minutes."""
+@pytest.mark.parametrize("locked", ["src.lab_results", "vocab.concept"])
+def test_the_check_stops_at_the_first_lock_wait(designed, monkeypatch, locked):
+    """F2/N3: a table another session holds makes the check stop at the first lock wait that times
+    out, with one blocking "busy" problem: it does not go on waiting, statement after statement."""
     import time
 
     from omop_agent.db import Schemas
-    from omop_agent.design import gate
+    from omop_agent.design import gate, validate
 
     cfg = load_config(designed)
     schemas = Schemas.from_config(cfg.target)
+    explained: list[str] = []
+    real = validate._explain
+
+    def spy(conn, sql):
+        try:
+            error = real(conn, sql)
+        except psycopg.errors.LockNotAvailable:
+            explained.append("lock")
+            raise
+        explained.append("lock" if error and "lock timeout" in error else "ok")
+        return error
+
+    monkeypatch.setattr(validate, "_explain", spy)
+    schema, table = locked.split(".")
     holder = connect(DB_URL)  # type: ignore[arg-type]
-    execute(holder, f"LOCK TABLE {schemas.src}.lab_results IN ACCESS EXCLUSIVE MODE")
+    execute(holder, f"LOCK TABLE {getattr(schemas, schema)}.{table} IN ACCESS EXCLUSIVE MODE")
     opened: list = []
     try:
         t = time.time()
@@ -440,8 +456,9 @@ def test_the_check_does_not_queue_behind_a_lock(designed):
         holder.close()
         for c in opened:
             c.close()
-    assert not check.ok and any("busy" in i.message for i in check.blocking), check.blocking
-    assert took < 30, took
+    assert len(check.blocking) == 1 and "busy" in check.blocking[0].message, check.blocking
+    assert explained.count("lock") <= 1 and explained[-1:] in ([], ["lock"]), explained  # nothing after it
+    assert took < gate.LOCK_TIMEOUT_MS / 1000 * 2 + 2, took  # one wait, not one per statement
 
 
 def _rewrite_during_check(monkeypatch, ws: Workspace, text: str) -> None:
@@ -613,3 +630,46 @@ def test_build_prints_a_spec_error_without_markup_trouble(tmp_path, monkeypatch)
     monkeypatch.setattr(Pipeline, "build_check_repair", refused)
     r = CliRunner().invoke(app, ["build", "-c", str(cfg_path)])
     assert r.exit_code == 1 and "bad [/x] close" in r.output, r.output
+
+
+# ---- second review ---------------------------------------------------------------------
+
+
+def test_a_failure_of_the_check_keeps_its_traceback(tmp_path, monkeypatch, capsys):
+    """N1: the operator sees only the exception's type, but the traceback is kept for whoever has
+    to find the cause: on stderr and in the audit log (not on the web app's audit page)."""
+    from omop_agent.web.app import AUDIT_HIDDEN
+
+    err = _with_issues(tmp_path, monkeypatch, RuntimeError("secret detail 42"), passes=False)
+    assert "RuntimeError" in str(err) and "secret detail" not in str(err)
+    events = [e for e in Workspace(tmp_path / "work").read_audit() if e["event"] == "design_check_failed"]
+    assert len(events) == 1 and events[0]["error_type"] == "RuntimeError"
+    assert "test_design_gate.py" in events[0]["traceback"] and "RuntimeError: secret detail 42" in events[0]["traceback"]
+    assert "RuntimeError: secret detail 42" in capsys.readouterr().err
+    assert "traceback" in AUDIT_HIDDEN
+
+
+@pytest.mark.postgres
+def test_a_run_checks_the_design_once(designed, monkeypatch):
+    """N2: run_all checks the spec at the design gate and maps the spec it checked: one check, one
+    design_issues.json, its warnings logged once by the design and mapping stages (`omop-agent map` on
+    its own still checks, see test_map_stops_on_a_spec_with_errors). The build's own validation
+    (Pipeline.validated_spec) runs after the mapping and logs the warnings again: docs/deferred.md."""
+    from omop_agent import pipeline as pipeline_module
+    from omop_agent.design import gate
+
+    checks: list[int] = []
+    real_check = gate.check_design
+    monkeypatch.setattr(gate, "check_design", lambda *a, **k: (checks.append(1), real_check(*a, **k))[1])
+    writes: list[str] = []
+    real_write = pipeline_module.atomic_write_text
+    monkeypatch.setattr(pipeline_module, "atomic_write_text",
+                        lambda path, text: (writes.append(Path(path).name), real_write(path, text))[1])
+    logs: list[str] = []
+    report = Pipeline(load_config(designed), log=logs.append).run_all()
+    assert report.passed
+    assert len(checks) == 1 and writes.count("design_issues.json") == 1
+    # the design and mapping stages: up to the mapping's last line, before the build validates again
+    upto_map = logs[:next(i for i, m in enumerate(logs) if "source_to_concept_map" in m and m.startswith("  wrote")) + 1]
+    assert any(m.startswith("▶ vocab_map") for m in upto_map)
+    assert sum("concept_map without target_domain" in m for m in upto_map) == 1, upto_map
