@@ -164,7 +164,7 @@ class JournalledLLM(LLMClient):
         if answer is not None:
             self.journal.workspace.audit(
                 "llm_answer_reused", stage=stage, key=key, provider=self.provider, model=self.model,
-                prompt_sha256=hashlib.sha256((system + "\n" + prompt).encode()).hexdigest(),
+                prompt_sha256=hashlib.sha256((system + "\n" + prompt).encode("utf-8", "surrogatepass")).hexdigest(),
                 record=f"{self.journal.root.relative_to(self.journal.workspace.root)}/{digest}.json",
             )
             return answer

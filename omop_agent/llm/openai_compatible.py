@@ -37,7 +37,7 @@ import httpx
 import pydantic
 
 from ..config import LLMConfig
-from ..workspace import Workspace
+from ..workspace import Workspace, without_lone_surrogates
 from .base import AgentResult, AgentTool, LLMClient, LLMError, LLMUnavailable, T
 from .replay import save_recording
 
@@ -466,7 +466,9 @@ class OpenAICompatibleLLM(LLMClient):
                 )
                 _add_usage(usage, _usage(data))
                 choice = data["choices"][0]
-                msg = choice["message"]
+                # the model's own text and arguments carry no lone surrogate (half of a \uXXXX pair)
+                # into the tools, the result or the audit: no reader could encode it
+                msg = without_lone_surrogates(choice["message"])
                 content = _THINK.sub("", msg.get("content") or "").strip()
                 tool_calls = msg.get("tool_calls") or []
                 transcript.append({
@@ -485,7 +487,7 @@ class OpenAICompatibleLLM(LLMClient):
                     name = fn.get("name") or ""
                     raw = fn.get("arguments")
                     try:
-                        args = raw if isinstance(raw, dict) else json.loads(raw or "{}")
+                        args = raw if isinstance(raw, dict) else without_lone_surrogates(json.loads(raw or "{}"))
                         if not isinstance(args, dict):
                             raise ValueError("arguments must be a JSON object")
                     except ValueError as e:
