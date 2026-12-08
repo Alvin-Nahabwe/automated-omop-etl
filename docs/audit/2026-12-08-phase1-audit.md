@@ -202,9 +202,10 @@ directly.
 | Low | 5 | Redaction in the shareable report goes by key name, not by where a string came from; a forwarded-address setting that lets clients choose their own address unless the proxy overwrites it (the documented nginx config does); text extremes not re-checked when the small-cell threshold rises; the vocabulary download accepts any URL scheme with no size limit; cookies not `Secure` by default. |
 | Info | 4 | Defence-in-depth notes (the design-revision prompt, the worker's access to the web key file, small-cell bounds, the custom-SQL path). |
 
-**Checked and sound** (with scope): every one of 18 routes refuses anonymous users, and every
-mutating route checks its role before writing; all 7 POST routes refuse a missing or foreign CSRF
-token; a replayed cookie after sign-out is refused; 7 open-redirect candidates stayed on-site; no
+**Checked and sound** (with scope): all 15 routes that are not public by design refuse an
+anonymous request (the 4 public ones are `/healthz`, `/favicon.ico` and the two `/login` routes),
+and every mutating route checks its role before writing; all 8 POST routes refuse a missing or
+foreign CSRF token, signed in as an operator, while a valid token passes; a replayed cookie after sign-out is refused; 7 open-redirect candidates stayed on-site; no
 `|safe` in any template; project and job ids cannot escape their folders; zip-slip refused (3
 shapes); `redact_error` leaked nothing over 30 real PostgreSQL errors; across all 19 recorded LLM
 calls of the demo (320,874 characters), 0 of 1,518 identifier values and 0 of 19,808 rare text
@@ -312,7 +313,9 @@ or no concept and a note to map it by hand when no candidate scores high enough
 guesses load into the CDM once the mapping gate is approved, unless a person has reviewed them.
 The design step still runs. The repair agent still runs but can group only by concept-id columns
 (`quality/repair.py:643-647`). In short, structure only switches off the AI mapping that bottom
-line 1 counts as the main asset, and B-1a, B-10 and B-1 improve nothing while it is off.
+line 1 counts as the main asset. B-1a does nothing while it is off. B-1 still helps, because
+the lexical search runs on every term first (`vocab/mapper.py:1014`) and a value's label is a
+better search term than its code; B-10 can still score the lexical output.
 
 **No-regret moves (good under A, B and C):** per-project membership and roles; project creation
 and source connection in the browser; data-dictionary input to design and mapping; per-run
@@ -373,7 +376,7 @@ never as a side effect of inviting someone to a project.
 - **F-7 A gap in the guard on model-written SQL** (an Access-gating surface). Re-checked with 3
   probes. The database-role containment that would bound it (`target.etl_role`) is off by default
   (`config.py:88`). Details go to the owner privately because this repository is public. Fix: make a
-  restricted ETL role the default, and turn the guard into a schema allowlist.
+  restricted ETL role the default, and tighten the guard (details to the owner).
 - **F-8 The repair agent's guard against invented values can time out and pass**
   (`quality/repair.py:1017`, `:1059-1070`, 30 s timeout at `:79`). From the engine audit's reading.
   On large data, an edit that fills missing birth years with a constant could get through.
