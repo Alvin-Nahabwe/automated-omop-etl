@@ -53,6 +53,48 @@ def endpoint_is_private(base_url: str | None) -> bool:
     return host_is_private(urlparse(base_url or "").hostname)
 
 
+def safe_url(url: str | None) -> str:
+    """A model server's address as it may be shown or logged: scheme, host and port only. A user,
+    password, path or query (any of which can carry a credential) is never included."""
+    try:
+        parts = urlparse(url or "")
+        host = parts.hostname
+    except ValueError:  # a malformed address: say so, show nothing of it
+        host = None
+    if not host:
+        return "(llm.base_url could not be read)"
+    try:
+        port = parts.port
+    except ValueError:  # an out-of-range port: show the host without it
+        port = None
+    name = f"[{host}]" if ":" in host else host
+    return f"{parts.scheme or 'http'}://{name}" + (f":{port}" if port else "")
+
+
+def url_secrets(url: str | None) -> list[str]:
+    """The parts of ``url`` that can carry a credential, in every form a message could quote them:
+    the user and password (as written, decoded, and as httpx sends them, Basic-auth encoded) and
+    the query string. Longest first, so that a part inside another is replaced after it."""
+    import base64
+    from urllib.parse import unquote
+
+    try:
+        parts = urlparse(url or "")
+        netloc = parts.netloc
+    except ValueError:
+        return [url] if url else []  # unreadable: the whole text is withheld
+    found: set[str] = set()
+    if "@" in netloc:
+        userinfo = netloc.rsplit("@", 1)[0]
+        user, _, password = userinfo.partition(":")
+        found |= {userinfo + "@", unquote(userinfo) + "@"}
+        found |= {p for p in (password, unquote(password)) if p}
+        found.add(base64.b64encode(f"{unquote(user)}:{unquote(password)}".encode()).decode())
+    if parts.query:
+        found |= {parts.query, unquote(parts.query)}
+    return sorted(found, key=len, reverse=True)
+
+
 def host_is_private(host: str | None) -> bool:
     """:func:`endpoint_is_private` for a host name or IP address already read from a URL."""
     host = (host or "").lower().rstrip(".")
@@ -109,6 +151,8 @@ class OpenAICompatibleLLM(LLMClient):
         self.cfg = cfg
         self.model = cfg.model
         self.base_url = (cfg.base_url or "").rstrip("/")
+        self.server = safe_url(self.base_url)  # how messages name the server
+        self._secrets = url_secrets(self.base_url)
         api_key = next((os.environ[v] for v in cfg.api_key_env if os.environ.get(v)), None)
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self.client = client or httpx.Client(
@@ -127,27 +171,38 @@ class OpenAICompatibleLLM(LLMClient):
         if self.cfg.reasoning_effort:
             body.setdefault("reasoning_effort", self.cfg.reasoning_effort)
         url = f"{self.base_url}/chat/completions"
+        # httpx's own messages and a server's error body can quote the request URL: every message
+        # below goes through _scrub, and names the server by self.server
         try:
             r = self.client.post(url, json=body)
         except httpx.ConnectError as e:
-            raise LLMUnavailable(
-                f"cannot reach the model server at {self.base_url} ({e}). Start it (e.g. llama-server "
+            raise LLMUnavailable(self._scrub(
+                f"cannot reach the model server at {self.server} ({e}). Start it (e.g. llama-server "
                 "--jinja ...) or set llm.base_url."
-            ) from e
+            )) from None
         except httpx.TimeoutException as e:
-            raise LLMError(f"{stage}/{key}: the model server did not answer within llm.timeout_seconds ({e})") from e
+            raise LLMError(self._scrub(
+                f"{stage}/{key}: the model server did not answer within llm.timeout_seconds ({e})")) from None
         except httpx.HTTPError as e:
-            raise LLMError(f"{stage}/{key}: {type(e).__name__}: {e}") from e
+            raise LLMError(self._scrub(f"{stage}/{key}: {type(e).__name__}: {e}")) from None
         if r.status_code in (401, 403):
-            raise LLMUnavailable(f"the model server at {self.base_url} refused the credentials (HTTP {r.status_code})")
+            raise LLMUnavailable(f"the model server at {self.server} refused the credentials (HTTP {r.status_code})")
         if r.status_code >= 400:
-            raise LLMError(f"{stage}/{key}: the model server answered HTTP {r.status_code}: {r.text[:500]}")
+            raise LLMError(self._scrub(f"{stage}/{key}: the model server answered HTTP {r.status_code}: {r.text[:500]}"))
         try:
             data = r.json()
             data["choices"][0]["message"]
-        except (ValueError, KeyError, IndexError, TypeError) as e:
-            raise LLMError(f"{stage}/{key}: unexpected response from the model server: {r.text[:500]}") from e
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise LLMError(self._scrub(
+                f"{stage}/{key}: unexpected response from the model server: {r.text[:500]}")) from None
         return data
+
+    def _scrub(self, text: str) -> str:
+        """``text`` with the server's URL shown as :func:`safe_url` and every credential part of it removed."""
+        text = text.replace(self.base_url, self.server) if self.base_url else text
+        for secret in self._secrets:
+            text = text.replace(secret, "***")
+        return text
 
     def _response_format(self, output: type[pydantic.BaseModel]) -> dict[str, Any] | None:
         mode = self.cfg.structured_output

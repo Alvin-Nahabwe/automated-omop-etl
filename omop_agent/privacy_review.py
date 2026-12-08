@@ -90,23 +90,14 @@ def _host(base_url: str | None) -> str | None:
 def destination(cfg: ProjectConfig) -> str | None:
     """Where prompts go: scheme, host and port only (never a user, password, path or query, which
     can carry credentials). None for a provider that calls no model."""
-    from urllib.parse import urlparse
+    from .llm.openai_compatible import safe_url
 
     llm = cfg.llm
     if llm.provider == "anthropic" and not llm.base_url:
         return "https://api.anthropic.com"
     if llm.provider not in ("anthropic", "openai_compatible"):
         return None
-    host = _host(llm.base_url)
-    if host is None:
-        return "(llm.base_url could not be read)"
-    try:
-        port = urlparse(llm.base_url).port
-    except ValueError:  # an out-of-range port: show the host without it
-        port = None
-    scheme = urlparse(llm.base_url).scheme or "http"
-    name = f"[{host}]" if ":" in host else host
-    return f"{scheme}://{name}" + (f":{port}" if port else "")
+    return safe_url(llm.base_url)
 
 
 def on_premises_warnings(cfg: ProjectConfig) -> list[str]:

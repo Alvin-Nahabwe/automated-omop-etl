@@ -664,7 +664,9 @@ def llm_check(
 
     cfg = load_config(config)
     llm = make_llm(cfg.llm)
-    where = f" at {cfg.llm.base_url}" if cfg.llm.provider == "openai_compatible" else ""
+    from .privacy_review import destination
+
+    where = f" at {destination(cfg)}" if cfg.llm.provider == "openai_compatible" else ""
     console.print(f"Checking {cfg.llm.provider} / {llm.model}{where} (CPU models can take minutes per answer) ...")
     _print_llm_location(cfg)
     report = run_checks(llm, schemas=schemas)

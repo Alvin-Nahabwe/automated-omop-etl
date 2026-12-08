@@ -128,6 +128,48 @@ def test_truncation_and_server_errors():
         llm_for(down).structured(stage="s", key="k", system="", prompt="p", output=Answer)
 
 
+SECRET_URL = "http://user:pw-secret@llm:8080/v1?token=q-secret"
+
+
+@pytest.mark.parametrize("failure", ["connect", "timeout", "http_error", "unauthorized", "server_error", "bad_body"])
+def test_errors_never_carry_the_url_credentials(failure):
+    """A user and password in llm.base_url (sent by httpx as Basic auth) never reach an error
+    message, which ends up in audit.jsonl and the web job log; the server is named by
+    scheme://host:port only."""
+
+    def server(request: httpx.Request) -> httpx.Response:
+        echo = f"{request.url} {request.headers.get('authorization')}"  # a server that echoes the request
+        if failure == "connect":
+            raise httpx.ConnectError(f"cannot connect to {request.url}", request=request)
+        if failure == "timeout":
+            raise httpx.ReadTimeout(f"timed out reading {request.url}", request=request)
+        if failure == "http_error":
+            raise httpx.RemoteProtocolError(f"broken answer from {request.url}", request=request)
+        status = {"unauthorized": 401, "server_error": 500, "bad_body": 200}[failure]
+        return httpx.Response(status, text=f"error at {echo}")
+
+    with pytest.raises((LLMError, LLMUnavailable)) as e:
+        llm_for(server, base_url=SECRET_URL).structured(stage="s", key="k", system="", prompt="p", output=Answer)
+    msg = str(e.value)
+    assert "pw-secret" not in msg and "q-secret" not in msg and "dXNlcjpwdy1zZWNyZXQ" not in msg, msg
+    if failure in ("connect", "unauthorized"):
+        assert "http://llm:8080" in msg, msg
+
+
+def test_llm_check_names_the_server_without_credentials(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from omop_agent.cli import app
+
+    monkeypatch.setenv("OMOP_AGENT_LLM_URL", "http://user:pw-secret@127.0.0.1:1/v1")
+    (tmp_path / "omop_agent.yaml").write_text(
+        "name: p\nworkdir: ./work\nsource: {type: csv, path: .}\ntarget: {url: 'postgresql://x@127.0.0.1:1/x'}\n"
+        "llm: {provider: openai_compatible, base_url: '${OMOP_AGENT_LLM_URL}', timeout_seconds: 2}\n"
+    )
+    out = CliRunner().invoke(app, ["llm-check", "--no-schemas", "-c", str(tmp_path / "omop_agent.yaml")])
+    assert "pw-secret" not in out.output and "http://127.0.0.1:1" in out.output, out.output
+
+
 def test_api_key_comes_from_the_configured_variable(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-never-sent")
     monkeypatch.setenv("OMOP_AGENT_LLM_API_KEY", "local-key")

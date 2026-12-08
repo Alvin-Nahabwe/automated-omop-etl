@@ -523,9 +523,11 @@ def test_a_declared_skip_is_recorded(tmp_path):
         Pipeline(declared, log=lambda m: None).run_all()  # no database here: only the start is recorded
     [start] = [e for e in ws.read_audit() if e["event"] == "pipeline_start"]
     assert start["on_premises"] is True and start["destination"] == "http://llm:8080"
-    # the events this records carry the host only (the model client's own connection error still
-    # names the full URL: docs/deferred.md)
-    assert "pw-secret" not in json.dumps([e, start])
+    # nothing the run wrote (the audit, including the model client's connection error, and the
+    # model-call records) carries the credentials in the URL
+    written = [ws.audit_log, *(ws.root / "llm_calls").glob("*")]
+    assert len(written) > 1 and any("cannot reach the model server" in p.read_text() for p in written)
+    assert not [p for p in written if "pw-secret" in p.read_text()]
     rows, _ = _reviews(declared, ws, ws.read_audit(), None, None)
     [row] = [r for r in rows if r["state"] == "not needed"]
     assert "llm.on_premises" in row["note"]
