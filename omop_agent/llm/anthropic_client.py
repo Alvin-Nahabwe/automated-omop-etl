@@ -171,7 +171,7 @@ class AnthropicLLM(LLMClient):
                 final = message
                 for k, v in _usage(message).items():
                     usage[k] = usage.get(k, 0) + (v or 0)
-                texts = [b.text for b in message.content if b.type == "text" and b.text.strip()]
+                texts = without_lone_surrogates([b.text for b in message.content if b.type == "text" and b.text.strip()])
                 uses = [b.name for b in message.content if b.type == "tool_use"]
                 transcript.append({"stop_reason": message.stop_reason, "text": texts, "tool_uses": uses})
             if final is None:
