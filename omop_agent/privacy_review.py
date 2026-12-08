@@ -92,9 +92,15 @@ def destination(cfg: ProjectConfig) -> str | None:
     can carry credentials). None for a provider that calls no model."""
     from .llm.openai_compatible import safe_url
 
+    import os
+
     llm = cfg.llm
     if llm.provider == "anthropic" and not llm.base_url:
-        return "https://api.anthropic.com"
+        # the SDK (anthropic 2.18.0, _client.py) takes base_url, then ANTHROPIC_BASE_URL, then a
+        # profile's, then api.anthropic.com; llm.base_url is passed only when set (anthropic_client.py)
+        if os.environ.get("ANTHROPIC_BASE_URL"):
+            return safe_url(os.environ["ANTHROPIC_BASE_URL"])
+        return "the Anthropic SDK's default (api.anthropic.com unless ANTHROPIC_BASE_URL or a profile says otherwise)"
     if llm.provider not in ("anthropic", "openai_compatible"):
         return None
     return safe_url(llm.base_url)

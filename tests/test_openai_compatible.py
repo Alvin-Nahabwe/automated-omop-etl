@@ -131,7 +131,8 @@ def test_truncation_and_server_errors():
 SECRET_URL = "http://user:pw-secret@llm:8080/v1?token=q-secret"
 
 
-@pytest.mark.parametrize("failure", ["connect", "timeout", "http_error", "unauthorized", "server_error", "bad_body"])
+@pytest.mark.parametrize("failure", ["connect", "timeout", "http_error", "unauthorized", "server_error", "bad_body",
+                                     "query_echo"])
 def test_errors_never_carry_the_url_credentials(failure):
     """A user and password in llm.base_url (sent by httpx as Basic auth) never reach an error
     message, which ends up in audit.jsonl and the web job log; the server is named by
@@ -145,6 +146,8 @@ def test_errors_never_carry_the_url_credentials(failure):
             raise httpx.ReadTimeout(f"timed out reading {request.url}", request=request)
         if failure == "http_error":
             raise httpx.RemoteProtocolError(f"broken answer from {request.url}", request=request)
+        if failure == "query_echo":  # only the query, not the whole URL
+            return httpx.Response(500, text=f"bad parameters: {request.url.query.decode()}")
         status = {"unauthorized": 401, "server_error": 500, "bad_body": 200}[failure]
         return httpx.Response(status, text=f"error at {echo}")
 
@@ -152,8 +155,44 @@ def test_errors_never_carry_the_url_credentials(failure):
         llm_for(server, base_url=SECRET_URL).structured(stage="s", key="k", system="", prompt="p", output=Answer)
     msg = str(e.value)
     assert "pw-secret" not in msg and "q-secret" not in msg and "dXNlcjpwdy1zZWNyZXQ" not in msg, msg
+    # nor through the exception chain, which a logged traceback prints
+    assert e.value.__cause__ is None and e.value.__suppress_context__, failure
     if failure in ("connect", "unauthorized"):
         assert "http://llm:8080" in msg, msg
+
+
+def test_errors_never_carry_the_api_key(monkeypatch):
+    monkeypatch.setenv("OMOP_AGENT_LLM_API_KEY", "sk-BEARERSECRET")
+
+    def server(request):  # echoes the header the real client sends (llm_for's test client has none)
+        return httpx.Response(400, text="bad header Bearer sk-BEARERSECRET")
+
+    llm = llm_for(server)
+    assert OpenAICompatibleLLM(llm.cfg).client.headers["authorization"] == "Bearer sk-BEARERSECRET"
+    with pytest.raises(LLMError) as e:
+        llm.structured(stage="s", key="k", system="", prompt="p", output=Answer)
+    assert "BEARERSECRET" not in str(e.value) and "HTTP 400" in str(e.value), str(e.value)
+
+
+@pytest.mark.parametrize("status", [500, 200])
+def test_a_secret_at_the_cut_is_scrubbed_before_cutting(status):
+    """The body is cut to 500 characters: scrubbed first, so no head of a secret survives the cut."""
+    url = "http://user:pwSECRETVALUE@llm:8080/v1"
+
+    def server(request):
+        return httpx.Response(status, text="x" * 494 + "pwSECRETVALUE")
+
+    with pytest.raises(LLMError) as e:
+        llm_for(server, base_url=url).structured(stage="s", key="k", system="", prompt="p", output=Answer)
+    assert "pwSECR" not in str(e.value), str(e.value)[-40:]
+
+
+@pytest.mark.parametrize("host", ["ll\x00m", "ex\udcff.com"])
+def test_an_unusable_url_is_an_llm_error_without_credentials(host):
+    url = f"http://user:pw-secret@{host}:8080/v1"
+    with pytest.raises(LLMError) as e:
+        llm_for(Server(reply("{}")), base_url=url).structured(stage="s", key="k", system="", prompt="p", output=Answer)
+    assert "pw-secret" not in str(e.value) and e.value.__cause__ is None and e.value.__suppress_context__
 
 
 def test_llm_check_names_the_server_without_credentials(tmp_path, monkeypatch):

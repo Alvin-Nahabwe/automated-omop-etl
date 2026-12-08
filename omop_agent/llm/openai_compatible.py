@@ -152,8 +152,9 @@ class OpenAICompatibleLLM(LLMClient):
         self.model = cfg.model
         self.base_url = (cfg.base_url or "").rstrip("/")
         self.server = safe_url(self.base_url)  # how messages name the server
-        self._secrets = url_secrets(self.base_url)
         api_key = next((os.environ[v] for v in cfg.api_key_env if os.environ.get(v)), None)
+        # a server may echo the Authorization header in an error body
+        self._secrets = sorted({*url_secrets(self.base_url), *([api_key] if api_key else [])}, key=len, reverse=True)
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self.client = client or httpx.Client(
             headers=headers,
@@ -185,16 +186,19 @@ class OpenAICompatibleLLM(LLMClient):
                 f"{stage}/{key}: the model server did not answer within llm.timeout_seconds ({e})")) from None
         except httpx.HTTPError as e:
             raise LLMError(self._scrub(f"{stage}/{key}: {type(e).__name__}: {e}")) from None
+        except (httpx.InvalidURL, UnicodeError) as e:  # an unusable llm.base_url (IDNA, control characters)
+            raise LLMError(self._scrub(f"{stage}/{key}: llm.base_url cannot be used ({type(e).__name__}: {e})")) from None
         if r.status_code in (401, 403):
-            raise LLMUnavailable(f"the model server at {self.server} refused the credentials (HTTP {r.status_code})")
+            raise LLMUnavailable(f"the model server at {self.server} refused the credentials (HTTP {r.status_code})") from None
+        # scrubbed before it is cut, so that no head of a secret survives at the cut
         if r.status_code >= 400:
-            raise LLMError(self._scrub(f"{stage}/{key}: the model server answered HTTP {r.status_code}: {r.text[:500]}"))
+            raise LLMError(f"{stage}/{key}: the model server answered HTTP {r.status_code}: "
+                           f"{self._scrub(r.text)[:500]}") from None
         try:
             data = r.json()
             data["choices"][0]["message"]
         except (ValueError, KeyError, IndexError, TypeError):
-            raise LLMError(self._scrub(
-                f"{stage}/{key}: unexpected response from the model server: {r.text[:500]}")) from None
+            raise LLMError(f"{stage}/{key}: unexpected response from the model server: {self._scrub(r.text)[:500]}") from None
         return data
 
     def _scrub(self, text: str) -> str:

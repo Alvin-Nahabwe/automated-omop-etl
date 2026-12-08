@@ -106,7 +106,9 @@ class Pipeline:
 
     def _privacy_gate(self) -> None:
         """Before any step that sends source data to the model: the privacy review must be approved."""
-        from .privacy_review import REVIEW_MD, declare_hint, destination, on_premises_warnings, refresh, sends_to_llm
+        from .privacy_review import (
+            REVIEW_MD, declare_hint, destination, not_needed_reason, on_premises_warnings, refresh, sends_to_llm,
+        )
 
         if self._privacy_checked:
             return
@@ -114,12 +116,10 @@ class Pipeline:
             self.log(f"  ! {warning}")
         if not sends_to_llm(self.cfg):
             # what lifted the gate, kept with the run: an operator's declaration is not a review
-            declared = self.cfg.llm.provider == "openai_compatible"
-            self.ws.audit("privacy_review_not_needed",
-                          reason="llm.on_premises: true" if declared else f"llm.provider: {self.cfg.llm.provider}",
-                          destination=destination(self.cfg))
+            reason = not_needed_reason(self.cfg)
+            self.ws.audit("privacy_review_not_needed", reason=reason, destination=destination(self.cfg))
             if self.ws.stage_status("privacy") == "awaiting_review":
-                self.ws.mark("privacy", "done", note="prompts do not leave your own servers")
+                self.ws.mark("privacy", "done", note=reason)
             self._privacy_checked = True  # the config does not change within a run: decided once
             return
         hint = declare_hint(self.cfg)

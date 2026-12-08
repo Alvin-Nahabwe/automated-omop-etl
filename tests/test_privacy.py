@@ -500,7 +500,6 @@ def test_review_shows_where_the_data_goes_outside_the_digest(tmp_path):
     assert "https://gpu.example.com:8443" in md
     assert not any(s in md for s in ("pw-secret", "q-secret", "user@", "/v1"))
     assert "destination" not in digest_payload(review)
-    assert build_review(_project(tmp_path), ws)["destination"] == "https://api.anthropic.com"
 
     refresh(cfg, ws)
     record_approval(ws, "privacy", "rita")
@@ -510,19 +509,36 @@ def test_review_shows_where_the_data_goes_outside_the_digest(tmp_path):
     assert "http://llm:8080" in (ws.root / REVIEW_MD).read_text()
 
 
+def test_claude_destination_follows_the_sdk(tmp_path, monkeypatch):
+    """With no llm.base_url the Anthropic SDK (2.18.0, anthropic/_client.py) reads
+    ANTHROPIC_BASE_URL, then a profile, then api.anthropic.com: the review says what it can know."""
+    from omop_agent.privacy_review import destination
+
+    claude = _project(tmp_path)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://u:pw-secret@gateway.example.com:9443/anthropic?k=q")
+    assert destination(claude) == "https://gateway.example.com:9443"
+    monkeypatch.delenv("ANTHROPIC_BASE_URL")
+    assert destination(claude) == ("the Anthropic SDK's default (api.anthropic.com unless ANTHROPIC_BASE_URL "
+                                   "or a profile says otherwise)")
+    explicit = claude.model_copy(update={"llm": LLMConfig(provider="anthropic", base_url="https://proxy.example.org/v1")})
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gateway.example.com")
+    assert destination(explicit) == "https://proxy.example.org"  # llm.base_url is passed to the SDK first
+
+
 def test_a_declared_skip_is_recorded(tmp_path):
     from omop_agent.report.inspection import _reviews
 
-    declared = _openai_cfg(tmp_path, base_url="http://user:pw-secret@llm:8080/v1", on_premises=True)
+    # port 1 on loopback refuses at once: no DNS lookup, no wait
+    declared = _openai_cfg(tmp_path, base_url="http://user:pw-secret@127.0.0.1:1/v1", on_premises=True)
     ws = Workspace(declared.workdir)
     ws.save_json(ws.profile_json, _profile())
     Pipeline(declared, approver=recorded_approver(ws), log=lambda m: None)._privacy_gate()
     [e] = [e for e in ws.read_audit() if e["event"] == "privacy_review_not_needed"]
-    assert e["reason"] == "llm.on_premises: true" and e["destination"] == "http://llm:8080"
+    assert "llm.on_premises: true" in e["reason"] and e["destination"] == "http://127.0.0.1:1"
     with pytest.raises(Exception):
         Pipeline(declared, log=lambda m: None).run_all()  # no database here: only the start is recorded
     [start] = [e for e in ws.read_audit() if e["event"] == "pipeline_start"]
-    assert start["on_premises"] is True and start["destination"] == "http://llm:8080"
+    assert start["on_premises"] is True and start["destination"] == "http://127.0.0.1:1"
     # nothing the run wrote (the audit, including the model client's connection error, and the
     # model-call records) carries the credentials in the URL
     written = [ws.audit_log, *(ws.root / "llm_calls").glob("*")]
