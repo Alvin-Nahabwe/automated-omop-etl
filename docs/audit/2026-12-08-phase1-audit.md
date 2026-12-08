@@ -8,12 +8,14 @@ engine correctness, security posture and release readiness. No code was changed.
 | Evidence | Scope | Result |
 |---|---|---|
 | Full test suite, PostgreSQL 16 with `pg_trgm` reachable | all 651 collected tests | 650 passed, 1 skipped (the documented slow scale test), 4 min 2 s |
-| Offline demo (recorded AI answers, synthetic HDSS + clinic data) | one end-to-end run | PASSED; 20 build steps, 23,569 rows loaded, 0 errors |
-| Built CDM queried directly | 3 of 3 populated event tables; schema list | domains match tables; no results schema exists |
+| Offline demo (recorded AI answers, synthetic HDSS + clinic data) | one end-to-end run | PASSED; 20 build steps, 0 errors (the build log reports "23569 rows loaded, 11568 derived") |
+| Built CDM queried directly | schema list | no results schema exists |
 | Web app driven in a browser | viewer, reviewer and operator accounts; empty and populated instances; 1440x900 and 390x844 | see the design findings |
 | Conversation recording | 25 min 16 s, transcribed twice (a small model for all of it, a larger model for 20:30 to the end) | the supplied text transcript starts at about 2:49 and misses the opening |
 | Independent reviews (fresh agents that did not write the code) | security posture; engine and architecture; design (heuristic review) | each finding re-checked here before it was used; see each section |
 | Prior art and law | web search | Perseus, Broadsea; Kenya DPA and Uganda DPPA cross-border rules. Not legal advice. |
+| An independent attack on this document's structure | requirements regenerated from the transcripts, capabilities regenerated from the CLI and config, 12 claims re-checked | 9 of 12 claims held; corrections and omissions folded in |
+| **Not checked** | | No run against Claude live (the demo uses recorded answers) and no real Athena vocabulary (the demo's has 78 concepts). So "the engine works" is shown on synthetic inputs; how well it designs and maps real data is unmeasured (F-11, B-10). ATLAS was not run. |
 
 Findings marked **[ran]** were reproduced by running something; **[read]** come from reading code
 at the cited line. The repository is public, so this document paraphrases the conversation, quotes
@@ -32,9 +34,10 @@ fixed.
    project, bring the data, configure, edit the design, see each run's outputs, invite people per
    project, reach ATLAS. A browser-only user cannot start.
 3. **The practitioner's two asks are the cheapest high-value work:** a data dictionary as input to
-   design and mapping (missing: today the mapper sees only each code's text and frequency, never
-   its column or its meaning), and convention errors raised before data quality (records are
-   moved to the right table, but a failed move does not block). One machine-trust defect sits right in their area: mappings
+   design and mapping (missing: today the mapper sees a code's text, frequency, units and target
+   domain, but never its column, the AI's own reading of that column, or what the code means), and
+   convention errors raised before data quality (records are moved to the right table, but a
+   misplaced record does not block the gate; a default in configuration changes that, F-16). One machine-trust defect sits right in their area: mappings
    the AI was at least 90% sure of are labelled "approved", the same label a human approval gets.
 4. **"Up to ATLAS" stops one step short, and the last instruction is wrong.** No results schema and
    no Achilles in a default run; the report tells the user to register a results schema that no
@@ -43,8 +46,10 @@ fixed.
    escaping and the LLM privacy boundary held up under independent probing. One high finding
    (model-written SQL can read outside its project) and two medium ones must be fixed before a
    pilot, and per-project access needs per-project database roles first (section 6).
-6. **One decision gates the rest: where patient data lives.** The vision's "upload" and "public
-   projects" collide with identifiable HIV/HDSS data. Recommendation: keep the engine on each
+6. **One decision gates the rest: where patient data lives, and what leaves the server.** The
+   vision's "upload", "public projects" and "invitees see the source data" collide with
+   identifiable HIV/HDSS data. Even self-hosted, the defaults send source values seen 5 or more
+   times to Claude, a service outside the country. Recommendation: keep the engine on each
    institution's own server and build the full browser experience there (option A); add a hub for
    sharing *aggregates* later (C). Do not host other institutions' patient data (B).
 
@@ -62,14 +67,15 @@ clearly the recording supports the reading.
 | R3 | Owner | Where a step can't be automated (a custom name, a configuration choice), the app asks for it at that point, then carries on. | High |
 | R4 | Owner | Every stage's output is shown to the user to verify or approve, ideally with a click; the rest runs by itself. | High |
 | R5 | Owner | Projects ("HIV", "TB"), as many as a user wants. Each keeps a history: the source, what every stage produced, and the ability to go back and change something. | High |
-| R6 | Owner | Invite people to a project, like a GitHub repository, with restricted kinds of access: the whole project, only the ATLAS part, or only the files (mappings, schemas). | High |
+| R6 | Owner | Invite people to a project, like a GitHub repository, to view and also to contribute. Invitees could see the source data, what each stage did to it and the ATLAS result; restricted invites could show only the ATLAS part, or only the files (mappings, schemas). | High |
 | R7 | Owner | Projects can be private or public; invite a team or the wider community. | High |
-| R8 | Practitioner | The heaviest, slowest and most error-prone work is vocabulary mapping (Usagi) and the source-to-CDM design (Rabbit-in-a-Hat). If those two are wrong, everything after them is wrong, however automated. | High |
+| R8 | Practitioner | The heaviest, slowest and most error-prone work is vocabulary mapping (Usagi), then the source-to-CDM design in Rabbit-in-a-Hat and documenting it. If those are wrong, everything after them is wrong, however automated. Reviewing the mapped vocabulary is named as its own step. | High |
 | R9 | Practitioner | For mapping, the user must be able to upload their data dictionary, because it is what says what each variable and code means. | High |
 | R10 | Practitioner | A check of the OHDSI ETL conventions that runs *before* the data-quality step and raises an error, e.g. when an observation-domain concept has been loaded into `measurement`. Data that breaks the conventions does not display in ATLAS. | High (confirmed by a second, larger-model transcription of 20:30-25:16) |
-| R11 | Practitioner | Collaboration happens in ATLAS. Achilles summarises the CDM into a results schema; ATLAS (self-hosted or cloud) can show several institutions' sources, and a cohort defined once runs against all of them. | High |
-| R12 | Practitioner | Schemas are kept apart: CDM, results and vocabulary. One vocabulary schema serves several datasets, because it is large. | High |
+| R11 | Practitioner | Collaboration happens in ATLAS. Achilles summarises the CDM into a results schema. In the practice described, each site uploads its CDM and results schemas to a joint ATLAS (for example one deployed in the cloud), which then shows every site's data; a cohort defined once runs against all of them. ATLAS can also be self-hosted. | Medium (fragmentary audio, 12:10-14:30) |
+| R12 | Practitioner | Schemas are kept apart: CDM, results and vocabulary. One vocabulary schema serves several datasets, because it is large. | Medium |
 | R13 | Practitioner | Why OMOP at all: to collaborate with partners and run network studies on standardised data. | High |
+| R14 | Practitioner | The CDM is mostly kept in PostgreSQL, but a site chooses its own database. | High |
 | — | Owner | Explicitly out of scope: sharing CDM backups between institutions under a data agreement. | High |
 | ? | Practitioner | A remark near the end (about 24:40) about a newer ATLAS version visualising all tables, which they then seem to withdraw as a limitation. Not treated as a requirement; worth asking about. | Unclear |
 
@@ -77,6 +83,11 @@ Read together, the owner's vision is about the **shell**: one place, projects, h
 The practitioner's answer to "what's hardest" is about the **core**: mapping and design quality,
 and correctness against the conventions. That is one practitioner's view, not a survey, but it is
 the only user evidence available, and it points somewhere different from the shell.
+
+A second tension: the owner is new to OMOP (in the conversation they asked whether it is a website
+you upload to, and where it is hosted). The vision imagines a user who wants everything in one
+browser tab; the practitioner describes a user who already lives in pgAdmin and the OHDSI tools.
+Who the first user is decides which of the two the product serves first (section 11).
 
 ## 3. Problem, audience and value, re-verified
 
@@ -88,15 +99,15 @@ produced (R1). The time goes into mapping and design (R8), and mistakes there su
 data-quality failures or as an ATLAS that won't show the data (R10).
 
 **Who the users are.**
-- *Primary: the data analyst or data manager doing the ETL.* They know SQL and some R, and they
-  know the OHDSI tools from courses and community material. They work on a shared institutional
-  server or a laptop with pgAdmin. Their goal is a CDM that passes the checks and shows up in
-  ATLAS, without a month of Usagi.
-- *Secondary: the reviewer (a clinician or senior data scientist) who signs off mappings.* They
-  are less technical, review in short sessions, and need to see why a code was mapped the way it
-  was.
-- *Tertiary: collaborators at partner institutions.* They want definitions, data quality and
-  characterisation they can trust. They never need the other site's rows.
+These are hypotheses to test with the first pilot. Only the first rests on the conversation.
+- *Primary: the data analyst or data manager doing the ETL.* The practitioner works this way:
+  PostgreSQL and pgAdmin, the OHDSI desktop tools, ATLAS. Their goal is a CDM that meets the
+  conventions and shows up in ATLAS, with less time spent on mapping and design.
+- *Secondary (assumed): the person who signs off mappings*, possibly a clinician, who needs to see
+  why a code was mapped the way it was. The app already has a reviewer role for this; whether a
+  separate person fills it at a given site is unknown.
+- *Tertiary (assumed): collaborators at partner institutions*, who want definitions, data quality
+  and characterisation they can trust. What they may see of another site is section 8's question.
 
 **Why the existing alternatives fall short.**
 - *The OHDSI desktop tools* are free, standard and trusted, but disconnected: the scan report, the
@@ -109,6 +120,12 @@ data-quality failures or as an ATLAS that won't show the data (R10).
   asked "why not Perseus?", so that answer needs checking first.
 - *Broadsea* (OHDSI's Docker bundle of ATLAS, WebAPI, HADES and Achilles) solves the ATLAS end,
   not the ETL. It is something to integrate, not compete with.
+
+**What it costs a site to adopt.** A server with PostgreSQL and Docker (already required), an
+Athena account and licence acceptance for the vocabulary, an Anthropic API key and outbound
+internet access for the AI steps, and the per-run AI cost, which this audit did not measure (no
+live run). With `llm.provider: none`, mapping falls back to lexical matches left for review, and
+the design stage stops and asks for a hand-written `etl_spec.yaml` (`design/designer.py:505-510`).
 
 **Value proposition (proposed).** *From a source export to a CDM that passes the OHDSI checks and
 appears in ATLAS, on your own server. An AI drafts the design and the mappings from your data and
@@ -127,7 +144,31 @@ visit, merged observation periods, records moved to their domain's table, eras),
 fatal checks pass, and writes an inspection report. People review at three gates: what is sent to
 Claude, the design and the mappings. The web app shows those gates, starts and watches runs, and
 shows the report and the audit trail. Everything else (creating a project, the data, the
-configuration, the vocabulary, editing the design) happens on the server's command line.
+configuration, the vocabulary, editing the design) happens on the server's command line. That is
+the central broken assumption for the owner's vision: **the user has a shell on the server.**
+
+**Data model, and where it lives.** There is no application database. State is files and
+PostgreSQL schemas:
+
+| Entity | Where | Notes |
+|---|---|---|
+| User and global role | `data/users.json` (one file, rewritten on each change) | Expensive to reverse: every install holds it. |
+| Session key, sign-in log | `data/secret_key`, `data/access.jsonl` | A new key signs everyone out. |
+| Project | a folder with `omop_agent.yaml`; discovered by scanning the projects directory | No owner, no members, no description. |
+| Stage state, artifacts | `work/state.json`, `profile.json`, `annotations.json`, `etl_spec.yaml`, `mappings/*.csv`, `decisions.json`, `dq_results.json`, `report.*` | Latest only, apart from one pre-repair spec backup. |
+| Approval | `work/approvals.json` and `work/approvals/<stage>` | Latest snapshot per gate, with a digest of what was approved. |
+| Run (from the web app) | `work/jobs/<id>.json` and `.log` | Runs started from the command line are not listed. |
+| Audit event | `work/audit.jsonl` (append-only) | Every stage, LLM call, approval and repair. |
+| Staged source, CDM, vocabulary, ETL tables and id maps | PostgreSQL schemas named per project | Id maps persist across builds; one database role owns every project's schemas. |
+
+Every Build item that adds members, runs or projects changes one of these formats, and each of them
+is on `CLAUDE.md`'s list of expensive-to-reverse choices: they need a migration plan, not just
+code.
+
+**Architecture in three lines.** One Python process serves the web app; each run is a subprocess
+holding a per-project file lock, with no cap on runs across projects (`web/jobs.py:145-169`). The
+stages hand over through the files above, so they can be run and re-run one at a time. Everything
+runs on one host next to one PostgreSQL.
 
 ## 5. Requirement by requirement: what exists today
 
@@ -137,15 +178,16 @@ configuration, the vocabulary, editing the design) happens on the server's comma
 | R2 | Upload source data in the browser | Not possible. Sources are files in a read-only mount or a database URL in `omop_agent.yaml`. | `deploy/compose.yaml`: `./source:/srv/source:ro`. | **Missing** |
 | R3 | Ask for configuration at the step that needs it | Configuration is one YAML file edited on the server before the run. The pipeline's only in-flow stops are the three review gates. | `omop_agent.yaml`, `config.py`; gates in `approvals.py`. | **Missing** (as an in-flow experience) |
 | R4 | Every stage's output shown for verification | The privacy review, the ETL design and the code mappings each have a review page with a digest-checked approval. The design is read-only in the browser. The profile and the vocabulary evaluation have no page of their own. | `web/app.py` routes `/privacy`, `/spec`, `/mappings`; `README.md` "Limitations": "The ETL design is reviewed in the browser but edited on the server". | **Strong core, partial coverage** |
-| R5 | Projects with history; go back and change | One folder per project. An audit log of every event, approval snapshots, and a spec backup before repairs. Each run overwrites the previous run's artifacts. Mappings have no history: "Map every code again" overwrites every decision and CSV; reviewer edits survive only if they were approved. | `work/` after the demo; `pipeline.py:318`, `vocab/review.py:125-137` (engine audit 5.3). The test named `test_remap_keeps_review_edits` never passes `remap=True` (grep of `tests/`: no hits). | **Partial** |
-| R6 | Invite per project, restricted access | Roles are global: a viewer sees every project on the server. Accounts are created on the server's command line. | `web/users.py:31` `ROLES = ("viewer", "reviewer", "operator")`; `need()` in `web/app.py:191` checks the role only. | **Missing** |
+| R5 | Projects with history; go back and change | One folder per project, an audit log of every event, each run's log and job record (`work/jobs/`), the latest approval snapshot per gate, and one backup of the spec from before the last repair (`etl_spec.before_repair.yaml`). The spec, mappings, data-quality results and report are overwritten by each run. Mappings have no history: "Map every code again" overwrites every decision and CSV, and reviewer edits survive only if they were approved. | `work/` after the demo; `pipeline.py:318`, `vocab/review.py:125-137`. The test named `test_remap_keeps_review_edits` never passes `remap=True` (grep of `tests/`: no hits). | **Partial** |
+| R6 | Invite per project, view or contribute, restricted access | Roles are global: a viewer sees every project on the server, including rare terms with exact counts on the mappings page. Accounts are created on the server's command line. | `web/users.py:31` `ROLES = ("viewer", "reviewer", "operator")`; `need()` in `web/app.py:191` checks the role only. | **Missing** |
 | R7 | Private and public projects | Not present. Everything on the server is visible to every account. | As R6. | **Missing**, and unsafe in its literal form (section 8) |
 | R8 | Mapping and design quality are the core | This is where the engine is strongest: an AI drafts the spec and code validates it; mapping uses lexical and trigram candidates, then AI reranking, restricted to concepts that exist. Machine approvals are shown as human approvals (finding P-3). | `vocab/mapper.py:992-1002`; demo: 25 of 30 mappings "approved" before any human looked. | **Strong, with a trust defect** |
-| R9 | Upload a data dictionary | No input of this kind under any name. Worse, the mapper receives only the code text and its frequency: no column, no annotation, no label. The prompt has a description slot, but its only writer fills it with the code itself, so it is never shown. | Enumeration of every field in `config.py` and `models.py`, plus a repo-wide grep for codebook, data dictionary, value label, variable label: no input field (engine audit 2.3). `vocab/mapper.py:316` `source_name=r["code"]` is the only writer (re-checked by grep). | **Missing** |
-| R10 | Convention checks before data quality | Records are moved to the table of their concept's domain during the build. The tool's own `etl*` checks report what was defaulted, merged and moved. | Live: in the demo CDM, 3 of 3 populated event tables hold only records of the matching domain (condition 4,183; drug 6,637; measurement 6,423). | **Present, but not a gate.** A failed move leaves the record in place, and the only signal is `fkDomain`, which has convention severity and does not block the default gate (`config.py:158` `blocking_severities: [fatal]`). The practitioner asked for an error. |
-| R11 | Achilles results, ATLAS, shared cohorts | The config has a `target.results_schema` (`web/projects.py:50`), but a default run creates no results schema and runs no Achilles. The R image does both, once, on the final CDM. The report's last step tells the user to register a results schema that does not exist. | Demo database: schemas `demo_etl`, `demo_vocab`, `demo_cdm`, `demo_src`; 0 tables in any `*results*` schema; `report.md` line 364 names `demo_results`. | **Missing** by default |
-| R12 | Separate CDM, results and vocabulary schemas; one shared vocabulary | Each project names its own CDM, vocabulary, ETL and results schemas. Several projects may share one vocabulary schema that none of them writes to. | `web/projects.py:47-53` (written vs all schemas), `:66-67` ("A vocabulary schema that neither project writes to may be shared"). | **Present** |
-| R13 | Network studies | Out of scope for the tool, correctly; it ends at an ATLAS-ready CDM. | | n/a |
+| R9 | Upload a data dictionary | No input of this kind under any name. The mapper receives each code's text, frequency, units, target and accepted domains and its source-vocabulary name, but not its column, not the AI's own reading of that column (`annotations.json` is never used by the mapper), and no label. The prompt has a description slot, but its only writer fills it with the code itself. | Enumeration of every field in `config.py` and `models.py`, plus a repo-wide grep for codebook, data dictionary, value label, variable label: no input field. `vocab/mapper.py:316` `source_name=r["code"]` is the only writer; `annotation` appears in `mapper.py` only in `from __future__ import annotations`. | **Missing** |
+| R10 | Convention checks before data quality, as an error | During the build, records whose concept belongs to another domain are moved to that domain's table, and the `etl*` checks report what was defaulted, merged and moved. A record that stays misplaced is reported by `fkDomain`, which has convention severity and does not block the default gate. A setting already exists that makes any named check block (`quality.blocking_checks`), but `fkDomain` is not in its default. | `etl/routing.py`; 39 test functions in `tests/test_routing.py`; `config.py:157-164`. The demo itself moved nothing (all four route steps report `moved: []`), so it is not evidence either way. | **Present as moves; missing as an error** (one default) |
+| R11 | Achilles results, ATLAS, shared cohorts | A default run creates no results schema and runs no Achilles. An optional R route (`quality.use_r_dqd`, off by default, needs the R image) runs Achilles and the official DQD once, on the final CDM, and creates the results schema. WebAPI registration is a manual instruction, and the default report's instruction names a results schema that does not exist. Sharing a CDM with a joint ATLAS is not supported. | Demo database: schemas `demo_etl`, `demo_vocab`, `demo_cdm`, `demo_src`; no `*results*` schema. `report.md` "Next steps" names `demo_results`. `config.py:172`; `quality/r/run_achilles_dqd.R:70,75`. | **Missing by default; partial with the R image** |
+| R12 | Separate CDM, results and vocabulary schemas; one shared vocabulary | Each project names its own CDM, vocabulary, ETL and results schemas. Several projects may share one vocabulary schema that none of them writes to, but `omop-agent init` gives each project its own copy by default. | `web/projects.py:47-53`, `:66-67`; `cli.py:153`. | **Present, not the default** |
+| R13 | Network studies | Out of scope for the tool, correctly; it ends at a CDM. | | n/a |
+| R14 | A site chooses its database | PostgreSQL only, for the CDM. Sources can be any database SQLAlchemy reads. | `config.py:80-82` ("PostgreSQL URL"); README "Limitations". | **Missing** (a decision, section 11) |
 
 ## 6. Security posture
 
@@ -160,7 +202,7 @@ directly.
 | High (needs adversarial or prompt-injected model output) | 1 | Model-written SQL can read outside the project's own schemas, and a repaired spec runs without a fresh design approval. The database role that should contain it is off by default (F-7). |
 | Medium | 2 | Row-level values from database error details can reach the viewer role through logs, the audit page and the full report. An unauthenticated person can lock any account out of signing in. |
 | Low | 5 | Redaction in the shareable report goes by key name, not by where a string came from; a forwarded-address setting that lets clients choose their own address unless the proxy overwrites it (the documented nginx config does); text extremes not re-checked when the small-cell threshold rises; the vocabulary download accepts any URL scheme with no size limit; cookies not `Secure` by default. |
-| Info | 3 | Defence-in-depth notes (the design-revision prompt, the worker's access to the web key file, small-cell bounds). |
+| Info | 4 | Defence-in-depth notes (the design-revision prompt, the worker's access to the web key file, small-cell bounds, the custom-SQL path). |
 
 **Checked and sound** (with scope): every one of 18 routes refuses anonymous users, and every
 mutating route checks its role before writing; all 7 POST routes refuse a missing or foreign CSRF
@@ -254,6 +296,17 @@ of keeping patient-level data on each institution's own server (options A and C)
   definitions and aggregate results travel). The shareable artifacts are exactly what a
   collaborator needs, and "public project" becomes a feature instead of a liability.
 
+**The second egress: the LLM.** Option A keeps the database on site, but the default
+configuration still sends data off site to Claude, which Anthropic hosts in the US. With
+`privacy.send_values_to_llm: true` and `min_cell_count: 5` (`config.py:131-132`), any source value
+seen five or more times can go into a design or mapping prompt: free-text diagnoses, drug names,
+village names if they sit in a coded column. The privacy review shows what will be sent and the
+small cells are withheld, so this is controlled, but it is still a transfer abroad under the same
+laws as option B, at a smaller scale. B-1 adds codebooks to what is sent. Each site has to choose
+one of three settings, and the install should ask rather than default: values sent (today's
+default), structure only (`send_values_to_llm: false`: names, types and counts, no values), or no
+LLM (`llm.provider: none`: a hand-written design and lexical mapping, `designer.py:505-510`).
+
 **No-regret moves (good under A, B and C):** per-project membership and roles; project creation
 and source connection in the browser; data-dictionary input to design and mapping; per-run
 artifact history; Achilles, a results schema and ATLAS registration; an export of a project's
@@ -262,12 +315,15 @@ non-identifying artifacts.
 **Recommendation: A now, built so that C's hub can be added later. Do not build B** unless a
 specific institution with a signed data processing agreement asks for it.
 
-**What most analyses would miss.** "Collaboration happens in ATLAS" sounds like sharing summaries,
-but it isn't. ATLAS/WebAPI reads each source's row-level CDM over a database connection, so one
-shared ATLAS that shows three institutions' data means centralising three patient-level CDMs. The
-OHDSI network-study practice shares cohort definitions (JSON) and runs them at each site. The
-"invite someone to just the ATLAS part" feature should therefore share definitions and aggregate
-results. It should not grant access to another site's CDM.
+**What most analyses would miss.** ATLAS/WebAPI reads each source's row-level CDM over a
+database connection, so a shared ATLAS that shows three institutions' data holds three
+patient-level CDMs in one place. The practitioner described exactly that as how collaboration
+works today: sites upload their CDM and results schemas to one joint ATLAS. That is a real
+practice with real agreements behind it, so this audit does not rule it out; it is question 2 in
+section 11. The alternative is OHDSI's network-study pattern: share cohort definitions (JSON), run
+them at each site, and pool only aggregate results. If omop-agent supports the joint-ATLAS
+practice, it should do so as an explicit export to a named server under a recorded agreement,
+never as a side effect of inviting someone to a project.
 
 ## 9. Keep, fix, cut, build
 
@@ -284,6 +340,8 @@ results. It should not grant access to another site's CDM.
 - The inspection report and its shareable variant. It is honest: it says "not fully reviewed" when
   the gates are open.
 - The self-hosted Docker bundle as the deployment unit.
+- `etl_spec.md`, the readable rendering of the design (`design/render.py`): it already does the
+  documenting the practitioner counts as part of the Rabbit-in-a-Hat workload (R8).
 
 **Fix (defects in what exists)**
 - **F-1 Machine approvals look like human approvals.** `vocab/mapper.py:992-1002` sets `APPROVED`
@@ -299,7 +357,7 @@ results. It should not grant access to another site's CDM.
   run and what that means for ATLAS.
 - **F-4 The browser has dead ends.** The empty project list sends a browser user to a server
   command; the viewer's "Pipeline" card says only "An operator starts pipeline runs".
-- **F-5 Operations:** no restore procedure or restore test, no release tags, no rollback (section 10).
+- **F-5 Operations:** no restore procedure or restore test, no release tags, no rollback (section 10). Built as B-9.
 - **F-6 (latent) A lost table can pass the gate if a count query fails.** When the source-row count fails, `etl/runner.py:241-246`
   swallows the error and leaves the count unset, and `quality/checks.py:950` then emits neither
   `etlRecordRetention` nor the fatal `etlRecordLoss`. There is no "not evaluated" result.
@@ -328,49 +386,90 @@ results. It should not grant access to another site's CDM.
 - **F-14 The approval moment** (section 7): move the gate approval below the list, make "use the N
   unchecked mappings as proposed" an explicit named choice, add "approve and next", and allow an
   audited withdrawal of an approval.
+- **F-16 Gate defaults that let wrong data through.** `fkDomain` (a record in the wrong domain's
+  table) and `standardConceptRecordCompleteness` (events without a standard concept) do not block
+  the default gate, so a CDM full of unmapped events can pass. `quality.blocking_checks` already
+  exists (`config.py:159-164`): add both to its default. Separately, `use_unchecked_in_etl`
+  defaults to true (`config.py:151`), so mappings no person has seen load into the CDM. Keep that
+  default only if F-1 makes the count of unseen mappings impossible to miss. This is the
+  practitioner's R10 ask, and it is a default plus tests, not a UI build.
+- **F-17 Debt to pay down when the code is next touched** (engine audit): SQL is read two ways, a
+  lexer in `etl/tolerant.py` and regular expressions in `sqlguard.py`, `design/validate.py`,
+  `etl/routing.py` and `quality/repair.py`, which can disagree (F-7 is one case); 21 broad
+  `except` sites, of which F-6 and F-8 fail open; the Pydantic models are both the on-disk
+  `etl_spec.yaml` schema and the LLM's instructions (`models.py:7`), so rewording a field
+  description changes the model's behaviour and the file format together.
 - **F-15 Status language:** one name per state, amber (not green) for "passed but not fully
   reviewed", neutral for "running", and a role-aware "waiting for: ... → act now" line on the
   overview.
 
-**Cut (or do not build)**
-- **Public projects that expose project content.** "Public" may only ever apply to non-identifying
-  artifacts (definitions, mappings, DQ summaries). Anything else is the worst branch in section 8.
-- **Hosting other institutions' patient-level data** (option B), unless an institution with a
-  signed processing agreement asks for it.
-- **A home-made ATLAS or cohort viewer.** Integrate ATLAS (Broadsea) instead of rebuilding it.
-- **"Invite to view the ATLAS bit" as access to another site's CDM.** Share cohort definitions and
-  aggregate results instead (section 8).
+**Cut**
+- **A home-made ATLAS or cohort viewer.** Integrate ATLAS (OHDSI Broadsea) instead of rebuilding it.
 - **A big-bang refactor.** `etl/compiler.py` (2,234 lines) is long but well bounded: 8 internal
-  imports, against 16 for `quality/repair.py` (engine audit 1.1). Split out eras, observation
-  periods and the repair-guard SQL when a change touches them, not as a project of its own.
+  imports, against 16 for `quality/repair.py`. Split out eras, observation periods and the
+  repair-guard SQL when a change touches them, not as a project of its own.
 
-**Build (missing and needed), in order of value per effort**
-- **B-1 Data dictionary input (R9).** Upload a codebook (variable, label, value codes and labels).
-  Feed it into the profile interpretation, the design prompt and the mapper's candidate search
-  (a coded value's label is a far better search term than the code). The privacy review must cover
-  it.
-- **B-2 Projects in the browser (R1, R2, R3).** Create a project with a short form that writes
-  `omop_agent.yaml`. Choose a source: upload files *to this server*, or a database connection.
-  Load or point to the vocabulary. Each setting asked at the step that needs it.
-- **B-3 Per-project membership (R6).** Owner, editor, reviewer, viewer per project; invite by
-  username; global admin only for accounts. This replaces global roles and is an access-gating
-  change: it needs a threat model first.
-- **B-4 Run history (R5).** Keep each run's artifacts (spec, mappings, DQ results, report) under a
-  run id; show a timeline per project; diff any two runs; restore an earlier spec.
-- **B-5 Achilles and ATLAS (R11).** Create the results schema, run Achilles as a pipeline stage,
-  and register the source in an ATLAS/WebAPI (bundled Broadsea profile, or an existing ATLAS).
-  End the run with a link to the source in ATLAS.
-- **B-6 Edit the design in the browser (R4).** At minimum field-level overrides with validation;
-  the YAML editor on the server stays for power users.
-- **B-7 Convention gate made visible (R10).** Show what the build moved, defaulted and dropped as
-  its own review step, before data quality, with an error where a move was impossible.
-- **B-8 Share non-identifying artifacts (R6, R7, R11).** Export or invite to a read-only view of
-  definitions, mappings, DQ and Achilles summaries; the shareable report already does part of this.
-- **B-10 A mapping-quality harness.** A gold set of local codes with agreed concepts (the demo's
-  plus one real, de-identified codebook), scored on every change to the mapper or its prompts.
-  Without it, B-1 cannot show it helped.
-- **B-9 Operations floor:** scheduled backups with a tested restore, release tags and a rollback
-  step, error capture, uptime check on `/healthz`.
+**Recommended against, but the decision is yours (section 11).** Each of these is something a
+speaker asked for:
+- **Hosting other institutions' patient-level data** (option B in section 8).
+- **"Public" for anything beyond non-identifying artifacts.** Definitions, mappings and data-quality
+  summaries can be public; source data, logs and the CDM cannot be made safe that way.
+- **Invitees seeing another site's source data, or a joint ATLAS holding every site's CDM.** The
+  owner asked for the first and the practitioner described the second as how collaboration works
+  today. Both move row-level data between institutions; they need a data-sharing agreement, and
+  they turn this tool into the thing that moves it. The alternative is to share cohort
+  definitions and aggregate results (section 8).
+
+**Build (missing and needed).** Ordered by dependency and safety. Sizes are unscoped relative
+guesses (S under a week, M one to three weeks, L more), not estimates. "Format change" marks an
+item that alters something every install keeps (`CLAUDE.md`, "Expensive-to-reverse choices") and
+so needs a migration and an upgrade note.
+
+*First, the practitioner's asks. No change to the access model; they make the current product
+better for the user who exists today.*
+- **B-1a Give the mapper the context it already has (R9), S.** Pass each code's column, the
+  column's annotation and the designer's rationale into the mapping prompt; the description slot
+  exists and is never filled.
+- **B-10 A mapping-quality harness, M.** A gold set of local codes with agreed concepts (the
+  demo's, plus one real de-identified codebook), scored whenever the mapper or its prompts change.
+  It comes before B-1, because without it B-1 cannot show that it helped (F-11).
+- **B-1 Data dictionary input (R9), M, format change (a new config key and input file).** A
+  codebook (variable, description, value codes and labels) feeds the profile interpretation, the
+  design prompt and the mapper's search (a coded value's label is a far better search term than
+  the code). The privacy review must show it, because it adds to what is sent to Claude.
+- **B-11 Bring and take existing mappings, S to M.** Import and export Usagi CSVs and
+  `source_to_concept_map`, so a site that has already mapped codes keeps that work. Nothing
+  imports them today.
+- **B-5 Results and ATLAS (R11), M.** The R route already runs Achilles and creates the results
+  schema (`quality.use_r_dqd`). Remaining: make it the bundle's default or provide a non-R path,
+  create the WebAPI results tables, register the source in an existing ATLAS or a bundled
+  Broadsea one, and correct the report's instruction (F-3).
+- **B-7 Show the convention step (R10), S.** After F-16, show what the build moved, defaulted and
+  dropped as its own review step before data quality.
+
+*Then the platform, after the section 8 decision and after F-7 and F-13 are fixed.*
+- **B-3 Per-project membership (R6), L, format change (`users.json`, the role model).** Owner,
+  editor, reviewer and viewer per project, and capabilities checked on every project route, backed
+  by a test that lists the routes from disk and fails when one has no project check. Per-project
+  database roles come with it. This comes before B-2: with global roles, every viewer would see
+  every uploaded file.
+- **B-2 Projects in the browser (R1, R2, R3), L, format change (`omop_agent.yaml` becomes
+  server-owned).** Create a project from a short form; choose a source: upload files to this
+  server, or a database connection. Get or point to the vocabulary, including Athena's licence and
+  e-mailed link. Ask each setting at the step that needs it. The server, not the user, chooses
+  paths, schemas and the database role (section 6).
+- **B-4 Run history (R5), M, format change (`work/` layout).** Keep each run's spec, mappings,
+  data-quality results and report under a run id; a timeline per project; compare two runs;
+  restore an earlier spec or set of mapping decisions (also fixes F-9).
+- **B-6 Edit the design in the browser (R4), M to L.** At least field-level overrides with
+  validation; the YAML stays for power users.
+- **B-8 Share non-identifying artifacts (R6, R7, R11), M.** A read-only view, by invitation or
+  public, of definitions, mappings, data-quality and Achilles summaries; the shareable report
+  already does part of this.
+
+*Throughout.*
+- **B-9 Operations floor, M.** Scheduled backups with a tested restore, release tags and a rollback
+  step, error capture, an uptime check on `/healthz` (this closes F-5).
 
 ## 10. Pre-launch readiness gate
 
@@ -382,7 +481,7 @@ it was run or read during this audit; anything else says what it rests on.
 | UX & content | Core flows end to end | **Partial** | The pipeline runs end to end in the browser once a project exists (demo driven live at three roles). Creating a project, providing source data and loading the vocabulary need a shell on the server. |
 | | Empty / loading / error states | **Partial** | 404 and wrong-password states are clear. The empty project list tells a browser user to run a command on the server; the run page shows no pending state on submit and refreshes the whole page every 4 s (section 7). |
 | | Responsive layout | **Partial** | Checked at 1440x900 and 390x844 on 8 pages: usable, but at 390 px the projects table hides its two status columns and log lines are cut (section 7). |
-| | No placeholder text, broken links or slop | **Fails one** | The report's last step names a results schema (`demo_results`) that no run creates. |
+| | No placeholder text, broken links or slop | **Fails one** | The report's last step names a results schema (`demo_results`) that no run creates. Otherwise the copy is plain and honest: the web app states what each role may do, and README "Limitations and roadmap" (972 words) lists real limits, including a residual privacy risk in the repair agent. That list is written for engineers, so an owner cannot tell which items matter to them. |
 | Infrastructure & ops | Production vs staging separation | **Missing** | One compose file, one environment; nothing describes staging. |
 | | Secrets handled safely | **Present** | `.env` holds secrets; compose refuses to start without the passwords (`${POSTGRES_PASSWORD:?...}` in `deploy/compose.yaml`). |
 | | Automated backups, tested restore | **Missing** | `docs/deploy.md` "Backups" gives two manual commands; no schedule, no restore procedure, no restore test. |
@@ -402,11 +501,24 @@ technical team that can run commands on the server.
 
 ## 11. Questions that gate Phase 2
 
-1. **Where does patient data live?** Recommended: on each institution's own server (option A), with
-   a hub for sharing aggregates added later (C). *Default if unanswered:* A.
-2. **Who is the first real user, and on what data?** The design choices for B-1 (data dictionary)
-   and B-2 (projects in the browser) depend on whether the first pilot is an HDSS register, an HIV
-   programme's clinic data, or both. *Default:* the HDSS + clinic shape the demo already models.
-3. **How far does "up to ATLAS" go?** (a) create the results schema and run Achilles, so an
-   existing ATLAS can be pointed at it; (b) also bundle ATLAS/WebAPI (Broadsea) in the install and
-   register the source automatically. *Default:* (a) first, then (b).
+Each has a default, so "use your defaults" is a complete answer.
+
+1. **Where does patient data live, and what may leave the server?** Two parts. (a) The database:
+   on each institution's own server (option A), with a hub for aggregates later (C), or hosted by
+   us (B). (b) The LLM: values seen five or more times sent to Claude (today's default), structure
+   only, or no LLM (section 8). *Default if unanswered:* A, and structure only until a site's data
+   protection officer approves sending values.
+2. **What may an invited collaborator see?** The owner asked that invitees see the source data;
+   the practitioner described a joint ATLAS that holds every site's CDM. Options: (a) definitions,
+   mappings and aggregate results only; (b) also the CDM, through an explicit, recorded export to a
+   named joint ATLAS; (c) also the source data. Each step down that list needs a data-sharing
+   agreement and makes the tool responsible for moving row-level data. *Default:* (a), with (b)
+   designed later if a pilot has the agreement in hand.
+3. **Who is the first real user, on what data, and on which database?** B-1 (codebook) and B-2
+   (projects in the browser) depend on whether the first pilot is an HDSS register, an HIV
+   programme's clinic data, or both; and only PostgreSQL is supported today (`config.py:80-82`),
+   against R14's "the site chooses". *Default:* the HDSS + clinic shape the demo models, on
+   PostgreSQL; a second database only when a pilot needs one.
+4. **How far does "up to ATLAS" go?** (a) results schema and Achilles, so an existing ATLAS can be
+   pointed at it; (b) also bundle ATLAS/WebAPI (Broadsea) and register the source automatically.
+   *Default:* (a) first, then (b).
