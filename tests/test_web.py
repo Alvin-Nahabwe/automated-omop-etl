@@ -218,6 +218,25 @@ def test_unknown_and_malformed_projects_are_not_found(site):
     assert client.get("/p/.hidden").status_code == 404
 
 
+def test_an_audit_value_that_is_not_text_does_not_break_its_readers(site):
+    """A lone surrogate (half of a \\uXXXX pair a model wrote, decoded by json.loads) in an audit
+    field is written as U+FFFD: the activity page and every later report still render, rather
+    than failing on each read of the append-only log."""
+    from omop_agent.report.inspection import build_report
+
+    client, ws, *_ = site
+    ws.audit("repair", iteration=1, summary="could not fix it \ud800 sorry", key="k\udcff")
+    [event] = [e for e in ws.read_audit() if e["event"] == "repair"]
+    assert event["summary"] == "could not fix it \ufffd sorry" and event["key"] == "k\ufffd"
+    login(client, "vera")
+    page = client.get("/p/demo/audit")
+    assert page.status_code == 200 and "could not fix it \ufffd sorry" in page.text
+    cfg = load_config(ws.root.parent / "omop_agent.yaml")
+    for _ in range(2):  # the line stays in the log: the next report must render too
+        md, html = build_report(cfg, ws)
+        assert html.read_text(encoding="utf-8")
+
+
 def test_roles(site):
     client, ws, *_ = site
     login(client, "vera")

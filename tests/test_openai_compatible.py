@@ -436,6 +436,30 @@ def test_agent_runs_the_tool_loop(tmp_path):
     assert record["usage"]["prompt_tokens"] == 300 and len(record["transcript"]) == 3
 
 
+def test_agent_text_and_tool_arguments_carry_no_lone_surrogates(tmp_path):
+    """A model can write half of a \\uXXXX surrogate pair, in its final text (decoded from the
+    response) or inside the tool arguments (decoded again by json.loads). Neither reaches a tool,
+    the result or the audit as a lone surrogate: it becomes U+FFFD where it enters."""
+    first = json.dumps({"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "note", "arguments": '{"note": "bad \\ud800 arg"}'}}]},
+        "finish_reason": "tool_calls"}], "usage": {}})
+    last = '{"choices":[{"message":{"role":"assistant","content":"done \\udcff text"},"finish_reason":"stop"}],"usage":{}}'
+    answers = iter([first, last])
+
+    def server(request):
+        return httpx.Response(200, content=next(answers).encode(), headers={"Content-Type": "application/json"})
+
+    class Note(BaseModel):
+        note: str
+
+    seen: list[str] = []
+    ws = Workspace(tmp_path / "w")
+    tool = AgentTool("note", "record a note", Note, lambda a: (seen.append(a.note), "ok")[1])
+    res = llm_for(server, ws).run_agent(stage="repair", key="k", system="", prompt="p", tools=[tool])
+    assert seen == ["bad \ufffd arg"] and res.final_text == "done \ufffd text"
+    assert res.tool_calls[0]["input"] == {"note": "bad \ufffd arg"}, res.tool_calls
+
+
 def test_agent_stops_at_the_iteration_limit(tmp_path):
     loop = reply("", [call("double", {"value": 1})], finish="tool_calls")
     ws = Workspace(tmp_path / "w")
@@ -522,7 +546,7 @@ def test_a_request_that_cannot_be_encoded_is_not_called_a_url_problem(tmp_path):
     record = json.loads(path.read_text())
     assert record["prompt"] == "bad \ud800 text" and "could not be encoded" in record["error"]
     [logged] = [a for a in ws.read_audit() if a["event"] == "llm_call"]
-    assert logged["key"] == "k\udcff" and "could not be encoded" in logged["error"]
+    assert logged["key"] == "k\ufffd" and "could not be encoded" in logged["error"]
 
 
 @pytest.mark.parametrize("level", ["INFO", "DEBUG"])

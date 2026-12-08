@@ -22,6 +22,7 @@ edited by a human, re-run, and traced afterwards::
 from __future__ import annotations
 
 import json
+import re
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,6 +40,23 @@ STAGES = ["profile", "annotate", "design", "vocab_map", "build", "quality", "rep
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def without_lone_surrogates(value: Any) -> Any:
+    """``value`` (a string, or lists and dicts of them) with each lone surrogate replaced by U+FFFD.
+
+    A lone surrogate is half of a ``\\uXXXX`` pair: ``json.loads`` decodes one from text a model
+    wrote, but no reader can encode it as UTF-8, so a page or report that shows it fails."""
+    if isinstance(value, str):
+        return _LONE_SURROGATE.sub("\ufffd", value)
+    if isinstance(value, list):
+        return [without_lone_surrogates(v) for v in value]
+    if isinstance(value, dict):
+        return {without_lone_surrogates(k): without_lone_surrogates(v) for k, v in value.items()}
+    return value
 
 
 class Workspace:
@@ -179,9 +197,10 @@ class Workspace:
     # ---- audit trail -------------------------------------------------------------------
     def audit(self, event: str, **fields: Any) -> None:
         record = {"ts": utcnow().isoformat(), "event": event, **fields}
-        line = json.dumps(record, default=str, ensure_ascii=False)
-        # a lone surrogate (from a prompt or a source value) is written as its \uXXXX escape, which
-        # JSON reads back as the same string, rather than failing the step that is being audited
+        # a lone surrogate (from a prompt or a model's answer) is written as U+FFFD: an escaped one
+        # would read back as a surrogate and fail the activity page and every later report, since
+        # the log is append-only. Text the locale cannot encode is written as its \uXXXX escape.
+        line = _LONE_SURROGATE.sub("\ufffd", json.dumps(record, default=str, ensure_ascii=False))
         with self._lock, self.audit_log.open("a", errors="backslashreplace") as fh:
             fh.write(line + "\n")
 

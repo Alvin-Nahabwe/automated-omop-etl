@@ -12,7 +12,7 @@ import pydantic
 from anthropic import beta_tool
 
 from ..config import LLMConfig
-from ..workspace import Workspace
+from ..workspace import Workspace, without_lone_surrogates
 from .base import AgentResult, AgentTool, LLMClient, LLMError, LLMUnavailable, T
 from .replay import save_recording
 
@@ -143,6 +143,7 @@ class AnthropicLLM(LLMClient):
 
         def wrap(tool: AgentTool):
             def _fn(**kwargs: Any) -> str:
+                kwargs = without_lone_surrogates(kwargs)  # as in openai_compatible.run_agent
                 try:
                     result = tool.invoke(kwargs)
                 except pydantic.ValidationError as e:
@@ -180,7 +181,7 @@ class AnthropicLLM(LLMClient):
             error = self._as_llm_error(e, stage, key)
         text = ""
         if final is not None:
-            text = "\n".join(b.text for b in final.content if b.type == "text").strip()
+            text = without_lone_surrogates("\n".join(b.text for b in final.content if b.type == "text").strip())
             if error is None and final.stop_reason == "tool_use":
                 text = (text + "\n" if text else "") + f"(stopped: iteration limit of {limit} reached)"
                 if self.workspace:
