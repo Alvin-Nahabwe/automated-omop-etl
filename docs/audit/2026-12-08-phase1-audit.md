@@ -39,7 +39,11 @@ fixed.
 4. **"Up to ATLAS" stops one step short, and the last instruction is wrong.** No results schema and
    no Achilles in a default run; the report tells the user to register a results schema that no
    run creates.
-5. **One decision gates the rest: where patient data lives.** The vision's "upload" and "public
+5. **Security is sound for one trusted team, not yet for anyone else.** Authentication, CSRF,
+   escaping and the LLM privacy boundary held up under independent probing. One high finding
+   (model-written SQL can read outside its project) and two medium ones must be fixed before a
+   pilot, and per-project access needs per-project database roles first (section 6).
+6. **One decision gates the rest: where patient data lives.** The vision's "upload" and "public
    projects" collide with identifiable HIV/HDSS data. Recommendation: keep the engine on each
    institution's own server and build the full browser experience there (option A); add a hub for
    sharing *aggregates* later (C). Do not host other institutions' patient data (B).
@@ -145,13 +149,73 @@ configuration, the vocabulary, editing the design) happens on the server's comma
 
 ## 6. Security posture
 
-*Pending: the independent security audit is still running. Its findings are merged and re-checked
-here before this document is final.* Verified so far: F-7 (section 9).
+An independent review covered every surface listed under "Access-gating surfaces" in `CLAUDE.md`,
+running probes against the demo project and a real database. The findings it depends on were
+re-checked here by reading the cited lines. Because this repository is public, the three most
+serious findings are described by kind only; their locations, probes and fixes went to the owner
+directly.
+
+| Severity | Count | Kind |
+|---|---|---|
+| High (needs adversarial or prompt-injected model output) | 1 | Model-written SQL can read outside the project's own schemas, and a repaired spec runs without a fresh design approval. The database role that should contain it is off by default (F-7). |
+| Medium | 2 | Row-level values from database error details can reach the viewer role through logs, the audit page and the full report. An unauthenticated person can lock any account out of signing in. |
+| Low | 5 | Redaction in the shareable report goes by key name, not by where a string came from; a forwarded-address setting that lets clients choose their own address unless the proxy overwrites it (the documented nginx config does); text extremes not re-checked when the small-cell threshold rises; the vocabulary download accepts any URL scheme with no size limit; cookies not `Secure` by default. |
+| Info | 3 | Defence-in-depth notes (the design-revision prompt, the worker's access to the web key file, small-cell bounds). |
+
+**Checked and sound** (with scope): every one of 18 routes refuses anonymous users, and every
+mutating route checks its role before writing; all 7 POST routes refuse a missing or foreign CSRF
+token; a replayed cookie after sign-out is refused; 7 open-redirect candidates stayed on-site; no
+`|safe` in any template; project and job ids cannot escape their folders; zip-slip refused (3
+shapes); `redact_error` leaked nothing over 30 real PostgreSQL errors; across all 19 recorded LLM
+calls of the demo (320,874 characters), 0 of 1,518 identifier values and 0 of 19,808 rare text
+values appear. Pattern scan of all 51 commits: no committed secrets (one deliberate test fixture).
+
+**For the vision, the access model is the hard part.** Global roles, one database role for every
+project and a server-assigned config are acceptable for one trusted team. Per-project invitations,
+browser-created projects, uploads and anything "public" each need the same foundation first:
+per-project database roles, a capability model checked on every project route, and a
+server-owned config (a browser-written `omop_agent.yaml` can today expand any server environment
+variable and point at any path or database). Upload in particular puts the values that reach the
+prompts in the uploader's hands, which turns the high finding from "needs a misbehaving model" into
+"reachable by any uploader". **Order: the high and medium findings, then per-project database
+roles, then the capability model, before upload or sharing ships.**
 
 ## 7. UX and UI
 
-*Pending: the independent design review (Assessment A) and the detector (Assessment B) are still
-running.* Verified so far: F-1, F-2, F-4 (section 9).
+An independent design review (heuristics, personas, the live app at three roles, two viewports, a
+2 s network delay, keyboard and dark mode on sample pages) scored the app **22/40** on Nielsen's
+heuristics, 31 findings (4 P1, 18 P2, 9 P3, no P0). A mechanical detector then scanned 6 rendered
+pages and the stylesheet: 2 warnings, both a decorative side-stripe on callouts (`app.css:66,68`).
+P1s and the findings below were re-checked against the code.
+
+**What works.** The words and the structure belong to this product: tabs follow the OHDSI steps,
+the mapping row puts Claude's reasoning beside the real candidate concepts with an in-place
+vocabulary search, copy is plain and honest about roles ("A reviewer approves this step"), stale
+edits are caught, and every page works without JavaScript and under a slow network.
+
+**What doesn't.**
+- **The approval moment, the highest-stakes action, gets the least care.** "Approve the code
+  mappings" is a primary button above the list, first in tab order, and approves with unchecked
+  items after one sentence of small print and no explicit choice (`mappings.html.j2:33-38`,
+  `_macros.html.j2:8-16`). There is no way to withdraw an approval.
+- **Status contradicts itself.** Green means "running" and "passed" alike (`app.py:111`). A run
+  that loaded unreviewed mappings shows a green "passed". The overview shows stages "done" and
+  quality "passed" beside gates "awaiting review" (F-2).
+- **Nothing says what happens next or who must act.** "Continue the pipeline" stays primary when
+  the run will stop at once at an unapproved gate; four such no-op runs were created in testing.
+- **Review is slow for the person who matters most.** One mapping at a time, a reload to the top
+  after each, no "approve and next", no shortcuts; the design page is 5,685 px with its approve
+  button at the top and no table of contents.
+- **Small things that add up.** One state has five names ("awaiting review", "waiting review",
+  "unchecked", "Needs review", "need review"); the mapping tiles look like a partition but add to
+  32 of 30; the run page refreshes the whole document every 4 s and long log lines are cut off;
+  the Report tab leaves the app with no way back; the audit trail is raw JSON cut mid-token; input
+  borders have 1.28:1 contrast (computed from the CSS); at 390 px the projects table hides its two
+  status columns.
+
+**The look.** Competent and generic: a stock admin scaffold. The product's core idea, a pipeline
+that pauses for people, appears as a plain table. A stage rail that shows where the project is,
+which gate it waits on and who must act would do more for this product than any restyle.
 
 ## 8. The decision that gates Phase 2: where patient data lives, and what "sharing" shares
 
@@ -213,7 +277,8 @@ results. It should not grant access to another site's CDM.
 - "AI drafts, code verifies": spec validation, `EXPLAIN` before run, concepts only from the loaded
   vocabulary.
 - The privacy boundary to the LLM: aggregates only, small-cell suppression, a privacy review before
-  the first call, and every prompt stored for audit. Security audit result: *pending*.
+  the first call, and every prompt stored for audit. Independent probe: 0 of 1,518 identifier values and 0 of 19,808
+  rare values in 19 recorded calls (section 6).
 - Digest-checked approvals (an approval covers exactly what the reviewer saw) and the audit trail.
 - Domain routing and the `etl*` convention checks (R10).
 - The inspection report and its shareable variant. It is honest: it says "not fully reviewed" when
@@ -258,7 +323,14 @@ results. It should not grant access to another site's CDM.
   mapping worse passes every test. (Build B-10.)
 - **F-12 Defaults that waste or contend:** each project loads its own copy of the vocabulary unless
   configured otherwise (`cli.py:153`); nothing caps concurrent runs across projects (`web/jobs.py:150`).
-- *Pending:* the security and design audits are merged here when they land.
+- **F-13 Security, medium (section 6):** row values in database error details reach viewers;
+  any account can be locked out without signing in. Both before the first pilot.
+- **F-14 The approval moment** (section 7): move the gate approval below the list, make "use the N
+  unchecked mappings as proposed" an explicit named choice, add "approve and next", and allow an
+  audited withdrawal of an approval.
+- **F-15 Status language:** one name per state, amber (not green) for "passed but not fully
+  reviewed", neutral for "running", and a role-aware "waiting for: ... → act now" line on the
+  overview.
 
 **Cut (or do not build)**
 - **Public projects that expose project content.** "Public" may only ever apply to non-identifying
@@ -308,16 +380,16 @@ it was run or read during this audit; anything else says what it rests on.
 | Area | Item | Status | Evidence |
 |---|---|---|---|
 | UX & content | Core flows end to end | **Partial** | The pipeline runs end to end in the browser once a project exists (demo driven live at three roles). Creating a project, providing source data and loading the vocabulary need a shell on the server. |
-| | Empty / loading / error states | **Partial** | See the design findings. The empty project list tells a browser user to run a command on the server. |
-| | Responsive layout | See design findings | Checked at 1440x900 and 390x844. |
+| | Empty / loading / error states | **Partial** | 404 and wrong-password states are clear. The empty project list tells a browser user to run a command on the server; the run page shows no pending state on submit and refreshes the whole page every 4 s (section 7). |
+| | Responsive layout | **Partial** | Checked at 1440x900 and 390x844 on 8 pages: usable, but at 390 px the projects table hides its two status columns and log lines are cut (section 7). |
 | | No placeholder text, broken links or slop | **Fails one** | The report's last step names a results schema (`demo_results`) that no run creates. |
 | Infrastructure & ops | Production vs staging separation | **Missing** | One compose file, one environment; nothing describes staging. |
 | | Secrets handled safely | **Present** | `.env` holds secrets; compose refuses to start without the passwords (`${POSTGRES_PASSWORD:?...}` in `deploy/compose.yaml`). |
 | | Automated backups, tested restore | **Missing** | `docs/deploy.md` "Backups" gives two manual commands; no schedule, no restore procedure, no restore test. |
 | | HTTPS / domain routing | **Documented, not verified** | `docs/deploy.md` "HTTPS": the app binds to 127.0.0.1 and a reverse proxy terminates TLS. Not exercised in this audit. |
 | | Rollback plan | **Missing** | Updating is `git pull` plus rebuild; no tags (`git tag` is empty; version is fixed at `0.1.0`), so there is nothing to pin or roll back to. |
-| Security & compliance | No secrets in repo or client bundle | See security findings | |
-| | Rate limiting on auth | **Present** | Per-IP and per-account sign-in limits in `omop_agent/web/security.py` (see security findings for the forwarded-address caveat). |
+| Security & compliance | No secrets in repo or client bundle | **Present** | Pattern scan of all 51 commits: none (one deliberate test fixture); no `.env`, key or certificate files tracked. Pattern-based, so not exhaustive. |
+| | Rate limiting on auth | **Present, with a defect** | Per-pair, per-account and per-IP limits (`web/security.py:68`). The per-account limit can be used to lock an owner out (F-13); the per-IP limit depends on the proxy overwriting the forwarded address (section 6). |
 | | Privacy notice / legal pages | **Missing** | No privacy notice or terms page in the app; needed once people outside the data team sign in. |
 | Observability & support | Error / crash tracking | **Missing** | No error-tracking or metrics library in the code or `pyproject.toml` (grep for sentry, prometheus, opentelemetry, metrics: no hits). Errors live in each run's log and `audit.jsonl`. |
 | | Uptime monitoring | **Partial** | `/healthz` exists; nothing watches it. |
