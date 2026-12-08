@@ -297,10 +297,13 @@ class Pipeline:
         if check.ok:
             return check.spec  # type: ignore[return-value]
         message = check.message(
-            f"edit {self.ws.spec_yaml} to fix what is listed below and run again, or run again with --redesign "
-            "to redraft it (in the web app: \"Redraft the ETL design\")."
+            f"edit {self.ws.spec_yaml.name} in the project's work directory to fix what is listed below and run "
+            "again, or run again with --redesign to redraft it (in the web app: \"Redraft the ETL design\")."
         )
-        self.ws.mark("design", "failed", error=message[:500])
+        # the stage state is shown on the project page and in the report (the shareable one too):
+        # the count and what to do, not the validator's text, which the design page lists
+        self.ws.mark("design", "failed", error=f"{len(check.blocking)} problem(s) in {self.ws.spec_yaml.name} "
+                                                 "(see the design page or design_issues.json); fix it or redraft it")
         self.ws.audit("design_blocked", errors=[str(i) for i in check.blocking])
         raise SpecInvalid(message)
 

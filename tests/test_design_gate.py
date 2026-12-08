@@ -102,6 +102,35 @@ def test_run_yes_stops_at_the_design_gate_and_continues_once_the_spec_is_fixed(d
 
 
 @pytest.mark.postgres
+def test_a_fresh_draft_with_errors_stops_at_the_gate(designed, monkeypatch):
+    """The live case: the model drafts a spec with an error (its design_issues.json says nothing of
+    it here), and `design`, `run --yes --redesign` and a following `run --yes` all stop at the gate;
+    the plain run does not redraft."""
+    from omop_agent.design import designer
+
+    cfg = load_config(designed)
+    ws = Workspace(cfg.workdir)
+    real, calls = designer.design_etl, []
+
+    def draft(*args, **kwargs):
+        calls.append(1)
+        spec = real(*args, **kwargs)  # the recorded draft, saved with its own (clean) issues
+        _break(ws)
+        return spec
+
+    monkeypatch.setattr(designer, "design_etl", draft)
+    runner = CliRunner()
+    for argv, n in ((["design"], 1), (["run", "--yes", "--redesign"], 2), (["run", "--yes"], 2)):
+        r = runner.invoke(app, [*argv, "-c", str(designed)])
+        assert r.exit_code == 1, (argv, r.output)
+        assert "Traceback" not in r.output and "operator does not exist" in r.output and "--redesign" in r.output
+        assert len(calls) == n, argv  # the plain run keeps the draft: it does not redraft
+        assert ws.stage_status("design") == "failed" and ws.stage_status("vocab_map") is None
+        # the stage state (project page, report) carries no validator text
+        assert "operator" not in ws.state()["stages"]["design"]["error"]
+
+
+@pytest.mark.postgres
 def test_no_approver_passes_a_design_with_errors(designed):
     cfg = load_config(designed)
     ws = Workspace(cfg.workdir)
@@ -259,6 +288,28 @@ def test_web_approval_is_refused_while_the_spec_has_errors(designed, tmp_path):
     status, text = _approve(client)
     assert status == 200 and "ETL design approved." in text
     assert gate_state(ws, "design").current
+
+
+@pytest.mark.postgres
+def test_a_run_started_from_the_web_app_stops_at_the_gate(designed):
+    """The web app's worker (a separate process, recorded approvals): an approval recorded for the
+    broken spec does not let it through, and the run ends 'failed' with what to do."""
+    import time
+
+    from omop_agent.web.jobs import FINISHED, JobStore
+
+    ws = Workspace(load_config(designed).workdir)
+    _break(ws)
+    record_approval(ws, "design", "rita")
+    store = JobStore(ws)
+    job = store.start("continue", "olive", designed)
+    deadline = time.time() + 300
+    while store.get(job.id).status not in FINISHED and time.time() < deadline:
+        time.sleep(0.5)
+    job = store.get(job.id)
+    assert job.status == "failed", job
+    assert job.message.startswith("The ETL spec has errors: The ETL design cannot pass its review: edit etl_spec.yaml")
+    assert ws.stage_status("design") == "failed" and ws.stage_status("vocab_map") is None
 
 
 def test_web_approval_is_refused_when_the_design_cannot_be_checked(tmp_path):
