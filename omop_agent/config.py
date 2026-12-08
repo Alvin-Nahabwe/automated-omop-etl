@@ -381,7 +381,12 @@ def _resolve(base: Path, p: Path | None) -> Path | None:
 
 def load_config(path: str | Path) -> ProjectConfig:
     path = Path(path).resolve()
-    raw = yaml.safe_load(path.read_text()) or {}
+    try:
+        raw = yaml.safe_load(path.read_text()) or {}
+    except yaml.YAMLError as e:  # its message quotes the line, which can hold the database password
+        mark = getattr(e, "problem_mark", None)
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
+        raise ValueError(f"{path.name} is not valid YAML ({type(e).__name__}{where})") from None
     cfg = ProjectConfig.model_validate(_expand_tree(raw))
     base = path.parent
     cfg.config_path = path

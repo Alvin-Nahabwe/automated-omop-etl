@@ -490,6 +490,65 @@ def test_a_run_stopped_by_a_database_error_keeps_the_sql_out(site, monkeypatch):
     assert SQL_LITERAL not in job.message and "LINE" not in job.message
 
 
+@pytest.mark.postgres
+@pytest.mark.parametrize("chained", [False, True])
+def test_a_failed_run_keeps_the_sql_out_of_the_job_log(site, monkeypatch, capsys, chained):
+    """The worker's stdout and stderr are the job log, which every viewer of the project reads on the
+    run page: the traceback printed there keeps its frames but replaces each database error's str()
+    (which carries the statement excerpt with the SQL's literals) with short_error, also for a
+    database error that is only the cause or context of the exception that ended the run."""
+    from datetime import datetime, timezone
+
+    from omop_agent.pipeline import Pipeline
+    from omop_agent.web import projects, worker
+    from omop_agent.web.jobs import Job
+    from tests.conftest import SQL_LITERAL, real_sql_error
+
+    _, ws, *_ = site
+    cfg_path = ws.root.parent / "omop_agent.yaml"
+    error = real_sql_error()
+    assert SQL_LITERAL in str(error)
+
+    def fail_in_run_all(self, **kw):
+        if not chained:
+            raise error
+        try:
+            raise error
+        except Exception:
+            raise RuntimeError("the build failed")  # noqa: B904 - an implicit context, as in real code
+
+    monkeypatch.setattr(Pipeline, "run_all", fail_in_run_all)
+    monkeypatch.setattr(projects, "schema_conflicts_for", lambda *a: [])
+    job = Job(id="20261208T064046-700b3b", kind="continue", by="olive", config_path=str(cfg_path),
+              created_at=datetime.now(timezone.utc))
+    capsys.readouterr()
+    worker._run(job, load_config(cfg_path), ws, JobStore(ws))
+    log = "".join(capsys.readouterr())
+    assert SQL_LITERAL not in log and "LINE 1" not in log, log
+    assert "fail_in_run_all" in log and "no_such_column" in log, log  # still enough to find the cause
+    if chained:
+        assert "RuntimeError: the build failed" in log, log
+
+
+def test_a_yaml_error_in_the_configuration_does_not_quote_its_lines(tmp_path):
+    """A YAML syntax error quotes the offending line, which can hold the database password; the
+    message names the line and column instead. It is shown to every account on the home and project
+    pages, in a run's message and in the command line's output."""
+    d = _write_project(tmp_path / "projects", db_url="postgresql://etl:pw-SECRET-123@db.example:5432/omop")
+    cfg = d / "omop_agent.yaml"
+    cfg.write_text(cfg.read_text().replace('omop"\n', 'omop" x: [\n'))
+    with pytest.raises(ValueError) as exc:
+        load_config(cfg)
+    assert "pw-SECRET" not in str(exc.value) and "line 5" in str(exc.value), str(exc.value)
+    assert exc.value.__cause__ is None and exc.value.__suppress_context__  # not printed in a traceback
+    UserStore(tmp_path / "data").add("vera", PASSWORDS["vera"], "viewer")
+    client = TestClient(create_app(tmp_path / "projects", tmp_path / "data", secret_key="x" * 40))
+    login(client, "vera")
+    for path in ("/", "/p/demo"):
+        r = client.get(path)
+        assert r.status_code == 200 and "pw-SECRET" not in r.text and "line 5" in r.text, (path, r.text)
+
+
 def test_report_is_served_with_a_strict_policy(site):
     client, ws, *_ = site
     login(client, "vera")

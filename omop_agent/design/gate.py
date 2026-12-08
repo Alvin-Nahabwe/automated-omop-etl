@@ -27,7 +27,7 @@ import yaml
 
 from ..approvals import Approval
 from ..config import ProjectConfig
-from ..db import Schemas
+from ..db import Schemas, error_trace
 from ..models import ETLSpec, SourceAnnotations, SourceProfile
 from ..workspace import Workspace
 from .validate import UNCHECKED_PREFIXES, SpecIssue, format_issues, validate_spec
@@ -106,11 +106,11 @@ def check_design(
     except psycopg.Error as e:  # only the exception's type: a database message can quote values
         return _unchecked(spec, digest, f"the database could not be used ({type(e).__name__})")
     except Exception as e:  # noqa: BLE001 - any failure of the check blocks the gate; its type only
-        # the operator is told the type; the traceback, needed to find the cause, goes to the server's
-        # log and the audit log (the web app does not show it: web/app.py AUDIT_HIDDEN)
-        tb = traceback.format_exc()
-        print(f"design check failed:\n{tb}", file=sys.stderr, flush=True)
-        ws.audit("design_check_failed", error_type=type(e).__name__, traceback=tb)
+        # the operator is told the type; the traceback, needed to find the cause, goes to the audit
+        # log (the web app does not show it: web/app.py AUDIT_HIDDEN) and to stderr, which in a web
+        # run is the job log its viewers read, so without a database error's statement excerpt
+        print(f"design check failed:\n{error_trace(e)}", file=sys.stderr, flush=True)
+        ws.audit("design_check_failed", error_type=type(e).__name__, traceback=traceback.format_exc())
         return _unchecked(spec, digest, f"the check failed ({type(e).__name__})")
     finally:
         if conn is not None and not conn.closed:

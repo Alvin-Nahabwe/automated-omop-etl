@@ -187,7 +187,7 @@ class Pipeline:
         except Exception as e:
             # a database error's str() carries the statement excerpt (LINE/QUERY/CONTEXT), with the
             # literals of the SQL that failed; viewers see the stage state and the audit log
-            error = short_error(e) if isinstance(e, psycopg.Error) else str(e)
+            error = short_error(e)  # a database error without its statement excerpt (the SQL's literals)
             self.ws.mark(stage, "failed", error=error[:500])
             self.ws.audit("stage_failed", stage=stage, error=error[:2000])
             raise

@@ -10,7 +10,6 @@ from __future__ import annotations
 import os
 import signal
 import sys
-import traceback
 from pathlib import Path
 
 from ..approvals import GATE_PHRASES, recorded_approver
@@ -58,7 +57,7 @@ def run_job(job_path: Path) -> Job:
 def _run(job: Job, cfg, ws: Workspace, store: JobStore) -> None:
     import psycopg
 
-    from ..db import short_error
+    from ..db import error_trace, short_error
     from ..etl.runner import server_error
     from ..pipeline import Pipeline, PipelineStopped, SpecInvalid
     from .projects import schema_conflicts_for
@@ -104,11 +103,10 @@ def _run(job: Job, cfg, ws: Workspace, store: JobStore) -> None:
     except psycopg.errors.LockNotAvailable as e:  # a lock_timeout of the role or the server (design/validate.py)
         job.status, job.message = "failed", server_error(e)
     except Exception as e:
-        traceback.print_exc()
-        # a database error's str() carries the statement excerpt, with the SQL's literals; viewers
-        # of the project see job messages
-        detail = short_error(e) if isinstance(e, psycopg.Error) else str(e)
-        job.status, job.message = "failed", f"{type(e).__name__}: {detail[:500]}"
+        # this output is the job log and the message is shown on the project's pages, both read by
+        # its viewers: neither carries a database error's statement excerpt (db.error_trace)
+        print(error_trace(e), file=sys.stderr, flush=True)
+        job.status, job.message = "failed", f"{type(e).__name__}: {short_error(e)[:500]}"
     finally:
         signal.signal(signal.SIGTERM, previous)
         if p is not None:

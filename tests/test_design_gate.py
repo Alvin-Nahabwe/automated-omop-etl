@@ -650,6 +650,31 @@ def test_a_failure_of_the_check_keeps_its_traceback(tmp_path, monkeypatch, capsy
 
 
 @pytest.mark.postgres
+def test_a_failure_of_the_check_keeps_the_sql_out_of_stderr(tmp_path, monkeypatch, capsys):
+    """In a web run stderr is the job log, which the project's viewers read: a database error behind
+    the failure is printed with short_error, without the statement excerpt; the audit log, which the
+    web app does not show, keeps the full traceback for whoever has to find the cause."""
+    from tests.conftest import SQL_LITERAL, real_sql_error
+
+    def chained():
+        try:
+            raise real_sql_error()
+        except Exception as e:
+            raise RuntimeError("the check failed") from e
+
+    try:
+        chained()
+    except RuntimeError as e:
+        failure = e
+    _with_issues(tmp_path, monkeypatch, failure, passes=False)
+    err = capsys.readouterr().err
+    assert SQL_LITERAL not in err and "LINE 1" not in err and "no_such_column" in err, err
+    assert "RuntimeError: the check failed" in err, err
+    events = [e for e in Workspace(tmp_path / "work").read_audit() if e["event"] == "design_check_failed"]
+    assert SQL_LITERAL in events[0]["traceback"]
+
+
+@pytest.mark.postgres
 def test_a_run_checks_the_design_once(designed, monkeypatch):
     """N2: run_all checks the spec at the design gate and maps the spec it checked: one check, one
     design_issues.json, its warnings logged once by the design and mapping stages (`omop-agent map` on
