@@ -85,6 +85,7 @@ MAPPING_FILTERS = {
 PAGE_SIZE = 100
 SEARCH_MIN_SCORE = 0.1  # weaker lexical matches are noise in the reviewer's list
 NOTE_MAX = 1000
+FLASH_MAX = 1500  # characters of a refusal shown after a redirect (flash messages live in the session cookie)
 PASSWORD_MAX = 1024
 # Audit fields too large or too raw to show in the browser.
 AUDIT_HIDDEN = {"system", "prompt", "response", "transcript", "tool_calls", "sql"}
@@ -258,6 +259,24 @@ def create_app(
             return source_vocabulary_domains(spec, profile, proj.cfg.privacy)  # type: ignore[union-attr]
         except (OSError, ValueError, yaml.YAMLError):  # pydantic's ValidationError is a ValueError
             return None
+
+    def design_check(proj: Project):
+        """The project's etl_spec.yaml checked as it is now (design.gate). The validator EXPLAINs
+        the spec's SQL in transactions it rolls back; it needs a connection that may write (a
+        read-only one cannot run the checks, and the design then does not pass)."""
+        from ..design.gate import check_design
+
+        opened: list[Any] = []
+
+        def open_conn():
+            opened.append(connect(proj.cfg.target.url, connect_timeout=5))  # type: ignore[union-attr]
+            return opened[-1]
+
+        try:
+            return check_design(proj.cfg, proj.ws, Schemas.from_config(proj.cfg.target), open_conn)  # type: ignore[union-attr,arg-type]
+        finally:
+            for c in opened:
+                c.close()
 
     def redirect(url: str) -> RedirectResponse:
         return RedirectResponse(url, status_code=303)
@@ -465,9 +484,21 @@ def create_app(
     def _approve_gate(request: Request, pid: str, stage: str, form: dict, back: str):
         user = need(request, "reviewer")
         proj = configured(project_or_404(pid))
+        expected = form.get("expected_digest", "")
+        if stage == "design" and proj.ws.spec_yaml.exists():  # a design with errors passes no review
+            check = design_check(proj)
+            if check.digest != expected:
+                flash(request, "error", f"The {GATE_PHRASES[stage]} changed after you opened the page. Review it again.")
+                return redirect(back)
+            if not check.ok:  # the message goes in the session cookie: kept well under its size limit
+                text = check.message("edit etl_spec.yaml on the server, or start a run that redrafts it "
+                                     "(\"Redraft the ETL design\").")
+                flash(request, "error", "The ETL design cannot be approved. " + (
+                    text if len(text) <= FLASH_MAX else text[:FLASH_MAX] + " … (more on the design page after a run)"))
+                return redirect(back)
         try:  # approve only what the reviewer saw
             record_approval(
-                proj.ws, stage, user.name, form.get("note", "")[:NOTE_MAX], expected_digest=form.get("expected_digest", "")
+                proj.ws, stage, user.name, form.get("note", "")[:NOTE_MAX], expected_digest=expected
             )
         except ApprovalConflict:
             flash(request, "error", f"The {GATE_PHRASES[stage]} changed after you opened the page. Review it again.")

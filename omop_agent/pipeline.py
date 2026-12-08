@@ -246,12 +246,10 @@ class Pipeline:
         Redrafting over an existing spec first backs it up as ``etl_spec.<n>.yaml``.
         """
         from .design.designer import design_etl
-        from .design.render import render_spec_md
 
         if not redraft and self.ws.spec_yaml.exists():
-            spec = self.load_spec()  # validates the (possibly hand-edited) YAML
-            self.ws.spec_md.write_text(render_spec_md(spec))
             self.log(f"▶ design: using the existing {self.ws.spec_yaml.name} (pass --redesign to redraft)")
+            spec = self._design_check()  # the (possibly hand-edited) YAML, checked as it is now
             self.ws.audit("design_reused", tables=[m.target_table for m in spec.table_mappings])
         else:
             self._privacy_gate()
@@ -270,8 +268,9 @@ class Pipeline:
                 self.log(f"  designed {len(spec.table_mappings)} table mappings -> {self.ws.spec_yaml.name}")
                 return spec
 
-            spec = self._run_stage("design", run)  # type: ignore[assignment]
+            self._run_stage("design", run)
             self._done_pending("redesign")
+            spec = self._design_check()
         self._gate(
             "design",
             "Review the ETL design (etl_spec.md). Edit etl_spec.yaml to change it.",
@@ -279,6 +278,31 @@ class Pipeline:
         )
         self.ws.mark("design", "done")
         return spec
+
+    def _design_check(self) -> ETLSpec:
+        """Check etl_spec.yaml as it is now, before the design gate asks anyone: a spec with
+        validator errors, or one that could not be checked, passes no approver. Raises
+        SpecInvalid (the design stage is left 'failed'); returns the spec otherwise."""
+        from .design.gate import check_design
+        from .design.render import render_spec_md
+
+        check = check_design(self.cfg, self.ws, self.schemas, lambda: self.conn)
+        atomic_write_text(self.ws.root / "design_issues.json",  # what the web app's design page lists
+                          json.dumps([i.model_dump(mode="json") for i in check.issues], indent=2, ensure_ascii=False) + "\n")
+        if check.spec is not None:
+            self.ws.spec_md.write_text(render_spec_md(check.spec))
+        for i in check.issues:
+            if i.severity != "error" and i not in check.blocking:
+                self.log(f"  spec warning: {i.message}")
+        if check.ok:
+            return check.spec  # type: ignore[return-value]
+        message = check.message(
+            f"edit {self.ws.spec_yaml} to fix what is listed below and run again, or run again with --redesign "
+            "to redraft it (in the web app: \"Redraft the ETL design\")."
+        )
+        self.ws.mark("design", "failed", error=message[:500])
+        self.ws.audit("design_blocked", errors=[str(i) for i in check.blocking])
+        raise SpecInvalid(message)
 
     def map_vocabulary(self, remap: bool = False) -> list[MappingDecision]:
         """Evaluate the vocabulary and map source codes.

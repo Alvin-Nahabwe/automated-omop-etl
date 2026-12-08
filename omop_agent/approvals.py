@@ -156,6 +156,11 @@ def _digest(payload: Any) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def spec_digest(text: str) -> str:
+    """The design gate's digest of an etl_spec.yaml with this ``text`` (as ``artifact_digest``)."""
+    return _digest(_spec_payload_of(text))
+
+
 def artifact_digest(ws: Workspace, stage: str) -> str | None:
     """Digest of what the gate reviews now, or None when that artifact does not exist yet."""
     payload = _payload(ws, stage)
