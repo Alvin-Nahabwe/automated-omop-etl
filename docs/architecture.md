@@ -551,11 +551,24 @@ in it. The mapping memory (`vocab/memory.py`) is used in two ways, with differen
   person approved the concept for a term in another project, not for this one. Its confidence
   is the wording similarity of the term and the concept (as for `lexical`), 1.0 only when it is
   auto-approved. UNCHECKED mappings are loaded into the ETL while `mapping.use_unchecked_in_etl`
-  is true, and the report flags them.
+  is true, and the report flags them. A project's own remembered rows are treated like
+  any other: after `--remap` they come back UNCHECKED and are confirmed again (`docs/deferred.md`,
+  row 10).
 * **Retrieval** (`MappingMemory.similar`, `_VocabMapper._recall`): the concepts of similar
   remembered terms join the candidates and the prompt's examples. This stays across source
-  vocabularies: it only offers candidates the model weighs and a reviewer sees, and a decision
-  still comes from a model answer or a person, never from the memory alone.
+  vocabularies: it offers candidates the model weighs and a reviewer sees. A prompt line whose
+  remembered vocabulary differs from the term's ends with a fixed phrase, "(approved for another
+  source vocabulary)", and nothing else about that vocabulary or project. When the model picks a
+  concept that the memory brought in and that the term's own search does not support (its own
+  search score is below `LEXICAL_MIN_SCORE`, 0.85, or it is absent), the mapping is UNCHECKED with
+  a note unless `mapping.memory_auto_approve` is true. So by default a concept recalled from the
+  memory without strong lexical support of its own is never approved automatically, by reuse or
+  through the model. A recalled concept the term's own search scores at `LEXICAL_MIN_SCORE` or
+  more can still be approved by the model at `auto_approve_confidence`.
+* **The source vocabulary id is a label, not a code system.** It is the name the project's design
+  gave the field (for example `SRC_DRUG`), so reuse across projects needs identical labels
+  (`SRC_DRUG` and `SRC_MEDICATION` do not match), and two projects that use one label for
+  different code systems still match. `docs/deferred.md`, row 9.
 
 Consequences for existing sites are in the README, "Upgrading". Not changed here: which flags a
 remembered entry carries for the LLM boundary, the near-miss similarity score, and the order of

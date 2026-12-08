@@ -786,6 +786,8 @@ def _decision(t: SourceTerm, hits: list[_Hit], **kw) -> MappingDecision:
     )
 
 
+SIMILARITY_NOTE = " The confidence is the similarity of the term to the concept's name, not a certainty."
+MEMORY_ONLY_NOTE = " (Chosen from a mapping remembered from an earlier review; a reviewer confirms it.)"
 MIXED_DOMAINS_NOTE = (" (The fields that use this source vocabulary expect concepts of different domains, so a reviewer "
                   "checks every code.)")
 
@@ -936,7 +938,7 @@ class _VocabMapper:
     """Maps the terms of one source vocabulary."""
 
     def __init__(self, searcher: _Searcher, llm: LLMClient, cfg: ProjectConfig, svid: str,
-                 memory: MappingMemory | None = None, memory_text: bool = True):
+                 memory: MappingMemory | None = None, memory_text: bool = True,):
         self.s = searcher
         self.llm = llm
         self.cfg = cfg
@@ -946,6 +948,8 @@ class _VocabMapper:
         self.memory = memory
         self.memory_text = memory_text  # the remembered terms' descriptions may go into prompts
         self.recalled: dict[str, list[str]] = {}
+        # per term: the concepts recalled from the memory that the term's own search does not support
+        self.recalled_only: dict[str, set[int]] = {}
         self.stats = {"llm_calls": 0, "llm_unavailable": 0, "retried": 0, "rejected_ids": 0, "memory_reused": 0,
                       "memory_retrieved": 0}
         # privacy.send_values_to_llm: false keeps every source value out of prompts
@@ -1006,9 +1010,15 @@ class _VocabMapper:
         # a concept of another accepted domain moves the record to another table: a reviewer decides
         in_domain = _in_target_domain(t, cand)
         auto = ch.confidence >= self.cfg.mapping.auto_approve_confidence and in_domain and t.auto_approve
+        # a concept only the memory brought in is a reviewer's choice for another term: confirm it
+        memory_only = (not self.cfg.mapping.memory_auto_approve
+                       and cand.concept_id in self.recalled_only.get(t.source_code, ()))
+        if memory_only:
+            auto = False
         note = "" if in_domain else (f" (A {cand.domain_id} concept, not {t.target_domain}: the record moves to the "
                                      f"table of the {cand.domain_id} domain; review it.)")
         note += "" if t.auto_approve else MIXED_DOMAINS_NOTE
+        note += MEMORY_ONLY_NOTE if memory_only else ""
         return _decision(
             t,
             hits,
@@ -1062,7 +1072,7 @@ class _VocabMapper:
             confidence=1.0 if auto else cand.score,
             status="APPROVED" if auto else "UNCHECKED",
             method="memory",
-            rationale=why + ("" if t.auto_approve else MIXED_DOMAINS_NOTE),
+            rationale=why + ("" if auto else SIMILARITY_NOTE) + ("" if t.auto_approve else MIXED_DOMAINS_NOTE),
         )
 
     def _recall(self, t: SourceTerm) -> None:
@@ -1072,6 +1082,9 @@ class _VocabMapper:
             return
         lines: list[str] = []
         ids: set[int] = set()
+        # the term's own search supports a concept only with a real score, not by listing it in the top k
+        supported = {h.candidate.concept_id for h in self.hits[t.source_code]
+                     if h.candidate.score >= LEXICAL_MIN_SCORE}  # before any recall
         hits = self.hits[t.source_code]
         for r in self.memory.similar(t.source_name):
             cand = self._remembered_concept(t, r)
@@ -1080,10 +1093,14 @@ class _VocabMapper:
             if all(h.candidate.concept_id != cand.concept_id for h in hits):
                 hits.append(_Hit(cand, [cand.concept_name]))
             ids.add(cand.concept_id)
+            if cand.concept_id not in supported:
+                self.recalled_only.setdefault(t.source_code, set()).add(cand.concept_id)
             term = (f"{json.dumps(r.source_name, ensure_ascii=False)} -> " if self.memory_text
                     else "a similar term -> ")
             lines.append(f"{term}{cand.concept_id} | {cand.concept_name} | {cand.domain_id}"
-                         + ("" if r.score >= 1 else f" (similarity {r.score:.2f})"))
+                         + ("" if r.score >= 1 else f" (similarity {r.score:.2f})")
+                         + ("" if r.source_vocabulary_id == t.source_vocabulary_id
+                            else " (approved for another source vocabulary)"))
         if lines:
             # keep the recalled concepts among the k candidates shown, just behind the term's own
             # best matches
