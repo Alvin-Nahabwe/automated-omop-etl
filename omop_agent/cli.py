@@ -433,14 +433,14 @@ def status(config: Path = ConfigOpt) -> None:
     for stage, info in ws.state().get("stages", {}).items():
         table.add_row(stage, info.get("status", ""), info.get("at", ""))
     console.print(table)
-    from .privacy_review import refresh, sends_to_llm
+    from .privacy_review import not_needed_reason, refresh, sends_to_llm
 
     if sends_to_llm(cfg):
         refresh(cfg, ws)
     gates = Table("review gate", "state", "approved by", "at")
     for stage in GATES:
         if stage == "privacy" and not sends_to_llm(cfg):
-            gates.add_row(stage, "not needed (prompts stay on your servers)", "", "")
+            gates.add_row(stage, f"not needed: {not_needed_reason(cfg)}", "", "")
             continue
         g = gate_state(ws, stage)
         a = g.approval
@@ -475,7 +475,7 @@ def approve(
     `omop-agent run --recorded-approvals` (and runs started from the web app) continue past a
     review gate only while what was approved is unchanged."""
     from .approvals import GATES, record_approval
-    from .privacy_review import REVIEW_MD, refresh, sends_to_llm
+    from .privacy_review import REVIEW_MD, not_needed_reason, refresh, sends_to_llm
     from .workspace import Workspace
 
     stage = {"mappings": "vocab_map", "spec": "design"}.get(stage, stage)
@@ -485,7 +485,7 @@ def approve(
     ws = Workspace(cfg.workdir)
     if stage == "privacy":
         if not sends_to_llm(cfg):
-            console.print(f"Not needed: this project's prompts do not leave your own servers (llm.provider: {cfg.llm.provider}).")
+            console.print(f"Not needed: {not_needed_reason(cfg)}.", highlight=False, markup=False)
             return
         if refresh(cfg, ws) is not None:
             console.print(f"Approving {ws.root / REVIEW_MD} as it is now (rebuilt from the current profile and settings).")

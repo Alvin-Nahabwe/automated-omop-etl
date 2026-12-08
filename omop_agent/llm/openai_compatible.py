@@ -50,7 +50,12 @@ def endpoint_is_private(base_url: str | None) -> bool:
     ``.internal``, ``.local`` or ``.localhost``, or a name without dots (a Docker service such as
     ``llm``, or a host on the local network): none of these is reachable on the public internet.
     """
-    host = (urlparse(base_url or "").hostname or "").lower().rstrip(".")
+    return host_is_private(urlparse(base_url or "").hostname)
+
+
+def host_is_private(host: str | None) -> bool:
+    """:func:`endpoint_is_private` for a host name or IP address already read from a URL."""
+    host = (host or "").lower().rstrip(".")
     if not host:
         return False
     if "." not in host and ":" not in host:

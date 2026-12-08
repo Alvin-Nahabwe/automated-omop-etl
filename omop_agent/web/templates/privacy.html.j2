@@ -9,7 +9,7 @@
 <div class="card"><p class="small">This project uses a model server whose location has not been declared (<code>llm.on_premises</code> is not set), so this review applies. If the model itself runs on infrastructure you control, not behind a tunnel, a gateway or an Ollama cloud model, set <code>on_premises: true</code> under <code>llm:</code> in the project's <code>omop_agent.yaml</code> and no review is needed.</p></div>
 {% endif %}
 {% if not sends %}
-<div class="card"><p>Not needed: this project's prompts do not leave your own servers (<code>llm.provider: {{ project.cfg.llm.provider }}</code>).</p></div>
+<div class="card"><p>Not needed: {{ not_needed }}.</p></div>
 {% elif problem %}
 <div class="card"><div class="callout">{{ problem }}</div></div>
 {% elif review is none %}
@@ -25,7 +25,7 @@
 
 <section class="card">
   <h2>What is sent, and when</h2>
-  <p class="small">To <strong>{{ review.provider }}</strong> (model <code>{{ review.model }}</code>). Values seen fewer than {{ review.settings.min_cell_count }} times are never sent{% if not review.settings.send_values_to_llm %}, and no values are sent at all (<code>send_values_to_llm: false</code>){% endif %}.</p>
+  <p class="small">To <strong>{{ review.provider }}</strong> (model <code>{{ review.model }}</code>){% if review.destination %} at <code>{{ review.destination }}</code>{% endif %}. Values seen fewer than {{ review.settings.min_cell_count }} times are never sent{% if not review.settings.send_values_to_llm %}, and no values are sent at all (<code>send_values_to_llm: false</code>){% endif %}.</p>
   <ul>{% for x in review.sent %}<li>{{ x }}</li>{% endfor %}</ul>
 </section>
 

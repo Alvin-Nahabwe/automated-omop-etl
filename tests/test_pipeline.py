@@ -241,6 +241,9 @@ def test_cli_init(tmp_path, monkeypatch):
     assert out.exit_code == 0 and "on_premises: true" in out.output, out.output
     out = CliRunner().invoke(app, ["status", "--config", str(tmp_path / "declared.yaml")])
     assert out.exit_code == 0 and "llm.example.org" in out.output and "public address" in out.output, out.output
+    assert "declared on premises" in out.output, out.output  # the gate row names the reason
+    out = CliRunner().invoke(app, ["approve", "privacy", "--by", "rita", "--config", str(tmp_path / "declared.yaml")])
+    assert out.exit_code == 0 and "llm.on_premises: true" in out.output, out.output
     bad = CliRunner().invoke(app, ["init", str(tmp_path / "x"), "--source-type", "excel"])
     assert bad.exit_code != 0
 

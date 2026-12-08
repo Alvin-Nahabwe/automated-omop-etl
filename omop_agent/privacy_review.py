@@ -70,25 +70,62 @@ def declare_hint(cfg: ProjectConfig) -> str | None:
     return None
 
 
+def not_needed_reason(cfg: ProjectConfig) -> str:
+    """Why a project needs no privacy review (only meaningful when :func:`sends_to_llm` is False)."""
+    if cfg.llm.provider == "openai_compatible" and cfg.llm.on_premises is True:
+        return "declared on premises (llm.on_premises: true)"
+    return f"no model is called (llm.provider: {cfg.llm.provider})"
+
+
+def _host(base_url: str | None) -> str | None:
+    """The host of ``base_url``, or None if there is none or it cannot be read."""
+    from urllib.parse import urlparse
+
+    try:
+        return urlparse(base_url or "").hostname or None
+    except ValueError:  # a malformed address: the caller reports it; no gate depends on it
+        return None
+
+
+def destination(cfg: ProjectConfig) -> str | None:
+    """Where prompts go: scheme, host and port only (never a user, password, path or query, which
+    can carry credentials). None for a provider that calls no model."""
+    from urllib.parse import urlparse
+
+    llm = cfg.llm
+    if llm.provider == "anthropic" and not llm.base_url:
+        return "https://api.anthropic.com"
+    if llm.provider not in ("anthropic", "openai_compatible"):
+        return None
+    host = _host(llm.base_url)
+    if host is None:
+        return "(llm.base_url could not be read)"
+    try:
+        port = urlparse(llm.base_url).port
+    except ValueError:  # an out-of-range port: show the host without it
+        port = None
+    scheme = urlparse(llm.base_url).scheme or "http"
+    name = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{name}" + (f":{port}" if port else "")
+
+
 def on_premises_warnings(cfg: ProjectConfig) -> list[str]:
     """Reasons to doubt a declared ``llm.on_premises: true``. Advisory: they never change the gate.
 
     They name the server's host only (never the full URL, which can carry a user and password)."""
     llm = cfg.llm
+    if llm.on_premises is True and llm.provider != "openai_compatible":
+        return [f"llm.on_premises has no effect with llm.provider: {llm.provider} (it applies to "
+                "openai_compatible only); the privacy review is decided by the provider."]
     if llm.provider != "openai_compatible" or llm.on_premises is not True:
         return []
-    from urllib.parse import urlparse
-
-    from .llm.openai_compatible import endpoint_is_private
+    from .llm.openai_compatible import host_is_private
 
     out = []
-    try:
-        host = urlparse(llm.base_url or "").hostname
-    except ValueError:  # a malformed address: reported below; the gate does not depend on it
-        host = None
+    host = _host(llm.base_url)
     if not host:
         out.append("llm.on_premises is true, but no host could be read from llm.base_url: check where the model runs.")
-    elif not endpoint_is_private(f"http://[{host}]" if ":" in host else f"http://{host}"):
+    elif not host_is_private(host):
         out.append(f"llm.on_premises is true, but the model server's host ({host}) is a public address: "
                    "check that it is your own server.")
     model = (llm.model or "").lower()
@@ -137,6 +174,7 @@ def build_review(cfg: ProjectConfig, ws: Workspace) -> dict[str, Any] | None:
     return {
         "provider": cfg.llm.provider,
         "model": cfg.llm.model,
+        "destination": destination(cfg),
         "settings": {
             "min_cell_count": k,
             "send_values_to_llm": cfg.privacy.send_values_to_llm,
@@ -153,8 +191,10 @@ def build_review(cfg: ProjectConfig, ws: Workspace) -> dict[str, Any] | None:
 
 
 def digest_payload(review: dict[str, Any]) -> dict[str, Any]:
-    """The part of the review an approval covers (later labels only withhold more)."""
-    return {k: v for k, v in review.items() if k != "also_withheld"}
+    """The part of the review an approval covers. Later labels only withhold more; the destination
+    is shown to the reviewer but left out, so that adding it did not withdraw existing approvals
+    (a moved ``base_url`` is therefore not caught by the digest: docs/deferred.md)."""
+    return {k: v for k, v in review.items() if k not in ("also_withheld", "destination")}
 
 
 def render_md(review: dict[str, Any]) -> str:
@@ -162,7 +202,8 @@ def render_md(review: dict[str, Any]) -> str:
     lines = [
         "# Privacy review: what this project sends to the language model",
         "",
-        f"Provider `{review['provider']}`, model `{review['model']}`. Values seen fewer than "
+        f"Provider `{review['provider']}`, model `{review['model']}`, sent to "
+        f"`{review.get('destination') or 'nowhere'}`. Values seen fewer than "
         f"{s['min_cell_count']} times are never sent; values are sent: {'yes' if s['send_values_to_llm'] else 'no'}.",
         "",
         "## What is sent, and when",

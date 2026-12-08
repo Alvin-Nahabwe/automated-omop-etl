@@ -681,8 +681,10 @@ The pipeline stops three times for people:
 * **privacy**: before the first call to a model not declared to run on your infrastructure
   (`llm.provider: anthropic`, or `openai_compatible` without `llm.on_premises: true`). The
   reviewer sees the withheld columns and the profile text exactly as it will be sent. The
-  digest covers that text and the privacy and LLM settings, so a new source extract or a
-  changed setting needs a new approval;
+  digest covers that text, the privacy settings and the LLM provider and model, so a new source
+  extract or a change to one of those needs a new approval. The review also shows the destination
+  (scheme, host and port of `llm.base_url`, never its user, password, path or query), but the
+  digest leaves it out: changing `base_url` does not withdraw an approval (docs/deferred.md);
 * **design**: after the ETL design;
 * **vocab_map**: after code mapping.
 
@@ -699,7 +701,14 @@ never the URL with its credentials. `init` writes the line commented out, so a n
 gates until someone declares it. The demo does not declare it either: its data is synthetic and
 it runs with gates skipped, so the only effect is that it does not send other projects'
 remembered text. This is a behaviour change for existing sites (README, "Upgrading"). The
-review's digest is unchanged, so earlier approvals still count.
+review's digest is unchanged, so earlier approvals still count. A declaration is not a review,
+so it is recorded where reviews are:
+- a skipped gate writes a `privacy_review_not_needed` audit event with its reason and destination;
+- `pipeline_start` records `on_premises` and the destination;
+- the report, `status` and the web app give the declaration as the reason no review was needed.
+
+`map_terms` and `_VocabMapper` default to `memory_text=False`, so a caller that does not decide
+sends no remembered text.
 
 How a gate decides depends on how the pipeline is run:
 
