@@ -91,7 +91,7 @@ class Pipeline:
         outcome = "stopped" if not ok else {"skip": "skipped", "stage": "not_checked"}.get(mode, "approved")
         self.ws.audit("review_gate", stage=stage, outcome=outcome, mode=mode, artifacts=paths)
         if outcome == "skipped" and stage == "privacy":
-            self.log("  ! privacy review skipped (--yes): data goes to Claude without a recorded review")
+            self.log("  ! privacy review skipped (--yes): data goes to the model without a recorded review")
         if not ok:
             self.ws.mark(stage, "awaiting_review")
             if mode == "recorded":
@@ -105,23 +105,23 @@ class Pipeline:
             raise PipelineStopped(f"Stopped for review at '{stage}'. Edit {', '.join(paths)} and re-run.", stage)
 
     def _privacy_gate(self) -> None:
-        """Before any step that sends source data to Claude: the privacy review must be approved."""
+        """Before any step that sends source data to the model: the privacy review must be approved."""
         from .privacy_review import REVIEW_MD, refresh, sends_to_llm
 
         if self._privacy_checked:
             return
         if not sends_to_llm(self.cfg):
             if self.ws.stage_status("privacy") == "awaiting_review":
-                self.ws.mark("privacy", "done", note="nothing is sent to Claude")
+                self.ws.mark("privacy", "done", note="prompts do not leave your own servers")
             return
         if not self.ws.profile_json.exists() or refresh(self.cfg, self.ws) is None:
             raise RuntimeError(
                 "Profile the source first (`omop-agent profile`): the privacy review is built from the "
-                "profile and must be approved before anything is sent to Claude."
+                "profile and must be approved before anything is sent to the model."
             )
         self._gate(
             "privacy",
-            "Check what will be sent to Claude: the withheld columns and the profile exactly as Claude will see it.",
+            "Check what will be sent to the model: the withheld columns and the profile exactly as the model will see it.",
             [str(self.ws.root / REVIEW_MD)],
         )
         if self.ws.stage_status("privacy") != "done":
@@ -164,7 +164,7 @@ class Pipeline:
     # ---- artifacts ---------------------------------------------------------------------
     def load_profile(self) -> SourceProfile:
         """The profile with the current privacy decisions applied (privacy.pii_columns /
-        not_pii_columns, and columns Claude labelled as identifiers or free text)."""
+        not_pii_columns, and columns the model labelled as identifiers or free text)."""
         from .privacy import apply_overrides
 
         profile = self.ws.load_json(self.ws.profile_json, SourceProfile)
@@ -295,6 +295,7 @@ class Pipeline:
             source_vocabulary_domains,
             write_source_to_concept_map,
         )
+        from .privacy_review import sends_to_llm
         from .vocab.review import export_review, import_review
 
         self._privacy_gate()
@@ -327,13 +328,16 @@ class Pipeline:
             new_terms = [t for t in terms if (t.source_vocabulary_id, t.source_code) not in prior]
             if kept:
                 self.log(f"  kept {len(kept)} earlier/reviewed decisions; mapping {len(new_terms)} new terms")
-            decisions = kept + (map_terms(self.conn, self.schemas, new_terms, self.llm, self.cfg, self.ws) if new_terms else [])
+            memory = self.mapping_memory()
+            decisions = kept + (map_terms(self.conn, self.schemas, new_terms, self.llm, self.cfg, self.ws, memory=memory,
+                                          memory_text=not sends_to_llm(self.cfg)) if new_terms else [])
             decisions.sort(key=lambda d: (d.source_vocabulary_id, -d.frequency, d.source_code))
             export_review(self.ws, decisions)
             n = write_source_to_concept_map(
                 self.conn, self.schemas, decisions, include_unchecked=self.cfg.mapping.use_unchecked_in_etl
             )
             self.conn.commit()
+            self.remember_mappings(decisions)
             for row in mapping_summary(decisions):
                 self.log(
                     f"  {row['source_vocabulary_id']}: {row['terms']} terms, {row['approved']} approved, "
@@ -367,6 +371,30 @@ class Pipeline:
         )
         self.conn.commit()
         self.ws.audit("mappings_reimported", rows=n)
+        self.remember_mappings(decisions)
+        return n
+
+    def mapping_memory(self):
+        """The shared mapping memory (``mapping.memory_path``), or None."""
+        from .vocab.memory import MappingMemory
+
+        path = self.cfg.mapping.memory_path
+        return MappingMemory(path) if path is not None else None
+
+    def remember_mappings(self, decisions: list[MappingDecision]) -> int | None:
+        """Replace this project's entries in the mapping memory with its human-approved decisions.
+        A memory that cannot be written is logged, never fatal."""
+        memory = self.mapping_memory()
+        if memory is None:
+            return None
+        project = str(self.ws.root)
+        try:
+            n = memory.record(project, self.cfg.name, decisions, self.cfg.privacy.min_cell_count)
+        except Exception as e:  # noqa: BLE001 - a shared file another process holds, a read-only disk, ...
+            self.log(f"  ! mapping memory {memory.path} not updated: {e}")
+            self.ws.audit("mapping_memory_failed", path=str(memory.path), error=str(e))
+            return None
+        self.ws.audit("mapping_memory_recorded", path=str(memory.path), mappings=n)
         return n
 
     def validated_spec(self) -> ETLSpec:

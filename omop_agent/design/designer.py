@@ -1,4 +1,4 @@
-"""Draft the ETL spec with Claude (the "Rabbit-in-a-Hat" stage), then check it with code.
+"""Draft the ETL spec with the model (the "Rabbit-in-a-Hat" stage), then check it with code.
 
 The design runs in two passes. A plan call decides which source tables feed which CDM tables,
 the person and visit keys, and the observation-period strategy. Then one call per planned table
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 
 import psycopg
 import yaml
@@ -38,6 +39,7 @@ from ..models import (
 from ..privacy import profile_prompt_text
 from ..workspace import Workspace, utcnow
 from .render import render_spec_md
+from .tidy import tidy_mapping
 from .validate import SpecIssue, format_issues, validate_spec, validate_table_mapping
 
 REFERENCE_DOMAINS = ["Gender", "Race", "Ethnicity", "Visit", "Type Concept"]
@@ -504,8 +506,9 @@ Return the complete corrected table mapping. Keep the parts that were fine.
 
 def _need_llm(e: Exception) -> RuntimeError:
     return RuntimeError(
-        "Designing the ETL needs an LLM: set llm.provider to 'anthropic' (with an API key) or to "
-        "'replay' with recorded answers, or write etl_spec.yaml by hand and skip the design stage. "
+        "Designing the ETL needs an LLM: run a local model server and set llm.provider to "
+        "'openai_compatible' (llm.base_url), use 'anthropic' (with an API key) or 'replay' with recorded "
+        "answers, or write etl_spec.yaml by hand and skip the design stage. "
         f"({e})"
     )
 
@@ -555,6 +558,30 @@ def _normalise_plan(plan: TablePlan) -> TablePlan:
     return plan.model_copy(update=update)
 
 
+def _derived_visit_key(visit_key: KeySpec | None, mappings: list[TableMapping]) -> tuple[KeySpec | None, str | None]:
+    """The plan's visit key, or, when the plan set none but the visit_occurrence mapping resolves
+    its visit_occurrence_id through the visit id map (kind visit_id), the key that mapping uses
+    (its expression over the bare columns of its source table). A table revision cannot change
+    the plan, so without this the spec could never validate."""
+    if visit_key is not None:
+        return visit_key, None
+    for tm in mappings:
+        if tm.target_table != "visit_occurrence":
+            continue
+        fm = next((f for f in tm.fields if f.target_field == "visit_occurrence_id" and f.kind == "visit_id"), None)
+        if fm is None or not (fm.expression or "").strip():
+            continue
+        others = {j.alias.lower() for j in tm.joins}
+        refs = {m.group(1).lower() for m in re.finditer(r"\b([A-Za-z_]\w*)\s*\.", fm.expression)}
+        if refs & others or refs - {tm.source.alias.lower()}:
+            continue  # reads a joined table: not a key of the source table alone
+        expr = re.sub(rf"\b{re.escape(tm.source.alias)}\s*\.\s*", "", fm.expression, flags=re.IGNORECASE).strip()
+        key = KeySpec(table=tm.source.table, expression=expr)
+        return key, (f"the plan set no visit key, but the visit_occurrence mapping takes its ids from the visit id map; "
+                     f"the visit key is {tm.source.table}.{expr}, as that mapping uses it.")
+    return None, None
+
+
 def design_etl(
     profile: SourceProfile,
     annotations: SourceAnnotations | None,
@@ -593,6 +620,7 @@ def design_etl(
     draft_order = sorted(range(len(plan.tables)), key=lambda i: (rank.get(plan.tables[i].target_table, len(rank)), i))
     prompts: list[str] = [""] * len(plan.tables)
     drafted: dict[int, TableMapping] = {}
+    tidied: list[str] = []  # the mechanical fixes (design/tidy.py), for the reviewer
     for i in draft_order:
         pt = plan.tables[i]
         prompt = _table_prompt(pt, plan, profile, annotations, cfg, [drafted[j] for j in sorted(drafted)])
@@ -601,15 +629,19 @@ def design_etl(
         except LLMUnavailable as e:
             raise _need_llm(e) from e
         prompts[i] = prompt
-        drafted[i] = tm.model_copy(update={"target_table": pt.target_table})
+        drafted[i], notes = tidy_mapping(tm.model_copy(update={"target_table": pt.target_table}))
+        tidied += notes
     mappings = [drafted[i] for i in range(len(plan.tables))]
 
+    visit_key, visit_note = _derived_visit_key(plan.visit_key, mappings)
+    if visit_note:
+        tidied.append(visit_note)
     open_questions = list(plan.open_questions)
     if plan.unmapped_source_tables:
         open_questions.append("Source tables not mapped to the CDM: " + ", ".join(plan.unmapped_source_tables) + ".")
     spec = ETLSpec(
         person_key=plan.person_key,
-        visit_key=plan.visit_key,
+        visit_key=visit_key,
         observation_period=plan.observation_period,
         table_mappings=mappings,
         assumptions=list(plan.assumptions),
@@ -637,10 +669,13 @@ def design_etl(
                     ws.audit("design_revision_unavailable", key=rkey, error=str(e))
                 break
             target = spec.table_mappings[i].target_table
-            spec.table_mappings[i] = revised.model_copy(update={"target_table": target})
+            spec.table_mappings[i], notes = tidy_mapping(revised.model_copy(update={"target_table": target}))
+            tidied += notes
             if ws is not None:
                 ws.audit("design_revision", key=rkey, issues=[str(x) for x in errors])
 
+    if tidied:
+        spec.assumptions += ["Fixed automatically: " + n for n in dict.fromkeys(tidied)]
     issues = validate_spec(spec, profile, conn, schemas, cfg.privacy, cfg=cfg)
     if ws is not None:
         save_design(ws, spec, issues)
