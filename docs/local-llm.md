@@ -34,7 +34,8 @@ better on these tasks and about twice as slow on a CPU.
 ### llama.cpp (recommended for CPU)
 
 Build `llama-server` from https://github.com/ggml-org/llama.cpp (or use the
-`ghcr.io/ggml-org/llama.cpp:server` image), download the GGUF weights from Hugging Face, and run:
+`ghcr.io/ggml-org/llama.cpp:server-b13043` image, which `deploy/compose.yaml` pins by digest),
+download the GGUF weights from Hugging Face, and run:
 
 ```bash
 llama-server -m /models/gpt-oss-120b-MXFP4.gguf \
@@ -43,6 +44,9 @@ llama-server -m /models/gpt-oss-120b-MXFP4.gguf \
 
 Run on 2026-12-08 with gpt-oss-20b (`-t 4`) on a 4-core, 15 GB machine: `/health` answered
 `{"status":"ok"}` and `omop-agent llm-check` passed 6 of 6 checks. Not run with the 120b.
+Run again the same day on `llama-server` built from tag b13043 (commit 6606b17, the source
+revision of the pinned image), with the compose file's arguments, `LLAMA_ARG_CACHE_RAM=0` and
+`reasoning_effort: medium`: `llm-check` passed 6 of 6. The image itself was not pulled here.
 
 * `--jinja` uses the model's own chat template. It is required: without it llama-server does not
   return tool calls, and the repair agent cannot work.

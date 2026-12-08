@@ -82,7 +82,10 @@ services:
   # Put the GGUF weights in models/ (see docs/local-llm.md). Reachable only from the app
   # container (no port is published), at http://llm:8080/v1.
   llm:
-    image: ${LLAMA_CPP_IMAGE:-ghcr.io/ggml-org/llama.cpp:server}
+    # Pinned to llama.cpp release b13043 by digest, so every install runs the build that was
+    # checked (docs/local-llm.md). To move to a newer release, set LLAMA_CPP_IMAGE in .env to
+    # its server-bNNNNN tag and digest, then run `omop-agent llm-check` against it.
+    image: ${LLAMA_CPP_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-b13043@sha256:fd349ea1bebb5b2eb1e31987260d955261d6c9f2d72bf7768d7922e76f0dcb1a}
     profiles: ["llm"]
     restart: unless-stopped
     volumes:
