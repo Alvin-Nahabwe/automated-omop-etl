@@ -202,32 +202,7 @@ def test_a_design_that_cannot_be_checked_does_not_pass(tmp_path):
     ],
 )
 def test_warnings_pass_and_errors_or_an_incomplete_check_do_not(tmp_path, monkeypatch, issues, passes):
-    from omop_agent.design import gate as design_gate
-
-    cfg = _offline(tmp_path)
-
-    def validate(*args, **kwargs):
-        if isinstance(issues, Exception):
-            raise issues
-        return issues
-
-    class Conn:  # stands in for the database connection the validator would use
-        closed = False
-
-        def rollback(self) -> None:
-            pass
-
-    monkeypatch.setattr(design_gate, "validate_spec", validate)
-    monkeypatch.setattr(Pipeline, "conn", property(lambda self: Conn()))
-    spy = Spy("skip")
-    p = Pipeline(cfg, approver=spy, log=lambda m: None)
-    if passes:
-        p.design(redraft=False)
-        assert spy.calls == ["design"]
-    else:
-        with pytest.raises(SpecInvalid):
-            p.design(redraft=False)
-        assert not spy.calls
+    _with_issues(tmp_path, monkeypatch, issues, passes)
 
 
 # ---- the web app ---------------------------------------------------------------------
@@ -328,3 +303,373 @@ def test_web_approval_is_refused_when_the_design_cannot_be_checked(tmp_path):
     status, text = _approve(client)
     assert status == 200 and "could not be checked" in text
     assert gate_state(ws, "design").approval is None
+
+
+# ---- review fixes ----------------------------------------------------------------------
+
+
+def _good_edit(ws: Workspace) -> None:
+    """A valid change that changes the approval digest (a mapping's rationale)."""
+    spec = yaml.safe_load(ws.spec_yaml.read_text())
+    m = next(m for m in spec["table_mappings"] if m["target_table"] == "measurement")
+    m["rationale"] = (m.get("rationale") or "") + " (edited)"
+    ws.spec_yaml.write_text(yaml.safe_dump(spec, sort_keys=False))
+
+
+def _open(opened: list):
+    """A connection factory for check_design whose connections the test closes."""
+
+    def open_conn():
+        opened.append(connect(DB_URL))  # type: ignore[arg-type]
+        return opened[-1]
+
+    return open_conn
+
+
+@pytest.mark.postgres
+def test_a_spec_edited_during_the_terminal_prompt_is_not_approved(designed, monkeypatch):
+    """F1: the reviewer edits etl_spec.yaml while `omop-agent run` waits at the prompt and answers
+    yes. The broken spec is not approved and the mapping stage never reads it."""
+    import typer
+
+    ws = Workspace(load_config(designed).workdir)
+
+    def confirm(*args, **kwargs):
+        _break(ws)
+        return True
+
+    monkeypatch.setattr(typer, "confirm", confirm)
+    r = CliRunner().invoke(app, ["run", "-c", str(designed)])
+    assert r.exit_code == 2, r.output  # stopped for review
+    assert "Traceback" not in r.output and not isinstance(r.exception, ValueError)
+    assert "changed while" in r.output
+    assert gate_state(ws, "design").approval is None and ws.stage_status("vocab_map") is None
+    monkeypatch.undo()
+    r = CliRunner().invoke(app, ["run", "--yes", "-c", str(designed)])  # the next run finds the error
+    assert r.exit_code == 1 and "operator does not exist" in r.output
+
+
+@pytest.mark.postgres
+def test_the_gate_checks_a_spec_changed_during_review_again(designed):
+    """F1, other approvers: a change made while the approver was asked is checked again before the
+    run goes on; a spec that keeps changing stops the run."""
+    cfg = load_config(designed)
+    ws = Workspace(cfg.workdir)
+    good = ws.spec_yaml.read_text()
+    calls: list[int] = []
+
+    def breaks(stage, message, paths):
+        calls.append(1)
+        if len(calls) == 1:
+            _break(ws)
+        return True
+
+    with pytest.raises(SpecInvalid, match="operator does not exist"):
+        Pipeline(cfg, approver=breaks, log=lambda m: None).design(redraft=False)
+    assert len(calls) == 1 and ws.stage_status("design") == "failed"
+
+    ws.spec_yaml.write_text(good)
+    calls.clear()
+
+    def edits_once(stage, message, paths):
+        calls.append(1)
+        if len(calls) == 1:
+            _good_edit(ws)
+        return True
+
+    Pipeline(cfg, approver=edits_once, log=lambda m: None).design(redraft=False)
+    assert len(calls) == 2 and ws.stage_status("design") == "done"  # asked again about the new spec
+
+    def keeps_editing(stage, message, paths):
+        _good_edit(ws)
+        return True
+
+    with pytest.raises(SpecInvalid, match="changed during review"):
+        Pipeline(cfg, approver=keeps_editing, log=lambda m: None).design(redraft=False)
+
+
+@pytest.mark.postgres
+def test_approvals_are_refused_while_a_run_is_in_progress(designed, tmp_path):
+    """F2: the check does not run beside a pipeline run (it could make the run fail on a deadlock)."""
+    from omop_agent.runlock import run_lock
+    from omop_agent.web.jobs import JobStore
+
+    ws = Workspace(load_config(designed).workdir)
+    client = _web(designed.parent.parent, tmp_path / "data")
+    _login(client, "rita")
+    with run_lock(ws, "test run"):
+        _, text = _approve(client)
+        assert "in progress" in text and gate_state(ws, "design").approval is None
+        r = CliRunner().invoke(app, ["approve", "design", "--by", "rita", "-c", str(designed)])
+        assert r.exit_code == 3 and "in progress" in r.output and gate_state(ws, "design").approval is None
+    store = JobStore(ws)
+    job = store.start("continue", "olive", designed, command=["python3", "-c", "import time; time.sleep(30)"])
+    try:
+        _, text = _approve(client)
+        assert "in progress" in text and gate_state(ws, "design").approval is None
+        r = CliRunner().invoke(app, ["approve", "design", "--by", "rita", "-c", str(designed)])
+        assert r.exit_code == 3 and "in progress" in r.output and gate_state(ws, "design").approval is None
+    finally:
+        job = store.get(job.id)
+        if job.pid:
+            os.kill(job.pid, 9)
+        store.save(job.model_copy(update={"status": "cancelled"}))
+    _, text = _approve(client)  # no run: approved
+    assert "ETL design approved." in text and gate_state(ws, "design").current
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("locked", ["src.lab_results", "vocab.concept"])
+def test_the_check_stops_at_the_first_lock_wait(designed, monkeypatch, locked):
+    """F2/N3: a table another session holds makes the check stop at the first lock wait that times
+    out, with one blocking "busy" problem: it does not go on waiting, statement after statement."""
+    import time
+
+    from omop_agent.db import Schemas
+    from omop_agent.design import gate, validate
+
+    cfg = load_config(designed)
+    schemas = Schemas.from_config(cfg.target)
+    explained: list[str] = []
+    real = validate._explain
+
+    def spy(conn, sql):
+        try:
+            error = real(conn, sql)
+        except psycopg.errors.LockNotAvailable:
+            explained.append("lock")
+            raise
+        explained.append("lock" if error and "lock timeout" in error else "ok")
+        return error
+
+    monkeypatch.setattr(validate, "_explain", spy)
+    schema, table = locked.split(".")
+    holder = connect(DB_URL)  # type: ignore[arg-type]
+    execute(holder, f"LOCK TABLE {getattr(schemas, schema)}.{table} IN ACCESS EXCLUSIVE MODE")
+    opened: list = []
+    try:
+        t = time.time()
+        check = gate.check_design(cfg, Workspace(cfg.workdir), schemas, _open(opened))
+        took = time.time() - t
+    finally:
+        holder.rollback()
+        holder.close()
+        for c in opened:
+            c.close()
+    assert len(check.blocking) == 1 and "busy" in check.blocking[0].message, check.blocking
+    assert explained.count("lock") <= 1 and explained[-1:] in ([], ["lock"]), explained  # nothing after it
+    assert took < gate.LOCK_TIMEOUT_MS / 1000 * 2 + 2, took  # one wait, not one per statement
+
+
+def _rewrite_during_check(monkeypatch, ws: Workspace, text: str) -> None:
+    """While the validator runs, etl_spec.yaml is rewritten to ``text``."""
+    from omop_agent.design import gate
+
+    real = gate.validate_spec
+
+    def validate(*args, **kwargs):
+        out = real(*args, **kwargs)
+        ws.spec_yaml.write_text(text)
+        return out
+
+    monkeypatch.setattr(gate, "validate_spec", validate)
+
+
+@pytest.mark.postgres
+def test_web_approval_records_only_the_spec_it_checked(designed, tmp_path, monkeypatch):
+    """F4 (web): the page showed a broken spec; it was fixed before the check and broken again
+    during it. The broken spec is not approved."""
+    ws = Workspace(load_config(designed).workdir)
+    client = _web(designed.parent.parent, tmp_path / "data")
+    _login(client, "rita")
+    good = ws.spec_yaml.read_text()
+    _break(ws)
+    broken = ws.spec_yaml.read_text()
+    page = client.get("/p/demo/spec").text
+    digest = re.search(r'name="expected_digest" value="([^"]+)"', page).group(1)  # of the broken spec
+    ws.spec_yaml.write_text(good)
+    _rewrite_during_check(monkeypatch, ws, broken)
+    client.post("/p/demo/spec/approve", data={"csrf_token": _csrf(client, "/p/demo/spec"), "expected_digest": digest})
+    assert gate_state(ws, "design").approval is None
+
+
+@pytest.mark.postgres
+def test_web_approval_is_of_the_spec_the_reviewer_saw(designed, tmp_path):
+    """F4 (web): the spec was edited (without errors) after the reviewer opened the page; the
+    edit the reviewer did not see is not approved."""
+    ws = Workspace(load_config(designed).workdir)
+    client = _web(designed.parent.parent, tmp_path / "data")
+    _login(client, "rita")
+    page = client.get("/p/demo/spec").text
+    digest = re.search(r'name="expected_digest" value="([^"]+)"', page).group(1)
+    _good_edit(ws)
+    r = client.post("/p/demo/spec/approve", data={"csrf_token": _csrf(client, "/p/demo/spec"), "expected_digest": digest})
+    assert "changed after you opened the page" in r.text
+    assert gate_state(ws, "design").approval is None
+
+
+@pytest.mark.postgres
+def test_cli_approval_records_only_the_spec_it_checked(designed, monkeypatch):
+    """F4 (command line): the spec is broken while it is being checked; it is not approved."""
+    ws = Workspace(load_config(designed).workdir)
+    good = ws.spec_yaml.read_text()
+    _break(ws)
+    broken = ws.spec_yaml.read_text()
+    ws.spec_yaml.write_text(good)
+    _rewrite_during_check(monkeypatch, ws, broken)
+    r = CliRunner().invoke(app, ["approve", "design", "--by", "rita", "-c", str(designed)])
+    assert r.exit_code == 1 and "Traceback" not in r.output, r.output
+    assert gate_state(ws, "design").approval is None
+
+
+@pytest.mark.postgres
+def test_an_unsafe_key_is_never_sent_to_explain(designed, monkeypatch):
+    """F5: a key expression sqlguard refuses is reported, and no statement built from it reaches
+    the database, not even under EXPLAIN."""
+    from omop_agent.db import Schemas
+    from omop_agent.design import gate, validate
+
+    cfg = load_config(designed)
+    ws = Workspace(cfg.workdir)
+    spec = yaml.safe_load(ws.spec_yaml.read_text())
+    spec["person_key"]["expression"] = f"({spec['person_key']['expression']}) || pg_read_file('/etc/hostname')"
+    ws.spec_yaml.write_text(yaml.safe_dump(spec, sort_keys=False))
+    seen: list[str] = []
+    real = validate._explain
+    monkeypatch.setattr(validate, "_explain", lambda conn, sql: (seen.append(sql), real(conn, sql))[1])
+    opened: list = []
+    try:
+        check = gate.check_design(cfg, ws, Schemas.from_config(cfg.target), _open(opened))
+    finally:
+        for c in opened:
+            c.close()
+    assert not check.ok and any("pg_read_file" in i.message for i in check.blocking)
+    assert seen and not [s for s in seen if "pg_read_file" in s]
+
+
+def _with_issues(tmp_path, monkeypatch, issues, passes: bool):
+    """design(redraft=False) on an offline project whose validator returns ``issues`` (or raises
+    them): passes and asks the approver, or raises SpecInvalid without asking (returned)."""
+    from omop_agent.design import gate
+
+    cfg = _offline(tmp_path)
+
+    def validate(*args, **kwargs):
+        if isinstance(issues, Exception):
+            raise issues
+        return issues
+
+    class Conn:  # stands in for the database connection the validator would use
+        closed = False
+
+        def rollback(self) -> None:
+            pass
+
+        def execute(self, *args, **kwargs) -> None:
+            pass
+
+    monkeypatch.setattr(gate, "validate_spec", validate)
+    monkeypatch.setattr(Pipeline, "conn", property(lambda self: Conn()))
+    spy = Spy("skip")
+    p = Pipeline(cfg, approver=spy, log=lambda m: None)
+    if passes:
+        p.design(redraft=False)
+        assert spy.calls == ["design"]
+        return None
+    with pytest.raises(SpecInvalid) as e:
+        p.design(redraft=False)
+    assert not spy.calls and Workspace(cfg.workdir).stage_status("design") == "failed"
+    return e.value
+
+
+@pytest.mark.parametrize("name", ["CONCEPTS_UNCHECKED", "VOCABULARIES_UNCHECKED"])
+def test_a_concept_check_that_could_not_run_blocks(tmp_path, monkeypatch, name):
+    """F6: the validator's 'could not check concept ids / vocabularies' warnings block."""
+    from omop_agent.design import validate
+
+    prefix = getattr(validate, name)
+    _with_issues(tmp_path, monkeypatch,
+                 [SpecIssue(severity="warning", target_table="person", message=f"{prefix}: connection lost")], passes=False)
+
+
+def test_any_failure_of_the_check_blocks_without_a_traceback(tmp_path, monkeypatch):
+    """F7: a spec that is not UTF-8, and any exception from the validator, block (the stage is
+    marked failed; only the exception's type is reported)."""
+    cfg = _offline(tmp_path)
+    ws = Workspace(cfg.workdir)
+    ws.spec_yaml.write_bytes(b"\xff\xfe not utf-8")
+    spy = Spy("skip")
+    with pytest.raises(SpecInvalid, match="cannot be read"):
+        Pipeline(cfg, approver=spy, log=lambda m: None).design(redraft=False)
+    assert not spy.calls and ws.stage_status("design") == "failed"
+
+    err = _with_issues(tmp_path / "b", monkeypatch, RuntimeError("secret detail 42"), passes=False)
+    assert "RuntimeError" in str(err) and "secret detail" not in str(err)
+
+
+@pytest.mark.postgres
+def test_map_stops_on_a_spec_with_errors(designed):
+    """Deferred row 2: `omop-agent map` on its own checks the spec too, and stops without a traceback."""
+    ws = Workspace(load_config(designed).workdir)
+    _break(ws)
+    r = CliRunner().invoke(app, ["map", "-c", str(designed)])
+    assert r.exit_code == 1, r.output
+    assert "Traceback" not in r.output and not isinstance(r.exception, ValueError)
+    assert "operator does not exist" in r.output and ws.stage_status("vocab_map") is None
+
+
+def test_build_prints_a_spec_error_without_markup_trouble(tmp_path, monkeypatch):
+    """Deferred row 3: a message holding text rich reads as markup is printed as it is."""
+    cfg = _offline(tmp_path)
+    cfg_path = tmp_path / "omop_agent.yaml"
+    cfg_path.write_text(yaml.safe_dump(cfg.model_dump(mode="json")))
+
+    def refused(self):
+        raise SpecInvalid("etl_spec.yaml has 1 error(s):\n- ERROR person: bad [/x] close")
+
+    monkeypatch.setattr(Pipeline, "build_check_repair", refused)
+    r = CliRunner().invoke(app, ["build", "-c", str(cfg_path)])
+    assert r.exit_code == 1 and "bad [/x] close" in r.output, r.output
+
+
+# ---- second review ---------------------------------------------------------------------
+
+
+def test_a_failure_of_the_check_keeps_its_traceback(tmp_path, monkeypatch, capsys):
+    """N1: the operator sees only the exception's type, but the traceback is kept for whoever has
+    to find the cause: on stderr and in the audit log (not on the web app's audit page)."""
+    from omop_agent.web.app import AUDIT_HIDDEN
+
+    err = _with_issues(tmp_path, monkeypatch, RuntimeError("secret detail 42"), passes=False)
+    assert "RuntimeError" in str(err) and "secret detail" not in str(err)
+    events = [e for e in Workspace(tmp_path / "work").read_audit() if e["event"] == "design_check_failed"]
+    assert len(events) == 1 and events[0]["error_type"] == "RuntimeError"
+    assert "test_design_gate.py" in events[0]["traceback"] and "RuntimeError: secret detail 42" in events[0]["traceback"]
+    assert "RuntimeError: secret detail 42" in capsys.readouterr().err
+    assert "traceback" in AUDIT_HIDDEN
+
+
+@pytest.mark.postgres
+def test_a_run_checks_the_design_once(designed, monkeypatch):
+    """N2: run_all checks the spec at the design gate and maps the spec it checked: one check, one
+    design_issues.json, its warnings logged once by the design and mapping stages (`omop-agent map` on
+    its own still checks, see test_map_stops_on_a_spec_with_errors). The build's own validation
+    (Pipeline.validated_spec) runs after the mapping and logs the warnings again: docs/deferred.md."""
+    from omop_agent import pipeline as pipeline_module
+    from omop_agent.design import gate
+
+    checks: list[int] = []
+    real_check = gate.check_design
+    monkeypatch.setattr(gate, "check_design", lambda *a, **k: (checks.append(1), real_check(*a, **k))[1])
+    writes: list[str] = []
+    real_write = pipeline_module.atomic_write_text
+    monkeypatch.setattr(pipeline_module, "atomic_write_text",
+                        lambda path, text: (writes.append(Path(path).name), real_write(path, text))[1])
+    logs: list[str] = []
+    report = Pipeline(load_config(designed), log=logs.append).run_all()
+    assert report.passed
+    assert len(checks) == 1 and writes.count("design_issues.json") == 1
+    # the design and mapping stages: up to the mapping's last line, before the build validates again
+    upto_map = logs[:next(i for i, m in enumerate(logs) if "source_to_concept_map" in m and m.startswith("  wrote")) + 1]
+    assert any(m.startswith("▶ vocab_map") for m in upto_map)
+    assert sum("concept_map without target_domain" in m for m in upto_map) == 1, upto_map
