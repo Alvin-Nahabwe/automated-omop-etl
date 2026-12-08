@@ -277,7 +277,8 @@ update that changes it, or after setting `LLAMA_CPP_IMAGE`, recreate it:
 docker compose --profile llm up -d llm
 ```
 
-The bundle runs llama.cpp release b13043, pinned by digest. To move to a newer release, read the
+The bundle runs llama.cpp release b13043, pinned by digest. Releases are listed at
+https://github.com/ggml-org/llama.cpp/releases (tags `b<number>`). To move to a newer one, read the
 digest of its `server-b<release>` tag from the `Digest:` line of:
 
 ```bash

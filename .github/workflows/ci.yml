@@ -60,8 +60,9 @@ jobs:
           sed -i "s/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=$(openssl rand -hex 16)/; s/^OMOP_DB_PASSWORD=$/OMOP_DB_PASSWORD=$(openssl rand -hex 16)/" .env
           mkdir -p projects data athena source
           sudo chown 10001:10001 projects data athena
-      - name: The model server profile renders
-        run: docker compose --profile llm config -q
+      - name: The pinned model server image exists
+        # renders the llm profile and resolves its image reference (manifest only, no pull)
+        run: docker buildx imagetools inspect "$(docker compose --profile llm config --images | grep llama.cpp)"
       - name: Build and start
         run: docker compose up -d --build --wait
       - name: Offline demo inside the bundle
