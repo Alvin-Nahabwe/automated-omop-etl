@@ -409,6 +409,33 @@ def test_a_passed_run_says_what_failed_without_failing_it(site, monkeypatch):
             "concept's domain") in job.message
 
 
+def test_a_run_stopped_by_a_lock_wait_says_so(site, monkeypatch):
+    """N1 R1: a lock_timeout from the role or the server ends the run with the server's hint, not
+    with the exception's class name."""
+    from datetime import datetime, timezone
+
+    import psycopg
+
+    from omop_agent.pipeline import Pipeline
+    from omop_agent.web import projects, worker
+    from omop_agent.web.jobs import Job
+
+    _, ws, *_ = site
+    cfg_path = ws.root.parent / "omop_agent.yaml"
+
+    def wait(self, **kw):
+        raise psycopg.errors.LockNotAvailable("canceling statement due to lock timeout")
+
+    monkeypatch.setattr(Pipeline, "run_all", wait)
+    monkeypatch.setattr(projects, "schema_conflicts_for", lambda *a: [])
+    store = JobStore(ws)
+    job = Job(id="20261208T064045-700b39", kind="continue", by="olive", config_path=str(cfg_path),
+              created_at=datetime.now(timezone.utc))
+    worker._run(job, load_config(cfg_path), ws, store)
+    assert job.status == "failed" and "lock_timeout" in job.message, job.message
+    assert "not a problem of the ETL spec" in job.message and not job.message.startswith("LockNotAvailable")
+
+
 def test_report_is_served_with_a_strict_policy(site):
     client, ws, *_ = site
     login(client, "vera")

@@ -28,9 +28,11 @@ ConfigOpt = typer.Option(Path("omop_agent.yaml"), "--config", "-c", help="Projec
 @contextmanager
 def _exclusive(p):
     """Hold the project's run lock (shared with the web app) while a stage changes the workspace."""
-    from .runlock import RunInProgress, run_lock
+    import psycopg
 
+    from .etl.runner import _server_hint
     from .pipeline import PipelineStopped
+    from .runlock import RunInProgress, run_lock
 
     stack = ExitStack()
     try:
@@ -46,6 +48,10 @@ def _exclusive(p):
             console.print(f"[yellow]{e}[/]")
             p.close()
             raise typer.Exit(2)
+        except psycopg.errors.LockNotAvailable as e:  # a lock_timeout of the role or the server (design/validate.py)
+            console.print(f"[red]{escape(_server_hint(e))}[/]", highlight=False)
+            p.close()
+            raise typer.Exit(1)
 
 
 def _pipeline(config: Path, mode: str = "stage"):

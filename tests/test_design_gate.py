@@ -673,3 +673,23 @@ def test_a_run_checks_the_design_once(designed, monkeypatch):
     upto_map = logs[:next(i for i, m in enumerate(logs) if "source_to_concept_map" in m and m.startswith("  wrote")) + 1]
     assert any(m.startswith("▶ vocab_map") for m in upto_map)
     assert sum("concept_map without target_domain" in m for m in upto_map) == 1, upto_map
+
+
+@pytest.mark.postgres
+def test_a_lock_wait_outside_the_gate_is_reported_without_a_traceback(designed, monkeypatch):
+    """N1 R1: a lock_timeout set for the role or the server (not by the gate) makes the build's own
+    validation stop at a lock wait; the command says it is not a spec problem and exits 1."""
+    from omop_agent.db import Schemas
+
+    schemas = Schemas.from_config(load_config(designed).target)
+    holder = connect(DB_URL)  # type: ignore[arg-type]
+    execute(holder, f"LOCK TABLE {schemas.src}.lab_results IN ACCESS EXCLUSIVE MODE")
+    monkeypatch.setenv("PGOPTIONS", "-c lock_timeout=500")  # as ALTER ROLE ... SET lock_timeout would
+    try:
+        r = CliRunner().invoke(app, ["build", "-c", str(designed)])
+    finally:
+        holder.rollback()
+        holder.close()
+    assert r.exit_code == 1, (r.output, r.exception)
+    assert isinstance(r.exception, SystemExit) and "Traceback" not in r.output
+    assert "lock_timeout" in r.output and "not a problem of the ETL spec" in r.output

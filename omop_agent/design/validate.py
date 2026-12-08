@@ -141,8 +141,10 @@ UNCHECKED_PREFIXES = (EXPLAIN_UNAVAILABLE, CONCEPTS_UNCHECKED, VOCABULARIES_UNCH
 
 def _stop_on_lock_wait(e: psycopg.Error) -> None:
     """Re-raise a lock wait that timed out: it says nothing about the spec, and every later
-    statement would wait as long again. Only a caller that set ``lock_timeout`` sees one (the
-    design gate, design/gate.py); it ends the whole check there."""
+    statement would wait as long again. The design gate sets ``lock_timeout`` itself and reports
+    the wait as one "busy" problem (design/gate.py); every other caller sees one only when the
+    role or the server sets ``lock_timeout``, and the command line and the web worker report it
+    with the server's hint (cli.py ``_exclusive``, web/worker.py)."""
     if isinstance(e, psycopg.errors.LockNotAvailable):
         raise e
 
