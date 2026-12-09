@@ -199,30 +199,33 @@ def _identifier_test(profile: SourceProfile | None, privacy: PrivacyConfig | Non
 
 def _db_reads_pii(
     conn: psycopg.Connection, schemas: Schemas, tm: TableMapping, expr: str,
-    profile: SourceProfile | None, privacy: PrivacyConfig | None,
+    profile: SourceProfile | None, privacy: PrivacyConfig | None, cfg: ProjectConfig | None = None,
 ) -> str | None:
     """What makes ``expr`` unfit to read for the LLM, as the database records the columns it
     reads (``pii_reads``), or None. A read that cannot be checked is unfit."""
     try:
-        refs = identifier_reads(conn, schemas, tm, [expr], _identifier_test(profile, privacy))
+        refs = identifier_reads(conn, schemas, tm, [expr], _identifier_test(profile, privacy), cfg)
     except IdentifierCheckError as e:
         return f"could not be checked for direct identifiers ({e})"
     return f"reads {', '.join(refs)}" if refs else None
 
 
-def _db_pii_fields(
-    conn: psycopg.Connection, schemas: Schemas, spec: ETLSpec, profile: SourceProfile | None,
-    privacy: PrivacyConfig | None, skip: dict[tuple[int, int], str],
+def _skipped_fields(
+    spec: ETLSpec, profile: SourceProfile | None, privacy: PrivacyConfig | None,
+    conn: psycopg.Connection | None = None, schemas: Schemas | None = None, cfg: ProjectConfig | None = None,
 ) -> dict[tuple[int, int], str]:
-    """The ``concept_map`` fields that :func:`_pii_fields` lets through and the database finds
-    reading a direct identifier (or cannot check), described as there."""
-    out: dict[tuple[int, int], str] = {}
-    for i, tm in enumerate(spec.table_mappings):
-        for j, fm in enumerate(tm.fields):
-            if fm.kind == "concept_map" and (fm.expression or "").strip() and (i, j) not in skip:
-                if why := _db_reads_pii(conn, schemas, tm, fm.expression or "", profile, privacy):
-                    out[(i, j)] = f"{tm.target_table}.{fm.target_field} {why}"
-    return out
+    """(mapping index, field index) -> why, in spec order, of the ``concept_map`` fields whose
+    values are never read for mapping: those whose SQL names a direct identifier
+    (:func:`_pii_fields`) and, with ``conn`` and ``schemas``, those the database finds reading
+    one, or cannot check."""
+    skip = _pii_fields(spec, profile, privacy)
+    if conn is not None and schemas is not None:
+        for i, tm in enumerate(spec.table_mappings):
+            for j, fm in enumerate(tm.fields):
+                if fm.kind == "concept_map" and (fm.expression or "").strip() and (i, j) not in skip:
+                    if why := _db_reads_pii(conn, schemas, tm, fm.expression or "", profile, privacy, cfg):
+                        skip[(i, j)] = f"{tm.target_table}.{fm.target_field} {why}"
+    return dict(sorted(skip.items()))
 
 
 UNIT_CONTEXT_FIELDS = {"measurement_concept_id", "observation_concept_id"}
@@ -252,7 +255,7 @@ def _units_by_code(
     if unit is None:
         return {}
     if _field_pii(tm, unit, profile, privacy or PrivacyConfig()) or _db_reads_pii(
-            conn, schemas, tm, unit.expression or "", profile, privacy):
+            conn, schemas, tm, unit.expression or "", profile, privacy, cfg):
         return {}
     k = (privacy or PrivacyConfig()).min_cell_count
     sql = (
@@ -274,7 +277,7 @@ def _units_by_code(
 
 def pii_concept_fields(
     spec: ETLSpec, profile: SourceProfile | None = None, privacy: PrivacyConfig | None = None,
-    conn: psycopg.Connection | None = None, schemas: Schemas | None = None,
+    conn: psycopg.Connection | None = None, schemas: Schemas | None = None, cfg: ProjectConfig | None = None,
 ) -> list[str]:
     """``concept_map`` fields that :func:`collect_terms` skips because they read a direct identifier.
 
@@ -284,18 +287,18 @@ def pii_concept_fields(
     list also has the fields the database finds reading one, or cannot check, as
     :func:`collect_terms` does; without them, only what the SQL text shows.
     """
-    skip = _pii_fields(spec, profile, privacy)
-    if conn is not None and schemas is not None:
-        skip.update(_db_pii_fields(conn, schemas, spec, profile, privacy, skip))
-    return [skip[k] for k in sorted(skip)]
+    return list(_skipped_fields(spec, profile, privacy, conn, schemas, cfg).values())
 
 
 def source_vocabulary_domains(
-    spec: ETLSpec, profile: SourceProfile | None = None, privacy: PrivacyConfig | None = None
+    spec: ETLSpec, profile: SourceProfile | None = None, privacy: PrivacyConfig | None = None,
+    conn: psycopg.Connection | None = None, schemas: Schemas | None = None, cfg: ProjectConfig | None = None,
 ) -> dict[str, VocabularyDomains]:
     """Per source vocabulary of the ``concept_map`` fields that :func:`collect_terms` reads, the
-    target domain and the domains its targets may belong to (``etl.routing.vocabulary_domains``)."""
-    return vocabulary_domains(spec, skip=set(_pii_fields(spec, profile, privacy)))
+    target domain and the domains its targets may belong to (``etl.routing.vocabulary_domains``).
+    With ``conn`` and ``schemas`` it leaves out the fields the database finds reading a direct
+    identifier, as :func:`collect_terms` does; without them, only those whose SQL names one."""
+    return vocabulary_domains(spec, skip=set(_skipped_fields(spec, profile, privacy, conn, schemas, cfg)))
 
 
 def collect_terms(
@@ -327,8 +330,7 @@ def collect_terms(
     those whose read of the source repeats another one. When those fields expect concepts of
     different domains the audit records ``vocab_domain_conflict``.
     """
-    skip = _pii_fields(spec, profile, privacy)
-    skip = dict(sorted({**skip, **_db_pii_fields(conn, schemas, spec, profile, privacy, skip)}.items()))
+    skip = _skipped_fields(spec, profile, privacy, conn, schemas, cfg)
     if skip and ws is not None:
         ws.audit("vocab_pii_fields_skipped", fields=list(skip.values()))
     domains = vocabulary_domains(spec, skip=set(skip))

@@ -19,7 +19,9 @@ from collections.abc import Callable, Sequence
 import psycopg
 from psycopg.rows import tuple_row
 
-from .db import Schemas, execute, short_error
+from .config import ProjectConfig
+from .db import Schemas, execute, rollback_only, short_error
+from .etl.session import apply_session
 from .models import TableMapping
 from .vocab.evaluate import paren, source_from_sql
 
@@ -38,7 +40,8 @@ def _create_view(conn: psycopg.Connection, name: str, select: str) -> int:
         cur.execute(f"CREATE TEMP VIEW {name} AS {select}", prepare=True)  # type: ignore[arg-type]
         cur.execute("SELECT %s::regclass::oid", [f"pg_temp.{name}"])
         row = cur.fetchone()
-    assert row is not None
+    if row is None:
+        raise IdentifierCheckError("the view made for the check was not found")
     return int(row[0])
 
 
@@ -63,14 +66,15 @@ def _check_canary(conn: psycopg.Connection, tag: str) -> None:
 
 def source_reads(
     conn: psycopg.Connection, schemas: Schemas, tm: TableMapping, expressions: Sequence[str],
-    timeout_ms: int = TIMEOUT_MS,
-) -> set[tuple[str, str]]:
-    """``(table, column)`` of the staging schema that ``expressions`` read, evaluated over the rows
-    of ``tm``'s source and joins (join conditions and filter left out: they select rows, and the
-    expressions are what is checked). A whole row of a staging table counts as a read of every
-    column it has. Raises :class:`IdentifierCheckError` when the expressions do not compile, when
-    a whole row is read that belongs to no table (a subquery's or a CTE's row), or when the stored
-    query cannot be read."""
+    cfg: ProjectConfig | None = None, timeout_ms: int = TIMEOUT_MS,
+) -> set[tuple[str, str, str]]:
+    """``(schema, table, column)`` that ``expressions`` read in the staging schema and the ETL
+    schema, evaluated over the rows of ``tm``'s source and joins (join conditions and filter left
+    out: they select rows, and the expressions are what is checked), with the SQL read under the
+    build's session settings (``cfg``). A whole row of a table counts as a read of every column it
+    has. Raises :class:`IdentifierCheckError` when the expressions do not compile, when a whole row
+    is read that belongs to no table (a subquery's or a CTE's row), or when the stored query cannot
+    be read."""
     exprs = [e for e in expressions if e and e.strip()]
     if not exprs:
         return set()
@@ -78,44 +82,60 @@ def source_reads(
     select = "SELECT " + ",\n".join(f"{paren(e)} AS c{n}" for n, e in enumerate(exprs))
     select = schemas.render(f"{select}\n{source_from_sql(rows)}")
     tag = uuid.uuid4().hex[:12]
+    # schemas by their exact names (a ::regnamespace cast would fold a mixed-case name)
+    checked = "(SELECT oid FROM pg_namespace WHERE nspname = ANY(%s))"
+    names = [schemas.src, schemas.etl]
     try:
-        with conn.transaction(force_rollback=True):
-            execute(conn, f"SET LOCAL statement_timeout = {int(timeout_ms)}")
+        with rollback_only(conn, timeout_ms):
+            apply_session(conn, cfg)  # the SQL is read as the build reads it
             _check_canary(conn, tag)
             view = _create_view(conn, f"omop_agent_reads_{tag}", select)
             with conn.cursor(row_factory=tuple_row) as cur:
                 cur.execute(
-                    """SELECT DISTINCT c.relname, a.attname FROM pg_depend d
+                    f"""SELECT DISTINCT n.nspname, c.relname, a.attname FROM pg_depend d
                        JOIN pg_rewrite r ON r.oid = d.objid AND d.classid = 'pg_rewrite'::regclass
                        JOIN pg_class c ON c.oid = d.refobjid AND d.refclassid = 'pg_class'::regclass
+                       JOIN pg_namespace n ON n.oid = c.relnamespace
                        JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = d.refobjsubid
-                       WHERE r.ev_class = %s AND d.refobjsubid > 0 AND c.relnamespace = %s::regnamespace""",
-                    [view, schemas.src],
+                       WHERE r.ev_class = %s AND d.refobjsubid > 0 AND c.relnamespace IN {checked}""",
+                    [view, names],
                 )
-                reads = {(t.lower(), col.lower()) for t, col in cur.fetchall()}
+                reads = {(n, t.lower(), col.lower()) for n, t, col in cur.fetchall()}
                 types = _whole_row_types(conn, view)
                 if types:
                     cur.execute(
-                        """SELECT c.reltype, c.relnamespace = %s::regnamespace, c.relname, a.attname
-                           FROM pg_class c LEFT JOIN pg_attribute a
-                             ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                        f"""SELECT c.reltype, n.nspname, c.relnamespace IN {checked}, c.relname, a.attname
+                           FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                           LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
                            WHERE c.reltype = ANY(%s)""",
-                        [schemas.src, list(types)],
+                        [names, list(types)],
                     )
                     found = cur.fetchall()
                     if types - {int(r[0]) for r in found}:
                         raise IdentifierCheckError(
                             "it reads a whole row of a subquery or CTE as a value; name the columns instead")
-                    reads |= {(t.lower(), col.lower()) for _, staged, t, col in found if staged and col}
+                    reads |= {(n, t.lower(), col.lower()) for _, n, ours, t, col in found if ours and col}
     except psycopg.Error as e:
         raise IdentifierCheckError(short_error(e)) from e
     return reads
 
 
+# The id maps keep a copy of every source key, and a key may read an identifier (cdm/ddl.py).
+KEY_COPIES = {(t, c) for t in ("person_map", "visit_map", "person_map_retired", "visit_map_retired")
+              for c in ("source_value", "person_source_value")}
+
+
 def identifier_reads(
     conn: psycopg.Connection, schemas: Schemas, tm: TableMapping, expressions: Sequence[str],
-    is_identifier: Callable[[str, str], bool],
+    is_identifier: Callable[[str, str], bool], cfg: ProjectConfig | None = None,
 ) -> list[str]:
-    """``table.column`` of the direct identifiers (``is_identifier(table, column)``) that
-    ``expressions`` read, sorted (see :func:`source_reads`)."""
-    return sorted(f"{t}.{c}" for t, c in source_reads(conn, schemas, tm, expressions) if is_identifier(t, c))
+    """The direct identifiers that ``expressions`` read, sorted: ``table.column`` of the staging
+    columns that ``is_identifier(table, column)`` flags, and ``schema.table.column`` of the copies
+    of source keys in the id maps (see :func:`source_reads`)."""
+    out = set()
+    for schema, table, column in source_reads(conn, schemas, tm, expressions, cfg):
+        if schema == schemas.src and is_identifier(table, column):
+            out.add(f"{table}.{column}")
+        elif schema == schemas.etl and (table, column) in KEY_COPIES:
+            out.add(f"{schema}.{table}.{column}")
+    return sorted(out)

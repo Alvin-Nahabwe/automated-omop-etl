@@ -162,7 +162,10 @@ expressions in a temporary view over the mapping's tables, with the join conditi
 left out, and reads the view's dependencies (`pg_depend`): PostgreSQL records each column the
 stored query reads, however it was spelled. A read of a whole row is recorded there only for some
 queries, so whole-row references are read from the stored query itself (`pg_rewrite`), and a
-whole row of a table counts as a read of every column it has. The view is created as one prepared
+whole row of a table counts as a read of every column it has. Reads are counted in the staging
+schema and in the ETL schema, where the id maps keep a copy of every source key: since a key may
+read an identifier, a loaded value may not read those copies. The SQL is read under the build's
+session settings (`etl/session.py`), so a server default cannot change how it is lexed. The view is created as one prepared
 statement inside a transaction that is always rolled back: nothing is executed or kept, and no
 record is read. The check fails closed: when the view cannot be created, when a whole row of a
 subquery or CTE is read as a value, or when a canary (a known whole-row read, checked on every

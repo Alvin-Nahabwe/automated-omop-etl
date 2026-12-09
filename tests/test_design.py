@@ -640,6 +640,63 @@ def test_identifier_reads_are_found_by_the_database(staged, expression, read):
     assert has(validate_table_mapping(tm, spec, demo_profile(), conn, schemas), "person", None, read[0]), read
 
 
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("expression", [
+    "(SELECT MIN(m.source_value) FROM {etl}.person_map m)",
+    "(SELECT MIN(m.person_source_value) FROM {etl}.visit_map m)",
+    "(SELECT MIN(left(m::text, 200)) FROM {etl}.person_map_retired m)",
+])
+def test_copies_of_source_keys_are_identifier_reads(staged, expression):
+    """A key may read an identifier, and the id maps keep a copy of each key: a loaded value may
+    not read those copies."""
+    conn, schemas, _ = staged
+    spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
+    issues = validate_spec(spec, demo_profile(), conn, schemas)
+    assert has(issues, "person", None, "loads direct identifier column(s)"), issues
+    assert has(issues, "person", None, "_map"), issues
+
+
+@pytest.mark.postgres
+def test_identifier_check_reads_a_mixed_case_staging_schema(staged):
+    """The staging schema is found by its exact name: with a lower-case schema of the same name
+    beside it, the reads of the mixed-case one are still seen."""
+    import dataclasses
+
+    from omop_agent.pii_reads import identifier_reads
+
+    conn, schemas, _ = staged
+    mixed = schemas.src[:-3] + "Src"
+    execute(conn, f'CREATE SCHEMA "{mixed}"; CREATE TABLE "{mixed}".individuals AS '
+                  f"SELECT * FROM {schemas.src}.individuals LIMIT 0")
+    conn.commit()
+    try:
+        tm = load_ref().mapping_for("person")
+        mixed_schemas = dataclasses.replace(schemas, src=mixed)
+        assert identifier_reads(conn, mixed_schemas, tm, ["i.first_name"], lambda t, c: c in PII) == [
+            "individuals.first_name"]
+        assert identifier_reads(conn, mixed_schemas, tm, ["left(i::text, 200)"], lambda t, c: c in PII) == [
+            "individuals.first_name", "individuals.last_name", "individuals.phone"]
+    finally:
+        execute(conn, f'DROP SCHEMA "{mixed}" CASCADE')
+        conn.commit()
+
+
+@pytest.mark.postgres
+def test_identifier_check_reads_sql_as_the_build_does(staged):
+    """The check lexes the SQL under the build's session settings, whatever the server's are."""
+    conn, schemas, _ = staged
+    spec = set_field(load_ref(), "person", "person_source_value", kind="expression",
+                     expression="'\\' || left(i::text, 200) || ' -- '")
+    execute(conn, "SET standard_conforming_strings = off")
+    conn.commit()
+    try:
+        issues = validate_spec(spec, demo_profile(), conn, schemas)
+    finally:
+        execute(conn, "SET standard_conforming_strings = on")
+        conn.commit()
+    assert has(issues, "person", None, "individuals.first_name, individuals.last_name, individuals.phone"), issues
+
 @pytest.mark.postgres
 @pytest.mark.parametrize("expression", [
     "i.village",

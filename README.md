@@ -396,7 +396,10 @@ its values read (...)`; the reason in brackets says what to change (for example,
 subquery used as a value). The check creates a temporary view in a transaction that is rolled back,
 so the database role in `target.url` needs the right to create temporary objects, which PostgreSQL
 grants to every role unless a site has revoked it. The mapper may now skip `concept_map` fields it
-read before; they are listed in the log and in the `vocab_pii_fields_skipped` audit event.
+read before; they are listed in the log and in the `vocab_pii_fields_skipped` audit event. The
+review files and mapping decisions that earlier runs wrote (`work/mappings/`, with
+`decisions.json`) are not rewritten: if a field is now skipped, check those files for values it
+read and remove them.
 
 **The Claude provider is removed.** omop-agent now runs only on a model you host
 (`llm.provider: openai_compatible`), on recorded answers (`replay`) or with no model (`none`). A

@@ -381,7 +381,7 @@ def loaded_expressions(tm: TableMapping) -> list[str]:
 
 def _pii_loaded_db(
     tables: list[TableMapping], profile: SourceProfile | None, privacy: PrivacyConfig | None,
-    conn: psycopg.Connection, schemas: Schemas, prior: list[SpecIssue],
+    conn: psycopg.Connection, schemas: Schemas, prior: list[SpecIssue], cfg: ProjectConfig | None = None,
 ) -> list[SpecIssue]:
     """Direct-identifier columns that the mappings load into the CDM, as the database records
     what their values read (``pii_reads``): it also finds the reads that ``_pii_loaded`` cannot
@@ -397,7 +397,7 @@ def _pii_loaded_db(
             continue
         try:
             read = identifier_reads(conn, schemas, tm, loaded_expressions(tm),
-                                    lambda table, column: column in pii.get(table, set()))
+                                    lambda table, column: column in pii.get(table, set()), cfg)
         except IdentifierCheckError as e:
             _stop_on_lock_wait(e.__cause__)
             out.append(SpecIssue(severity="error", target_table=tm.target_table, message=(
@@ -1339,7 +1339,7 @@ def validate_table_mapping(
         issues += _db_concepts(tm, conn, schemas)
         if not any(i.severity == "error" for i in issues):
             issues += _explain_all(spec, [tm], [], conn, schemas, keys=False, cfg=cfg)
-            issues += _pii_loaded_db([tm], profile, privacy, conn, schemas, issues)
+            issues += _pii_loaded_db([tm], profile, privacy, conn, schemas, issues, cfg)
     return issues
 
 
@@ -1376,5 +1376,5 @@ def validate_spec(
             c for c in spec.custom_sql if load_cdm_spec().has_table(c.target_table) and not _custom_sql_problems(c)
         ]
         issues += _explain_all(spec, clean, customs, conn, schemas, cfg=cfg)
-        issues += _pii_loaded_db(clean, profile, privacy, conn, schemas, issues)
+        issues += _pii_loaded_db(clean, profile, privacy, conn, schemas, issues, cfg)
     return issues

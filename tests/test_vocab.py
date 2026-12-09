@@ -38,6 +38,7 @@ from omop_agent.vocab.mapper import (
     normalize,
     pii_concept_fields,
     search_candidates,
+    source_vocabulary_domains,
     text_score,
     write_source_to_concept_map,
 )
@@ -283,6 +284,12 @@ def test_collect_terms_skips_identifier_reads_found_by_the_database(staged, tmp_
     # the pipeline logs the same list; the SQL text alone does not show this one
     assert pii_concept_fields(spec, None, cfg.privacy, conn, schemas) == skipped
     assert pii_concept_fields(spec, None, cfg.privacy) == []
+    # the domains the review is checked against leave the skipped vocabulary out too
+    assert "SRC_NAME" not in source_vocabulary_domains(spec, None, cfg.privacy, conn, schemas)
+    # the id maps' copies of source keys count as identifiers (a key may read one)
+    spec.mapping_for("person").fields[-1].expression = "(SELECT MIN(m.source_value) FROM {etl}.person_map m)"
+    assert pii_concept_fields(spec, None, cfg.privacy, conn, schemas) == [
+        f"person.race_source_concept_id reads {schemas.etl}.person_map.source_value"]
 
 @pytest.mark.postgres
 def test_collect_terms_skips_fields_that_read_identifiers(staged, tmp_path):
