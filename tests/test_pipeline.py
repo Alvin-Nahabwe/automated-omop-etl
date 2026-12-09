@@ -14,7 +14,7 @@ from omop_agent.cli import app
 from omop_agent.config import load_config
 from omop_agent.db import Schemas, connect, execute, qi, scalar
 from omop_agent.demo import create_demo_project
-from omop_agent.models import ETLSpec, RepairAction
+from omop_agent.models import ETLSpec, MappingDecision, RepairAction
 from omop_agent.pipeline import Pipeline, PipelineStopped, SpecInvalid
 
 DB_URL = os.environ.get("OMOP_AGENT_TEST_DB_URL")
@@ -366,6 +366,48 @@ def test_memory_text_reaches_the_model_only_when_on_premises_is_declared(demo_pr
         p.map_vocabulary(remap=True)
         p.close()
         assert seen[-1] is expected, on_premises
+
+
+@pytest.mark.postgres
+def test_the_memory_marks_a_projects_text_as_allowed_only_while_its_privacy_review_holds(demo_project, tmp_path):
+    """Every path that records a project's mappings (the mapping stage, applying reviewed mappings,
+    `omop-agent mapping-memory`) goes through ``remember_mappings``: it lets the project's
+    descriptions reach other projects' prompts only when its own values may reach a model and its
+    privacy review is approved and unchanged since (or not needed)."""
+    import sqlite3
+
+    from omop_agent.approvals import record_approval
+    from omop_agent.config import LLMConfig
+    from omop_agent.privacy_review import refresh
+    from omop_agent.vocab.memory import MappingMemory
+
+    cfg = load_config(demo_project)
+    Pipeline(cfg, log=lambda m: None).run_all()  # replay: profiles the source
+    memory_path = tmp_path / "memory.sqlite"
+    llm = LLMConfig(provider="openai_compatible", base_url="http://127.0.0.1:8080/v1")  # not declared on premises
+    remote = cfg.model_copy(update={"llm": llm, "mapping": cfg.mapping.model_copy(update={"memory_path": memory_path})})
+    approved = MappingDecision(
+        source_vocabulary_id="SRC_DRUG", source_code="AL", source_name="Artemether lumefantrine tabs", frequency=50,
+        target_domain="Drug", target_concept_id=2000003001, target_concept_name="c", target_domain_id="Drug",
+        equivalence="EQUAL", status="APPROVED", method="manual", reviewed_by="amina", reviewed_at="2026-11-01",
+    )
+
+    def recorded(c) -> list[int | None]:
+        p = Pipeline(c, log=lambda m: None)
+        assert p.remember_mappings([approved]) == 1
+        with sqlite3.connect(MappingMemory(memory_path).path) as conn:
+            return [r[0] for r in conn.execute("SELECT values_to_llm FROM mapping")]
+
+    assert recorded(remote) == [0]  # the privacy review was never approved
+    ws = Pipeline(remote, log=lambda m: None).ws
+    refresh(remote, ws)
+    record_approval(ws, "privacy", "rita")
+    assert recorded(remote) == [1]
+    fewer = remote.model_copy(update={"privacy": remote.privacy.model_copy(update={"max_values_per_column": 3})})
+    assert recorded(fewer) == [0]  # what the reviewer approved is no longer what is sent
+    off = remote.model_copy(update={"privacy": remote.privacy.model_copy(update={"send_values_to_llm": False})})
+    assert recorded(off) == [0]  # the project keeps its values from the model
+    assert recorded(cfg.model_copy(update={"mapping": remote.mapping})) == [1]  # replay: no review needed
 
 
 @pytest.mark.postgres

@@ -68,8 +68,8 @@ CREATE TABLE IF NOT EXISTS mapping (
 CREATE INDEX IF NOT EXISTS mapping_name_key ON mapping (name_key);
 """
 
-# Columns added after the first release: a file an earlier release made gains them when it is opened,
-# and its rows have NULL there, which counts as not allowed (their text stays out of prompts).
+# Columns added after the first release: a file an earlier release made gains them when a project next
+# records, and its rows have NULL there, which counts as not allowed (their text stays out of prompts).
 _ADDED_COLUMNS = {"frequency": "INTEGER", "values_to_llm": "INTEGER"}
 _COLUMNS = ("project", "project_name", "source_vocabulary_id", "source_code", "source_name", "name_key",
             "target_domain", "target_concept_id", "target_concept_name", "target_domain_id", "target_vocabulary_id",
@@ -144,24 +144,56 @@ class MappingMemory:
         self._keys: list[str] = []  # name_key of each row
         self._by_key: dict[str, list[int]] = {}
         self._by_prefix: dict[str, set[int]] = {}  # first 3 letters of a word -> rows (similar())
+        self.warning: str | None = None  # set when the file stays open to other accounts
 
-    def _connect(self) -> sqlite3.Connection:
-        # Reviewed descriptions and reviewer names: readable by the app's own user only. A directory
-        # made here is 0700 (an existing one is the site's to set); the file is created 0600, and
-        # one an earlier release made is tightened. SQLite gives its journal the file's mode.
+    def _tighten(self) -> None:
+        # Reviewed descriptions and reviewer names: no access for other accounts. The group the
+        # site may share the file with keeps its access.
+        try:
+            mode = os.stat(self.path).st_mode
+        except OSError:
+            return
+        if mode & 0o007:
+            try:
+                os.chmod(self.path, mode & 0o770)
+            except OSError as e:  # another account's file, or a read-only mount: reported, not fatal
+                self.warning = (f"{self.path} is open to other accounts (mode {mode & 0o777:o}) and this "
+                                f"account cannot change that ({e.strerror}): remove their access")
+
+    def _write_conn(self) -> sqlite3.Connection:
+        """A connection that may create and upgrade the file, inside an open write transaction."""
+        # A directory made here is 0700 (an existing one is the site's to set); the file is created
+        # 0600. SQLite gives its journal the file's mode.
         if not self.path.parent.is_dir():
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             self.path.parent.chmod(0o700)  # mkdir's mode is reduced by the umask
         os.close(os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600))
-        if os.stat(self.path).st_mode & 0o077:
-            os.chmod(self.path, 0o600)  # fails loudly on a file the app does not own
-        conn = sqlite3.connect(self.path, timeout=30)
+        self._tighten()
+        conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
         conn.row_factory = sqlite3.Row
-        conn.executescript(_SCHEMA)
-        have = {r[1] for r in conn.execute("PRAGMA table_info(mapping)")}
-        for name, kind in _ADDED_COLUMNS.items():
-            if name not in have:
-                conn.execute(f"ALTER TABLE mapping ADD COLUMN {name} {kind}")
+        # one write transaction for the schema, its upgrade and the change, so that processes
+        # opening a file an earlier release made at the same moment upgrade it one at a time
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for statement in _SCHEMA.split(";"):
+                if statement.strip():
+                    conn.execute(statement)
+            have = {r[1] for r in conn.execute("PRAGMA table_info(mapping)")}
+            for name, kind in _ADDED_COLUMNS.items():
+                if name not in have:
+                    conn.execute(f"ALTER TABLE mapping ADD COLUMN {name} {kind}")
+        except BaseException:
+            conn.rollback()
+            conn.close()
+            raise
+        return conn
+
+    def _read_conn(self) -> sqlite3.Connection:
+        """A read-only connection: reading never creates, upgrades or rewrites the file, so it works
+        on a file the app may read but not write."""
+        self._tighten()
+        conn = sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True, timeout=30)
+        conn.row_factory = sqlite3.Row
         return conn
 
     def record(
@@ -180,12 +212,15 @@ class MappingMemory:
             for d in decisions
             if human_approved(d) and d.frequency >= min_count
         ]
-        conn = self._connect()
+        conn = self._write_conn()
         try:
-            with conn:
-                conn.execute("DELETE FROM mapping WHERE project = ?", (project,))
-                conn.executemany(f"INSERT INTO mapping ({', '.join(_COLUMNS)}) VALUES ({', '.join('?' * len(_COLUMNS))})",
-                                 rows)
+            conn.execute("DELETE FROM mapping WHERE project = ?", (project,))
+            conn.executemany(f"INSERT INTO mapping ({', '.join(_COLUMNS)}) VALUES ({', '.join('?' * len(_COLUMNS))})",
+                             rows)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
         finally:
             conn.close()
         self._rows = None
@@ -196,8 +231,15 @@ class MappingMemory:
             if not self.path.exists():
                 self._rows = []
                 return self._rows
-            conn = self._connect()
+            conn = self._read_conn()
             try:
+                have = {r[1] for r in conn.execute("PRAGMA table_info(mapping)")}
+                # a file an earlier release made lacks the added columns until a project records
+                # again: they read as unset, which keeps its descriptions out of prompts
+                cols = ", ".join(c if c in have else f"NULL AS {c}" for c in _COLUMNS)
+                rows = conn.execute(
+                    f"SELECT {cols} FROM mapping ORDER BY project, source_vocabulary_id, source_code"
+                ) if have else []
                 self._rows = [
                     Remembered(
                         project=r["project"], project_name=r["project_name"],
@@ -207,7 +249,7 @@ class MappingMemory:
                         equivalence=r["equivalence"], reviewed_by=r["reviewed_by"], reviewed_at=r["reviewed_at"],
                         frequency=r["frequency"], values_to_llm=r["values_to_llm"] == 1,
                     )
-                    for r in conn.execute("SELECT * FROM mapping ORDER BY project, source_vocabulary_id, source_code")
+                    for r in rows
                 ]
             finally:
                 conn.close()

@@ -319,11 +319,8 @@ def test_a_remembered_description_below_this_projects_small_cell_threshold_stays
     assert "Artemether lumefantrine 20/120 tabs" in _recall_prompt(staged, mem, min_cell_count=5)
 
 
-@pytest.mark.postgres
-def test_a_description_recorded_by_an_earlier_release_stays_out_of_prompts(staged, tmp_path):
-    """Entries written before the privacy settings were stored carry none: their text is withheld
-    until their project records again; the file gains the new columns."""
-    path = tmp_path / "m.sqlite"
+def _old_format(path: Path) -> None:
+    """A memory file as a release before the privacy columns wrote it, with one entry."""
     with sqlite3.connect(path) as conn:
         conn.executescript("""CREATE TABLE mapping (project TEXT NOT NULL, project_name TEXT,
             source_vocabulary_id TEXT NOT NULL, source_code TEXT NOT NULL, source_name TEXT NOT NULL,
@@ -334,22 +331,101 @@ def test_a_description_recorded_by_an_earlier_release_stays_out_of_prompts(stage
         conn.execute("INSERT INTO mapping VALUES ('/p/old', 'old', 'SRC_DRUG', 'AL', "
                      "'Artemether lumefantrine 20/120 tabs', 'artemether lumefantrine 20 120 tabs', 'Drug', ?, "
                      "'c', 'Drug', 'RxNorm', 'EQUAL', 'amina', '2026-11-01', '2026-11-01')", (AL_TAB,))
+    conn.close()
+
+
+def _columns(path: Path) -> set[str]:
+    conn = sqlite3.connect(path)
+    try:
+        return {r[1] for r in conn.execute("PRAGMA table_info(mapping)")}
+    finally:
+        conn.close()
+
+
+@pytest.mark.postgres
+def test_a_description_recorded_by_an_earlier_release_stays_out_of_prompts(staged, tmp_path):
+    """Entries written before the privacy settings were stored carry none: their text is withheld
+    until their project records again. Reading leaves the file as it is; the next record adds the
+    new columns."""
+    path = tmp_path / "m.sqlite"
+    _old_format(path)
     mem = MappingMemory(path)
     prompt = _recall_prompt(staged, mem)
     assert f"-> {AL_TAB} | " in prompt and "Artemether lumefantrine 20/120 tabs" not in prompt
-    with sqlite3.connect(path) as conn:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(mapping)")}
-    assert {"frequency", "values_to_llm"} <= cols
+    assert not {"frequency", "values_to_llm"} & _columns(path)
+    mem.record("/p/new", "new", [decision("PCM", "Paracetamol 500mg tabs", PCM_TAB)])
+    assert {"frequency", "values_to_llm"} <= _columns(path)
+
+
+def test_reading_the_memory_never_writes_to_it(tmp_path, monkeypatch):
+    """Mapping only reads the memory, so it works on a file the app may read but not write (another
+    account's, shared through a group, or mounted read-only): it opens the file read-only, and an
+    older file's missing columns read as unset, which keeps its descriptions out of prompts."""
+    import hashlib
+    import os
+
+    path = tmp_path / "ro" / "m.sqlite"
+    path.parent.mkdir()
+    _old_format(path)
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+    path.chmod(0o444)
+    path.parent.chmod(0o550)
+
+    def no_chmod(*a, **kw):
+        raise PermissionError(1, "Operation not permitted")  # as for a file another account owns
+
+    monkeypatch.setattr(os, "chmod", no_chmod)
+    try:
+        mem = MappingMemory(path)
+        assert mem.stats() == {"mappings": 1, "projects": 1, "concepts": 1}
+        [hit] = mem.same("Artemether lumefantrine 20/120 tabs", "SRC_DRUG")
+        assert hit.target_concept_id == AL_TAB and not hit.text_allowed(0)
+        assert "open to other accounts (mode 444)" in mem.warning  # reported for the pipeline to log
+        assert MappingMemory(tmp_path / "ro" / "absent.sqlite").stats()["mappings"] == 0
+    finally:
+        monkeypatch.undo()
+        path.parent.chmod(0o750)
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before
+    assert sorted(p.name for p in path.parent.iterdir()) == ["m.sqlite"]  # no journal, nothing created
+
+
+def test_two_processes_recording_on_an_older_file_at_once_both_succeed(tmp_path):
+    """The first record on a file an earlier release made adds the new columns; two processes doing
+    that at the same moment must not fail on each other's change."""
+    import multiprocessing as mp
+
+    ctx = mp.get_context("fork")
+    failures = []
+    for i in range(20):
+        path = tmp_path / f"m{i}.sqlite"
+        _old_format(path)
+        barrier, errors = ctx.Barrier(2), ctx.Queue()
+        procs = [ctx.Process(target=_record_after, args=(path, f"/p/{n}", barrier, errors)) for n in "ab"]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(30)
+        while not errors.empty():
+            failures.append(errors.get())
+    assert failures == []
+
+
+def _record_after(path, project, barrier, errors):
+    try:
+        barrier.wait(10)
+        MappingMemory(path).record(project, project, [decision("PCM", "Paracetamol 500mg tabs", PCM_TAB)])
+    except Exception as e:  # noqa: BLE001 - reported to the parent
+        errors.put(f"{type(e).__name__}: {e}")
 
 
 def _mode(path: Path) -> int:
     return path.stat().st_mode & 0o777
 
 
-def test_the_memory_file_is_readable_by_its_owner_only(tmp_path, monkeypatch):
-    """The memory holds reviewed source descriptions and reviewer names, so the file (and its
-    journal, which SQLite gives the database file's mode) is 0600, and a directory it creates 0700,
-    whatever the umask."""
+def test_the_memory_file_is_not_readable_by_other_accounts(tmp_path, monkeypatch):
+    """The memory holds reviewed source descriptions and reviewer names, so a file it creates (and
+    its journal, which SQLite gives the database file's mode) is 0600, and a directory it creates
+    0700, whatever the umask; an existing file keeps only its owner's and group's access."""
     import os
 
     old = os.umask(0o022)
@@ -367,15 +443,19 @@ def test_the_memory_file_is_readable_by_its_owner_only(tmp_path, monkeypatch):
         conn.rollback()
         conn.close()
 
-        # a file an earlier release made 0644 is tightened when it is next opened; an existing
-        # directory's mode is the site's, and is left as it is
+        # a file an earlier release made 0644 loses its other-user bits when it is next written or
+        # read; a group the site shares it with keeps its access; an existing directory's mode is the
+        # site's, and is left as it is
         shared = tmp_path / "shared"
         shared.mkdir(mode=0o755)
         old_file = shared / "memory.sqlite"
         sqlite3.connect(old_file).close()
         old_file.chmod(0o644)
         MappingMemory(old_file).stats()
-        assert _mode(old_file) == 0o600
+        assert _mode(old_file) == 0o640
+        old_file.chmod(0o666)
+        MappingMemory(old_file).record("/p/one", "one", [decision("AL", "AL 20/120 tabs", AL_TAB)])
+        assert _mode(old_file) == 0o660
         assert _mode(shared) == 0o755
     finally:
         os.umask(old)

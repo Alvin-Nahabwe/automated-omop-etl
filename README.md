@@ -419,14 +419,22 @@ still lock every other browser for 15 minutes. A browser keeps this across sign-
 account's password changes. Changing the web app's secret key makes every browser a new one
 again.
 
-**The mapping memory records each project's privacy settings.** The first run of the new version
-adds two columns to the memory file (`mapping.memory_path`) and makes it readable by its owner
-only (0600; a folder it creates is 0700). A remembered term's description now goes into another
+**The mapping memory records each project's privacy settings.** The first time a project of the
+new version records its mappings, it adds two columns to the memory file (`mapping.memory_path`).
+A file the new version creates is readable by its owner only (0600; a folder it creates is 0700);
+an existing file loses other accounts' access when it is next opened, and keeps its owner's and
+group's, so a file a site shares through a group still works. Mapping only reads the file, and
+works on one it may read but not write. A file left open to other accounts that this account
+cannot change is reported in the run's log. A remembered term's description now goes into another
 project's prompts only if the project that recorded it lets its values reach a model
-(`privacy.send_values_to_llm`, and a `provider` other than `none`) and the term was seen at least
-as often as the receiving project's `privacy.min_cell_count`. Entries written by an earlier version
-carry neither, so their descriptions stay out of prompts until their project records its mappings
-again (`omop-agent mapping-memory`, or its next mapping stage); their concepts are still offered.
+(`privacy.send_values_to_llm`, and a `provider` other than `none`) under a privacy review that was
+approved for what it sends now (or is not needed), and the term was seen at least as often as the
+receiving project's `privacy.min_cell_count`. The setting is the one in force when the project last
+recorded: after turning `send_values_to_llm` off, run `omop-agent mapping-memory` for the project
+to withdraw its descriptions at once. Descriptions already sent in other projects' prompts stay in
+those projects' `work/llm_calls/`. Entries written by an earlier version carry neither setting, so
+their descriptions stay out of prompts until their project records its mappings again
+(`omop-agent mapping-memory`, or its next mapping stage); their concepts are still offered.
 An explanation of a mapping reused from another project names that project, no longer its
 reviewer. An earlier version of omop-agent can still read the file, but can no longer record in it
 (its `mapping memory ... not updated` message is logged and the run goes on).
