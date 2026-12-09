@@ -888,7 +888,8 @@ def test_privacy_review_page(site):
     login(client, "rita")
     assert "Not needed" in client.get("/p/demo/privacy").text  # this project's provider is none
     cfg_path = ws.root.parent / "omop_agent.yaml"
-    cfg_path.write_text(cfg_path.read_text().replace("llm: {provider: none}", "llm: {provider: anthropic}"))
+    cfg_path.write_text(cfg_path.read_text().replace(
+        "llm: {provider: none}", "llm: {provider: openai_compatible, base_url: 'https://llm.example.org/v1', on_premises: false}"))
     ws.save_json(ws.profile_json, SourceProfile(source_type="csv", generated_at=utcnow(), min_cell_count=5, tables=[
         TableProfile(name="va", n_rows=100, columns=[
             ColumnProfile(name="deceased_name", inferred_type="string", n_rows=100, n_null=0, n_distinct=80,
@@ -907,16 +908,17 @@ def test_privacy_review_page(site):
     client.cookies.clear()
     login(client, "vera")
     assert "Approve the privacy review" not in client.get("/p/demo/privacy").text
-    assert "on_premises" not in page  # Claude: nothing to declare
+    assert "on_premises" not in page  # declared off premises: nothing to declare
+    assert "https://llm.example.org" in page  # where the data goes
     # a local model server not declared on premises: the review applies, and the page says how to declare
     text = cfg_path.read_text()
-    cfg_path.write_text(text.replace("llm: {provider: anthropic}",
+    cfg_path.write_text(text.replace("llm: {provider: openai_compatible, base_url: 'https://llm.example.org/v1', on_premises: false}",
                                      "llm: {provider: openai_compatible, base_url: 'http://llm:8080/v1'}"))
     page = client.get("/p/demo/privacy").text
     assert "on_premises: true" in page and "deceased_name" in page
     assert "http://llm:8080" in page  # where the data goes
     cfg_path.write_text(text.replace(
-        "llm: {provider: anthropic}",
+        "llm: {provider: openai_compatible, base_url: 'https://llm.example.org/v1', on_premises: false}",
         "llm: {provider: openai_compatible, base_url: 'http://llm:8080/v1', on_premises: true}"))
     page = client.get("/p/demo/privacy").text
     assert "Not needed" in page and "declared on premises" in page

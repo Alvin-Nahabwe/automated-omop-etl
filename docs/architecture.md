@@ -3,7 +3,8 @@
 `omop-agent` automates the OHDSI ETL pipeline that data teams (for example at APHRC) run by
 hand with White Rabbit, Rabbit-in-a-Hat, Athena, Usagi, SQL/R, Achilles and the Data Quality
 Dashboard. The same stages remain, but each is either automated deterministically or drafted
-by an LLM (a self-hosted open-weight model by default, or Claude) and checked by code. A human can review and edit every hand-off between stages.
+by an LLM (an open-weight model the site hosts itself) and checked by code. A human can review
+and edit every hand-off between stages.
 
 ```mermaid
 flowchart LR
@@ -53,6 +54,20 @@ flowchart LR
 5. **Everything is audited.** `work/audit.jsonl` records stage transitions, LLM calls (with
    token usage), each review gate and its outcome, SQL errors and each repair made to the
    spec.
+6. **The model runs where the data is.** The only live provider is `openai_compatible`, a
+   model server the site runs (llama.cpp, Ollama, vLLM); `replay` and `none` run without a
+   model. The hosted Claude provider (`llm.provider: anthropic`, the `anthropic` SDK, the
+   `llm.effort` and `llm.use_fallbacks` settings and the `ANTHROPIC_API_KEY` variable) was
+   removed on 2026-12-09 at the owner's request: the product targets institutions that keep
+   health data on their own servers, and a second, hosted provider kept a second code path, a
+   second set of privacy rules and an outbound host in every install for a use the product no
+   longer supports. A configuration that still names it, or either of its settings, is
+   refused when it is loaded (`LLMConfig._removed_provider`, `omop_agent/config.py`) with a
+   message naming the change, instead of being quietly read as the default provider: a site
+   that relied on Claude must choose and declare its own server, and its project is then
+   gated like any self-hosted project (the privacy review until `llm.on_premises: true`). An
+   `openai_compatible` server may still be remote (a tunnel, a gateway, a hosted API with the
+   same interface), which is why the privacy gate stays and the declaration is the operator's.
 
 ## Stages and modules
 
@@ -153,8 +168,7 @@ rerun drafted the plan and every table again. Two mechanisms, both provider-neut
   `timeout_seconds` + `http_retries` × 90 s. Once a call found the server unreachable through all
   its retries, later calls on the same client make one attempt each, with no wait, until the server
   answers (`llm_server_down` in the audit), so the stages that carry on without the model (mapping
-  batches, annotation, repair) do not each wait out the backoff. With `anthropic` the setting is the
-  SDK's `max_retries` and the SDK's own rules apply (its default is 2; this sets 3). Schema-validation
+  batches, annotation, repair) do not each wait out the backoff. Schema-validation
   failures keep their own loop (`structured_retries`). The retry is in `_post`, so it also covers
   the repair agent's turns and `omop-agent llm-check`. A server that stays unreachable through the
   retries during a revision call stops the design (the rerun resumes) instead of saving the mapping
@@ -779,7 +793,7 @@ threshold, so both retrievals run, and the first one adds about a tenth to their
 The pipeline stops three times for people:
 
 * **privacy**: before the first call to a model not declared to run on your infrastructure
-  (`llm.provider: anthropic`, or `openai_compatible` without `llm.on_premises: true`). The
+  (`openai_compatible` without `llm.on_premises: true`). The
   reviewer sees the withheld columns and the profile text exactly as it will be sent. The
   digest covers that text, the privacy settings and the LLM provider and model, so a new source
   extract or a change to one of those needs a new approval. The review also shows the destination
@@ -825,9 +839,8 @@ tunnel, a gateway or VPN, or an Ollama `:cloud` model served through the local A
 address now feeds only `on_premises_warnings`, which is advisory. It flags a declared server
 whose host is public or whose model name ends in `:cloud`/`-cloud`, and names the host only,
 never the URL with its credentials. Nor does a log line: httpx logs each request at INFO with the
-full URL, so `llm/base.py` sets the `httpx` logger (the `openai_compatible` client, and the
-Anthropic SDK before 2.x) and the `httpx2` logger (the Anthropic SDK 2.x) to WARNING whatever the
-root logger's level; a person tracing requests sets them back after import. `init` writes the line commented out, so a new project
+full URL, so `llm/base.py` sets the `httpx` logger (the `openai_compatible` client) to WARNING
+whatever the root logger's level; a person tracing requests sets them back after import. `init` writes the line commented out, so a new project
 gates until someone declares it. The demo does not declare it either: its data is synthetic and
 it runs with gates skipped, so the only effect is that it does not send other projects'
 remembered text. This is a behaviour change for existing sites (README, "Upgrading"). The

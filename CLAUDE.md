@@ -68,8 +68,8 @@ with `pkill -f "omop-agent serve"`.
 **The Docker bundle and the R image:** the steps of the `docker` and `docker-r` jobs in
 `.github/workflows/ci.yml`. Not run.
 
-A run against Claude live (`--provider anthropic`) needs an API key and is not part of routine
-verification.
+A run against a live model (`--provider openai_compatible`) needs a running model server and is
+not part of routine verification.
 
 ## Access-gating surfaces
 

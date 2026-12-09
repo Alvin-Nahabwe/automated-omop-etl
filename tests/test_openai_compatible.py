@@ -61,7 +61,7 @@ def test_defaults_and_factory():
     assert (cfg.provider, cfg.model, cfg.base_url, cfg.max_tokens) == (
         "openai_compatible", "gpt-oss-120b", "http://127.0.0.1:8080/v1", 16384,
     )
-    assert cfg.api_key_env == ["OMOP_AGENT_LLM_API_KEY"]  # never the Anthropic keys
+    assert cfg.api_key_env == ["OMOP_AGENT_LLM_API_KEY"]
     assert isinstance(make_llm(cfg), OpenAICompatibleLLM)
     explicit = LLMConfig(model="qwen3.6-35b-a3b", base_url="http://127.0.0.1:11434/v1", max_tokens=4096)
     assert (explicit.model, explicit.base_url, explicit.max_tokens) == ("qwen3.6-35b-a3b", "http://127.0.0.1:11434/v1", 4096)
@@ -417,7 +417,6 @@ def test_llm_check_names_the_server_without_credentials(tmp_path, monkeypatch):
 
 
 def test_api_key_comes_from_the_configured_variable(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-never-sent")
     monkeypatch.setenv("OMOP_AGENT_LLM_API_KEY", "local-key")
     llm = OpenAICompatibleLLM(LLMConfig())
     assert llm.client.headers["Authorization"] == "Bearer local-key"
@@ -478,41 +477,6 @@ def test_agent_text_and_tool_arguments_carry_no_lone_surrogates(tmp_path):
     res = llm_for(server, ws).run_agent(stage="repair", key="k", system="", prompt="p", tools=[tool])
     assert seen == ["bad \ufffd arg"] and res.final_text == "done \ufffd text"
     assert res.tool_calls[0]["input"] == {"note": "bad \ufffd arg"}, res.tool_calls
-
-
-def test_the_anthropic_agent_carries_no_lone_surrogates_either(tmp_path):
-    """As above, through the real Anthropic SDK: its text, tool input and final text."""
-    anthropic = pytest.importorskip("anthropic")
-    httpx2 = pytest.importorskip("httpx2")
-
-    from omop_agent.llm.anthropic_client import AnthropicLLM
-
-    def message(content, stop):
-        return {"id": "m", "type": "message", "role": "assistant", "model": "x", "content": content,
-                "stop_reason": stop, "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}
-
-    answers = iter([
-        json.dumps(message([{"type": "text", "text": "calling \ud83d"},
-                            {"type": "tool_use", "id": "t1", "name": "note", "input": {"note": "bad \ud800 arg"}}], "tool_use")),
-        json.dumps(message([{"type": "text", "text": "done \udcff text"}], "end_turn")),
-    ])
-
-    def gateway(request):
-        return httpx2.Response(200, content=next(answers).encode("ascii"), headers={"Content-Type": "application/json"})
-
-    class Note(BaseModel):
-        note: str
-
-    seen: list[str] = []
-    client = anthropic.Anthropic(api_key="sk-x", max_retries=0, http_client=httpx2.Client(transport=httpx2.MockTransport(gateway)))
-    llm = AnthropicLLM(LLMConfig(provider="anthropic", model="x"), Workspace(tmp_path / "w"), client=client)
-    tool = AgentTool("note", "record a note", Note, lambda a: (seen.append(a.note), "ok")[1])
-    res = llm.run_agent(stage="repair", key="k", system="s", prompt="p", tools=[tool], max_iterations=3)
-    assert seen == ["bad \ufffd arg"] and res.tool_calls[0]["input"] == {"note": "bad \ufffd arg"}, res.tool_calls
-    assert res.final_text == "done \ufffd text"
-    [record] = (tmp_path / "w" / "llm_calls").glob("*.json")
-    transcript = json.loads(record.read_text())["transcript"]
-    assert [t["text"] for t in transcript] == [["calling \ufffd"], ["done \ufffd text"]], transcript
 
 
 def test_agent_stops_at_the_iteration_limit(tmp_path):
@@ -618,26 +582,4 @@ def test_no_credential_reaches_the_log_at_any_level(level, caplog):
     llm = llm_for(ok, base_url=SECRET_URL)
     assert llm.answer_identity()["served_model"] == "m"
     assert llm.structured(stage="s", key="k", system="", prompt="p", output=Answer).value == 1
-    assert "pw-secret" not in caplog.text and "q-secret" not in caplog.text, caplog.text
-
-
-def test_the_anthropic_client_does_not_log_request_urls_either(caplog):
-    """The Anthropic SDK has its own HTTP client (httpx2 in anthropic 2.x, httpx before), and
-    llm.base_url may name a gateway with credentials: with the root logger at INFO, no request
-    line carries them."""
-    anthropic = pytest.importorskip("anthropic")
-    httpx2 = pytest.importorskip("httpx2")
-
-    from omop_agent.llm.anthropic_client import AnthropicLLM
-
-    def gateway(request):
-        return httpx2.Response(200, json={
-            "id": "m", "type": "message", "role": "assistant", "model": "x", "content": [{"type": "text", "text": "hi"}],
-            "stop_reason": "end_turn", "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}})
-
-    caplog.set_level("INFO")
-    client = anthropic.Anthropic(base_url="http://user:pw-secret@gw.local:8443/?key=q-secret", api_key="sk-x",
-                                 max_retries=0, http_client=httpx2.Client(transport=httpx2.MockTransport(gateway)))
-    llm = AnthropicLLM(LLMConfig(provider="anthropic"), client=client)
-    llm.client.messages.create(model="x", max_tokens=5, messages=[{"role": "user", "content": "hi"}])
     assert "pw-secret" not in caplog.text and "q-secret" not in caplog.text, caplog.text

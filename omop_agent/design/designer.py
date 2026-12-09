@@ -507,7 +507,7 @@ Return the complete corrected table mapping. Keep the parts that were fine.
 def _need_llm(e: Exception) -> RuntimeError:
     return RuntimeError(
         "Designing the ETL needs an LLM: run a local model server and set llm.provider to "
-        "'openai_compatible' (llm.base_url), use 'anthropic' (with an API key) or 'replay' with recorded "
+        "'openai_compatible' (llm.base_url), use 'replay' with recorded "
         "answers, or write etl_spec.yaml by hand and skip the design stage. "
         f"({e})"
     )

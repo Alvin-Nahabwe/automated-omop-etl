@@ -64,7 +64,7 @@ def _cfg(tmp_path: Path) -> ProjectConfig:
             "workdir": str(tmp_path / "work"),
             "source": {"type": "csv", "path": str(tmp_path)},
             "target": {"url": "postgresql://unused"},
-            "llm": {"provider": "anthropic", "model": "claude-opus-5-5"},
+            "llm": {"provider": "openai_compatible", "model": "gpt-oss-120b"},
         }
     )
 
@@ -239,10 +239,11 @@ def full_ws(tmp_path: Path) -> tuple[ProjectConfig, Workspace]:
         record_approval(ws, "design", "alice", note="keys checked")
     ws.audit("repair", iteration=1, actions=1, trigger="isRequired.person.gender_concept_id", summary="Mapped sex 9.")
     ws.audit("repair_skipped", iteration=2, reason="no recording for repair/iteration:2", trigger="etl:measurement")
-    usage = {"input_tokens": 1000, "output_tokens": 200, "cache_read_input_tokens": 500}
-    call = {"provider": "anthropic", "model": "claude-opus-5-5"}
+    usage = {"prompt_tokens": 1000, "completion_tokens": 200}  # as the model server reports it
+    old = {"input_tokens": 1000, "output_tokens": 200}  # as audits of the removed hosted provider did
+    call = {"provider": "openai_compatible", "model": "gpt-oss-120b"}
     ws.audit("llm_call", stage="annotate", key="profile", seconds=2.5, usage=usage, error=None, **call)
-    ws.audit("llm_call", stage="design", key="person", seconds=4.0, usage=usage, error=None, **call)
+    ws.audit("llm_call", stage="design", key="person", seconds=4.0, usage=old, error=None, **call)
     ws.audit("llm_call", stage="design", key="drug", seconds=1.0, usage={}, error="overloaded", **call)
     return cfg, ws
 
@@ -255,13 +256,13 @@ def test_build_report_writes_both_formats(full_ws):
     for i, title in enumerate(SECTIONS, start=1):
         assert f"## {i}. {title}" in md
         assert f'<span class="sn">{i}</span>{title}</h2>' in html
-    for text in ("FAILED", "claude-opus-5-5", "v5.0 FIXTURE", "individuals", "first_name", "%d/%m/%Y",
+    for text in ("FAILED", "gpt-oss-120b", "v5.0 FIXTURE", "individuals", "first_name", "%d/%m/%Y",
                  "Sex code 9 probably means unknown", "Should care sites be created", "LOINC",
                  'column "x.unit" does not exist', "Haemoglobin", "isRequired.person.gender_concept_id",
                  "use_r_dqd", "source_daimon", "llm_calls/"):
         assert text in md, text
     html_text = html.replace("&#34;", '"').replace("&#39;", "'")
-    for text in ("FAILED", "claude-opus-5-5", "Haemoglobin", 'column "x.unit" does not exist', "blocking"):
+    for text in ("FAILED", "gpt-oss-120b", "Haemoglobin", 'column "x.unit" does not exist', "blocking"):
         assert text in html_text, text
     assert html.lstrip().lower().startswith("<!doctype html>")
     # self-contained: no scripts, stylesheets or remote assets
@@ -388,7 +389,7 @@ def test_sections_content(full_ws):
     assert llm["totals"]["calls"] == 3 and llm["totals"]["input_tokens"] == 2000
     assert llm["totals"]["output_tokens"] == 400 and llm["totals"]["errors"] == 1
     assert [s["stage"] for s in llm["stages"]] == ["annotate", "design"]
-    assert data["project"]["llm_used"] == ["anthropic / claude-opus-5-5"]
+    assert data["project"]["llm_used"] == ["openai_compatible / gpt-oss-120b"]
 
     timeline = data["timeline"]
     assert next(s for s in timeline["stages"] if s["stage"] == "build")["status"] == "done"
@@ -703,7 +704,7 @@ def test_reading_the_values(full_ws):
     assert ("| individuals.dob | date | %d/%m/%Y | 99/99/9999 ×380 | 12 | 99-99-99 ×12 | &lt;5 |  | 7 |  |") in md
     assert "+03:00 ×50, &lt;5 with rarer offsets" in md and "<h3>Reading the values</h3>" in html
     assert "hh_id" not in md.split("**Reading the values**")[1].split("**Notes and questions")[0]
-    # a threshold raised after profiling applies at once, as in what Claude sees (privacy.llm_view)
+    # a threshold raised after profiling applies at once, as in what the model sees (privacy.llm_view)
     strict = cfg.model_copy(update={"privacy": cfg.privacy.model_copy(update={"min_cell_count": 30})})
     source = collect_report_data(strict, ws, shareable=True)["source"]
     assert source["min_cell_count"] == 30

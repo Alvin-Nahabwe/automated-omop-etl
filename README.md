@@ -9,8 +9,8 @@ in code or drafted by an LLM and then checked in code. The agent stops for human
 judgement matters, and it keeps fixing its own ETL until the data-quality gate passes.
 
 The LLM is a **self-hosted open-weight model** by default (gpt-oss-120b on a CPU server, served
-by llama.cpp, Ollama or vLLM), so prompts need never leave your infrastructure. Claude can be used
-instead. See [docs/local-llm.md](docs/local-llm.md).
+by llama.cpp, Ollama or vLLM), so prompts need never leave your infrastructure. See
+[docs/local-llm.md](docs/local-llm.md).
 
 | OHDSI pipeline step | Tool you would use | What `omop-agent` does |
 |---|---|---|
@@ -48,8 +48,7 @@ iteration: the build ends those visits on their start date (the CDM convention) 
 fail `standardConceptRecordCompleteness`, and the agent fixes the code normalisation. The final
 report has fewer failed checks. To run the same demo against a live model, use
 `--provider openai_compatible --llm-url http://127.0.0.1:8080/v1 --llm-model gpt-oss-120b` (a
-local model server, see [docs/local-llm.md](docs/local-llm.md)) or `--provider anthropic` (Claude;
-it needs an API key).
+local model server, see [docs/local-llm.md](docs/local-llm.md)).
 
 ## The review web app and the Docker bundle
 
@@ -137,11 +136,10 @@ example WHO `ICD10` when only `ICD10CM` was selected).
   tables, `results`); `etl_role` is an optional least-privilege role for the build (see "Privacy
   and safety").
 * `vocabulary.athena_dir`: an unzipped Athena download.
-* `llm`: `provider` (`openai_compatible` (default) | `anthropic` | `replay` | `none`), `model`,
+* `llm`: `provider` (`openai_compatible` (default) | `replay` | `none`), `model`,
   `base_url` (default `http://127.0.0.1:8080/v1`, llama-server), `reasoning_effort`,
   `timeout_seconds`, `http_retries`, `structured_retries`, `on_premises` (`true` only when the model
-  runs on your own machines; see "Privacy and safety"), `record_dir`/`replay_dir`. With
-  `anthropic`: `model` (default `claude-opus-5-5`) and `effort`. See
+  runs on your own machines; see "Privacy and safety"), `record_dir`/`replay_dir`. See
   [docs/local-llm.md](docs/local-llm.md).
 * `privacy`: `min_cell_count` (default 5), `send_values_to_llm`, extra `pii_columns`.
 * `mapping.memory_path`: the mapping memory shared by the projects on a server (see "How the LLM is
@@ -240,7 +238,7 @@ Health data is sensitive, so these rules are enforced in code rather than left t
   model name ending in `:cloud` or `-cloud`.
 * **A person checks what will be sent before a model not declared on premises is first called.**
   Detection is heuristic, so a project whose prompts may leave your servers stops for a
-  *privacy review*. That covers Claude, and an `openai_compatible` server without
+  *privacy review*. That covers an `openai_compatible` server without
   `llm.on_premises: true`. The review shows the withheld
   columns and the profile exactly as the model will see it (`work/privacy_review.md`, or the
   Privacy tab of the web app). Nothing is sent until a reviewer approves it, and a re-staged
@@ -362,19 +360,8 @@ systems still match. A project's own remembered rows are treated like any other,
 and the remembered descriptions go into prompts only for a model declared to run on your own
 servers (`llm.on_premises: true`).
 
-With **Claude** (`provider: anthropic`), through the official `anthropic` Python SDK:
-
-* **Structured outputs**: annotation, design and mapping answers are parsed straight into
-  pydantic models (`client.beta.messages.stream(..., output_format=Model)`).
-* **Tool use**: the repair agent runs on the SDK tool runner with six tools (read the mapping,
-  the CDM spec and the profile; count records; update a field; replace a mapping). Tool input
-  errors go back to the model with details, and usage is summed over every turn.
-* **Adaptive thinking** at configurable `effort`, **prompt caching** of the system prompts
-  (including the design context shared by every per-table call),
-  and **server-side refusal fallbacks** (`fallbacks: "default"`), which you can turn off with
-  `llm.use_fallbacks: false`.
-* **Record and replay**: set `llm.record_dir` to capture a live run, then `provider: replay`
-  reruns it deterministically (useful for audits, CI and teaching).
+**Record and replay**: set `llm.record_dir` to capture a live run, then `provider: replay` with
+`llm.replay_dir` reruns it without a model (useful for audits, CI and teaching).
 
 ## Development
 
@@ -399,6 +386,20 @@ measures the build on synthetic sources of a million people and a full Athena vo
 
 ## Upgrading
 
+**The Claude provider is removed.** omop-agent now runs only on a model you host
+(`llm.provider: openai_compatible`), on recorded answers (`replay`) or with no model (`none`). A
+project whose `omop_agent.yaml` still says `provider: anthropic`, or sets `llm.effort` or
+`llm.use_fallbacks`, stops when its configuration is loaded (every command exits 1, and the web
+app shows the project as not usable), with a message naming the setting to change: set
+`provider: openai_compatible` and `llm.base_url` to your model server (see
+[docs/local-llm.md](docs/local-llm.md)), run `omop-agent llm-check`, and delete the two settings.
+Such a project is then reviewed again under the rules for a self-hosted model: without
+`llm.on_premises: true` it stops for a privacy review before the first model call. A
+reasoning model reads `llm.reasoning_effort` (`low`, `medium` or `high`) in place of
+`llm.effort`. The
+`anthropic` Python package is no longer installed, and the deploy bundle no longer passes
+`ANTHROPIC_API_KEY` to the app; remove that line from `deploy/.env`.
+
 **Mappings reused from the mapping memory are now UNCHECKED, and only within the same source
 vocabulary.** `mapping.memory_auto_approve` now defaults to `false`, and a remembered mapping is
 reused only for a term of the source vocabulary it was approved in (it used to be reused for the
@@ -420,10 +421,9 @@ come back UNCHECKED, so the mapping stage needs approving again (the approval di
 
 **The default LLM is now a self-hosted open-weight model.** `llm.provider` defaults to
 `openai_compatible` (a model server at `http://127.0.0.1:8080/v1`, model `gpt-oss-120b`). A
-project whose `omop_agent.yaml` names no provider used Claude before and uses the local server
-now: add `provider: anthropic` to keep Claude, or start a model server (see
-[docs/local-llm.md](docs/local-llm.md)) and run `omop-agent llm-check`. Projects that name
-`anthropic`, `replay` or `none` are unchanged.
+project whose `omop_agent.yaml` names no provider used the hosted Claude provider before and uses
+the local server now: start a model server (see [docs/local-llm.md](docs/local-llm.md)) and run
+`omop-agent llm-check`. Projects that named a provider were unchanged by that release.
 
 The deploy bundle's `llm` service runs llama.cpp release b13043, pinned by digest, with its
 prompt cache in RAM off (`LLM_CACHE_RAM`, default 0); `LLAMA_CPP_IMAGE` in `.env` selects another
@@ -459,9 +459,7 @@ and 1 with `--yes` (after three checks that each found it changed again). `omop-
 draft is kept). Approvals recorded earlier stay valid: what the approval digest covers is
 unchanged.
 
-**Model-call retries.** With `provider: anthropic` the SDK now retries a failed request up to 3
-times (`llm.http_retries`; the SDK's default was 2); set `http_retries: 2` to keep the old
-behaviour, or `0` to turn the SDK's retries off. A design that failed part-way now resumes from
+**Model-call retries.** A design that failed part-way now resumes from
 the answers kept in `work/llm_answers/design/` (see "How the LLM is used" above).
 
 Updating to the version with the conventions above ("What the build does beyond the mappings")

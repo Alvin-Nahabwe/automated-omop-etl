@@ -116,34 +116,30 @@ LLM_PROVIDER_DEFAULTS: dict[str, dict[str, Any]] = {
         "max_tokens": 16384,
         "api_key_env": ["OMOP_AGENT_LLM_API_KEY"],
     },
-    "anthropic": {
-        "model": "claude-opus-5-5",
-        "max_tokens": 64000,
-        "api_key_env": ["ANTHROPIC_API_KEY", "CLAUDE_API_KEY"],
-    },
 }
+# Settings of the hosted-API provider that was removed (2026-12-09): a project that still names
+# them is told what to change instead of getting a generic "extra field" error.
+REMOVED_LLM_SETTINGS = ("effort", "use_fallbacks")
 
 
 class LLMConfig(_Base):
-    provider: Literal["openai_compatible", "anthropic", "replay", "none"] = Field(
+    provider: Literal["openai_compatible", "replay", "none"] = Field(
         "openai_compatible",
         description="openai_compatible: a self-hosted open-weight model behind an OpenAI-compatible "
-        "server (llama.cpp llama-server, Ollama, vLLM). anthropic: the Claude API. replay: recorded "
-        "answers. none: no model (deterministic fallbacks only).",
+        "server (llama.cpp llama-server, Ollama, vLLM). replay: recorded answers. none: no model "
+        "(deterministic fallbacks only).",
     )
     model: str = Field(
         "",
-        description="The served model's name. Default: gpt-oss-120b (openai_compatible), claude-opus-5-5 (anthropic).",
+        description="The served model's name. Default: gpt-oss-120b.",
     )
-    effort: Literal["low", "medium", "high", "xhigh", "max"] = Field("high", description="Claude only.")
     reasoning_effort: Literal["low", "medium", "high"] | None = Field(
         None,
         description="openai_compatible: sent as reasoning_effort (gpt-oss and other reasoning models "
         "read it). Unset: the server's default.",
     )
     temperature: float | None = Field(None, description="openai_compatible: sampling temperature (unset: the server's).")
-    max_tokens: int = Field(0, description="Longest answer. Default: 16384 (openai_compatible), 64000 (anthropic).")
-    use_fallbacks: bool = Field(True, description="Claude only: opt into server-side refusal fallbacks.")
+    max_tokens: int = Field(0, description="Longest answer. Default: 16384.")
     replay_dir: Path | None = Field(None, description="Recorded responses used when provider=replay.")
     record_dir: Path | None = Field(None, description="If set, every live response is saved here for replay.")
     max_agent_iterations: int = 25
@@ -151,13 +147,12 @@ class LLMConfig(_Base):
     base_url: str | None = Field(
         None,
         description="The API endpoint. openai_compatible default: http://127.0.0.1:8080/v1 (llama-server); "
-        "Ollama serves http://127.0.0.1:11434/v1. anthropic default: the SDK's.",
+        "Ollama serves http://127.0.0.1:11434/v1.",
     )
     api_key_env: list[str] = Field(
         default_factory=list,
-        description="Environment variables checked, in order, for the API key. Default: "
-        "OMOP_AGENT_LLM_API_KEY (openai_compatible; a local server usually needs none), "
-        "ANTHROPIC_API_KEY then CLAUDE_API_KEY (anthropic, after which the SDK's own resolution applies).",
+        description="Environment variables checked, in order, for the model server's API key. Default: "
+        "OMOP_AGENT_LLM_API_KEY (a local server usually needs none).",
     )
     timeout_seconds: float = Field(
         3600, description="openai_compatible: how long one request may take (CPU inference is slow)."
@@ -171,8 +166,7 @@ class LLMConfig(_Base):
         "503 (e.g. 'Loading model') or 504 within 30 s of sending; waits 5, 10, 20 ... seconds in between "
         "(or the server's Retry-After, at most 60), about 35 s in all by default. Never after 400, 401, "
         "403, 500, a read timeout or a failure after 30 s of work. Once a call found the server "
-        "unreachable, later calls try once each until it answers. anthropic: the SDK's max_retries "
-        "(the SDK's own rules; its default is 2).",
+        "unreachable, later calls try once each until it answers.",
     )
     structured_retries: int = Field(
         2,
@@ -195,6 +189,24 @@ class LLMConfig(_Base):
         default_factory=dict,
         description="openai_compatible: extra fields added to every request (e.g. chat_template_kwargs, top_k).",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _removed_provider(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            if data.get("provider") == "anthropic":
+                raise ValueError(
+                    "llm.provider 'anthropic' is no longer supported: omop-agent runs on a model you host. "
+                    "Set llm.provider: openai_compatible and llm.base_url to your model server "
+                    "(docs/local-llm.md), and remove llm.effort and llm.use_fallbacks if present."
+                )
+            for name in REMOVED_LLM_SETTINGS:
+                if name in data:
+                    raise ValueError(
+                        f"llm.{name} applied only to the removed anthropic provider: delete it "
+                        "(a reasoning model reads llm.reasoning_effort: low, medium or high)."
+                    )
+        return data
 
     @model_validator(mode="after")
     def _provider_defaults(self) -> "LLMConfig":

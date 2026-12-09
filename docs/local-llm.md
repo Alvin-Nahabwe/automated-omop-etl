@@ -5,7 +5,7 @@ choosing standard concepts for source codes, and the repair agent's tool loop. S
 the default is a **self-hosted open-weight model** served on your own machine through an
 OpenAI-compatible API (`llm.provider: openai_compatible`). Prompts need never leave your
 infrastructure. Once you declare that with `llm.on_premises: true`, no data goes to a third
-party and the privacy review gate is not required (see "Privacy" below). Claude (`provider: anthropic`) remains available.
+party and the privacy review gate is not required (see "Privacy" below).
 
 ## Choosing a model for a CPU-only server
 
@@ -192,7 +192,7 @@ operator declares, not on the server's address:
 * `llm.on_premises: true`: the model runs on infrastructure you control, so prompts stay there.
   No review is required, and the mapping memory's remembered descriptions from other projects
   may go into prompts.
-* unset or `false`: the review is required, as with Claude, and the remembered descriptions are
+* unset or `false`: the review is required, and the remembered descriptions are
   left out of prompts. This holds whatever `base_url` is.
 
 A local address does not prove the model is local. `127.0.0.1` can be an SSH tunnel to a rented
@@ -238,9 +238,9 @@ looked up, not reasoned. omop-agent retrieves where it matters most:
   * Only decisions a person approved are kept (a reviewer's own concept, or a suggestion approved
     in the web app), only for terms seen at least `privacy.min_cell_count` times, and each
     project's entries are replaced whenever its mappings are written, so a corrected mapping
-    replaces the old one. With an external model (`anthropic`, or a server that is not on your
-    network), the remembered concepts are still offered but other projects' term descriptions
-    are not put into prompts.
+    replaces the old one. With a model not declared on premises (no
+    `llm.on_premises: true`), the remembered concepts are still offered but other projects'
+    term descriptions are not put into prompts.
   * The memory is written by `map`, `apply-mappings` and `run`; `omop-agent mapping-memory` records
     the current project's reviewed mappings and shows the memory's size.
 * **Planned**: semantic concept search (a small local embedding model and `pgvector`) so that

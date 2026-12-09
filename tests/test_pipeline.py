@@ -181,7 +181,7 @@ def test_a_failed_design_resumes_and_a_redesign_starts_over(demo_project, monkey
     assert list(answers.glob("*.json"))
     import omop_agent.privacy_review as privacy_review
 
-    monkeypatch.setattr(privacy_review, "sends_to_llm", lambda c: True)  # as if the project used Claude
+    monkeypatch.setattr(privacy_review, "sends_to_llm", lambda c: True)  # as if the model were not declared on premises
     with pytest.raises(PipelineStopped) as stopped:
         Pipeline(cfg, approver=lambda stage, msg, paths: stage != "privacy", log=lambda m: None).run_all(redesign=True)
     assert stopped.value.stage == "privacy" and not list(answers.glob("*.json"))
@@ -381,7 +381,7 @@ def test_start_over_survives_a_privacy_stop(demo_project, monkeypatch):
     spec_path.write_text(spec_path.read_text() + "\n# reviewer note\n")
     annotated_at = (cfg.workdir / "annotations.json").stat().st_mtime_ns
 
-    monkeypatch.setattr(privacy_review, "sends_to_llm", lambda c: True)  # as if the project used Claude
+    monkeypatch.setattr(privacy_review, "sends_to_llm", lambda c: True)  # as if the model were not declared on premises
     p = Pipeline(cfg, log=lambda m: None)
     ws, approver = p.ws, recorded_approver(p.ws)
 

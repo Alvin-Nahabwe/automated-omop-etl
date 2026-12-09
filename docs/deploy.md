@@ -2,8 +2,8 @@
 
 This sets up omop-agent on the server that holds the source data. Patient data stays on that
 server, and so does the LLM: an open-weight model served by llama.cpp in a third container
-(see [local-llm.md](local-llm.md) for choosing the model). Only a project that uses Claude
-(`llm.provider: anthropic`) sends anything out, and then only aggregates (see "Privacy and
+(see [local-llm.md](local-llm.md) for choosing the model). Only a project pointed at a model
+server outside your machines sends anything out, and then only aggregates (see "Privacy and
 safety" in the README).
 
 You get two containers, started together by `deploy/compose.yaml`:
@@ -47,9 +47,8 @@ It also uses four folders next to `compose.yaml`:
   smaller model fits less (see [local-llm.md](local-llm.md)). It can also run on a separate
   server on your network.
 * Outbound HTTPS to `huggingface.co` (and its download hosts) once, to fetch the model
-  weights, or copy them in. Outbound HTTPS to `api.anthropic.com` only for projects that use
-  Claude. Outbound HTTPS to `athena.ohdsi.org` only if you download the vocabulary from the
-  server; otherwise copy the unpacked bundle into `athena/`.
+  weights, or copy them in. Outbound HTTPS to `athena.ohdsi.org` only if you download the
+  vocabulary from the server; otherwise copy the unpacked bundle into `athena/`.
 
 ## Install
 
@@ -69,7 +68,6 @@ Edit `.env`:
   name projects use for it, and its context length. The defaults are for gpt-oss-120b.
 * `LLAMA_CPP_IMAGE`: only to run another llama.cpp release than the pinned one, or to pull it
   from a mirror (see "Updating").
-* `ANTHROPIC_API_KEY`: your Claude API key, only if projects will use Claude.
 * `ATHENA_DOWNLOAD_URL`: the link Athena e-mails you, if you download the vocabulary here.
   Treat it like a password.
 * `OMOP_AGENT_WEB_SECRET`: optional. A key of at least 32 characters for signing sessions,
@@ -167,7 +165,7 @@ internal network or VPN.
    each other; the app refuses to run a project whose schemas another project uses. Review the
    privacy settings in that file. If the model runs on this server (the `llm` service) or on
    another machine you control, uncomment `on_premises: true` under `llm:`. Until then the
-   project stops for the privacy review like a Claude project. Leave it commented when the
+   project stops for the privacy review. Leave it commented when the
    address forwards to a model elsewhere, such as a tunnel, a gateway or an Ollama cloud model.
    Set two values the build cannot know:
    * `cdm_source.source_release_date`: the date of the data extract. Residency episodes that are
@@ -179,7 +177,7 @@ internal network or VPN.
      kept as written, and a design that reads times with `Z` or with several different offsets
      fails validation.
 4. In the browser, open the project and press **Continue the pipeline**. The first run
-   profiles the source. A project whose prompts may leave the server (Claude, or a model server
+   profiles the source. A project whose prompts may leave the server (a model server
    without `llm.on_premises: true`) then stops for the
    **privacy review**, before anything is sent. A reviewer opens the **Privacy** tab, checks the withheld columns and the profile
    exactly as the model will see it (look for names, phone numbers, local ID numbers, GPS or free
@@ -203,13 +201,15 @@ spec page shows those changes as a diff.
 ## Data protection
 
 Before the first real project, agree the following with APHRC's data protection officer or
-ethics committee. With the self-hosted model nothing leaves the server. Sending aggregates to
-the Claude API (`llm.provider: anthropic`) is a transfer of data derived from health records to a
-service outside Kenya, which the Data Protection Act expects to be covered.
+ethics committee. With the self-hosted model nothing leaves the server. Pointing a project at a
+model server you do not control (`llm.base_url` elsewhere, without `llm.on_premises: true`) sends
+aggregates derived from health records to that service, possibly outside Kenya, which the Data
+Protection Act expects to be covered.
 
-* **What leaves the server**, and only for projects with `llm.provider: anthropic`: column
-  names and statistics, values seen at least `privacy.min_cell_count` times (5 by default),
-  the source codes being mapped with their counts, aggregate counts from the repair agent, and
+* **What leaves the server**, and only for projects whose model server is not on your
+  machines: column names and statistics, values seen at least `privacy.min_cell_count` times
+  (5 by default), the source codes being mapped with their counts, aggregate counts from the
+  repair agent, and
   database error messages with their values removed. Never patient rows, rare values or the
   values of withheld columns. Every prompt and answer is kept in the project's
   `work/llm_calls/`. `privacy.send_values_to_llm: false` sends statistics only;
@@ -311,8 +311,8 @@ approved. Things to check after an update:
 * CSV sources: staging now stores `NA`, `NULL`, `\N` and `.` as empty values. This takes effect
   when the source is staged again:
   `docker compose run --rm app profile -c /srv/projects/<name>/omop_agent.yaml`, then **Continue
-  the pipeline**. A project that sends data to Claude then needs a new privacy review. Don't use
-  **Start over** for this: it also redrafts the ETL design and maps every code again. Set
+  the pipeline**. A project that goes through the privacy review then needs a new approval.
+  Don't use **Start over** for this: it also redrafts the ETL design and maps every code again. Set
   `source.na_values: []` in the project's config to keep these values as data.
 * A project on the `llm` service (or another model server) no longer skips the privacy review
   because its address is local (`http://llm:8080/v1`). If the model runs on machines you

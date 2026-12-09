@@ -29,6 +29,4 @@ def make_llm(cfg: LLMConfig, workspace: Workspace | None = None) -> LLMClient:
         from .openai_compatible import OpenAICompatibleLLM
 
         return OpenAICompatibleLLM(cfg, workspace)
-    from .anthropic_client import AnthropicLLM
-
-    return AnthropicLLM(cfg, workspace)
+    raise ValueError(f"unknown llm.provider {cfg.provider!r}")

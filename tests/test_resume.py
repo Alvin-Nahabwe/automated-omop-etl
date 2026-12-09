@@ -11,7 +11,6 @@ from pydantic import BaseModel
 
 from omop_agent.config import LLMConfig
 from omop_agent.llm import LLMError, ReplayLLM
-from omop_agent.llm.anthropic_client import AnthropicLLM
 from omop_agent.llm.openai_compatible import OpenAICompatibleLLM
 from omop_agent.llm.replay import save_recording
 from omop_agent.llm.resume import AnswerJournal
@@ -178,11 +177,10 @@ def test_providers_that_opt_out_are_passed_through(tmp_path):
 
 
 def test_the_identity_of_each_provider(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
-    claude = AnthropicLLM(LLMConfig(provider="anthropic", effort="max")).answer_identity()
-    assert claude["provider"] == "anthropic" and claude["model"] == "claude-opus-5-5" and claude["effort"] == "max"
-    assert "sk-ant-test" not in json.dumps(claude)
+    monkeypatch.setenv("X", "sk-local-test")
     local_id = local(Server(), api_key_env=["X"]).answer_identity()
+    assert local_id["provider"] == "openai_compatible"
+    assert "sk-local-test" not in json.dumps(local_id)
     assert local_id["base_url"] == "http://127.0.0.1:8080/v1" and local_id["model"] == "gpt-oss-120b"
     assert local_id["served_model"] == "gpt-oss-20b"
 

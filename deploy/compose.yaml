@@ -8,10 +8,9 @@
 #
 # Then open http://127.0.0.1:8000 on the server (or through your HTTPS reverse proxy).
 # Full instructions: docs/deploy.md. Patient data never leaves this server. The LLM runs here too
-# (the optional "llm" service, a llama.cpp server: docker compose --profile llm up -d); only a
-# project with llm.provider "anthropic" sends aggregates to the Claude API. A project declares
-# that its model runs here with llm.on_premises: true in its omop_agent.yaml; until it does, it
-# stops for the privacy review (the address http://llm:8080/v1 is not taken as proof).
+# (the optional "llm" service, a llama.cpp server: docker compose --profile llm up -d). A project
+# declares that its model runs here with llm.on_premises: true in its omop_agent.yaml; until it
+# does, it stops for the privacy review (the address http://llm:8080/v1 is not taken as proof).
 name: omop-agent
 
 services:
@@ -60,7 +59,6 @@ services:
       OMOP_AGENT_LLM_API_KEY: ${OMOP_AGENT_LLM_API_KEY:-}
       # Projects created with `init` share this memory of reviewed mappings.
       OMOP_AGENT_MAPPING_MEMORY: /srv/data/mapping_memory.sqlite
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       ATHENA_DOWNLOAD_URL: ${ATHENA_DOWNLOAD_URL:-}
       OMOP_AGENT_WEB_SECRET: ${OMOP_AGENT_WEB_SECRET:-}
       OMOP_AGENT_SECURE_COOKIES: ${OMOP_AGENT_SECURE_COOKIES:-false}

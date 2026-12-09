@@ -12,8 +12,8 @@ Two things make a smaller local model dependable on our tasks:
   errors, up to ``llm.structured_retries`` times.
 
 The repair agent's tool loop is driven here (the server only proposes tool calls), so every
-call goes through ``AgentTool.invoke`` with the same validation and error reporting as with
-Claude. Reasoning models (gpt-oss, Qwen thinking) may put their reasoning in a separate field
+call goes through ``AgentTool.invoke``, which validates its arguments and reports errors to the
+model as text. Reasoning models (gpt-oss, Qwen thinking) may put their reasoning in a separate field
 or in ``<think>`` tags; only the final answer is used.
 
 Keep the system prompt identical across calls: llama-server reuses the cached prefix, which

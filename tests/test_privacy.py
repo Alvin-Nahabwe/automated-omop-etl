@@ -99,7 +99,7 @@ def _labels(origin="llm") -> SourceAnnotations:
     ])
 
 
-def test_overrides_and_claudes_labels_are_applied():
+def test_overrides_and_the_models_labels_are_applied():
     annotations = _labels()
     cfg = PrivacyConfig(not_pii_columns=["va.cd4_count"])
     profile = apply_overrides(_profile(), cfg, annotations)
@@ -116,7 +116,7 @@ def test_overrides_and_claudes_labels_are_applied():
     assert not cols["informant"].is_pii and not cols["story"].is_pii
 
 
-def test_label_origin_is_not_part_of_claudes_answer_schema():
+def test_label_origin_is_not_part_of_the_models_answer_schema():
     from omop_agent.profiling.annotate import heuristic_annotations, reconcile
 
     assert "origin" not in str(SourceAnnotations.model_json_schema())
@@ -135,7 +135,7 @@ def test_current_setting_suppresses_values_a_laxer_profile_kept():
     assert all(c.top_values == [] for c in view.tables[0].columns)
 
 
-def _project(tmp_path, provider="anthropic", **privacy) -> ProjectConfig:
+def _project(tmp_path, provider="openai_compatible", **privacy) -> ProjectConfig:
     llm = {"provider": provider, **({"replay_dir": str(tmp_path / "replay")} if provider == "replay" else {})}
     return ProjectConfig.model_validate({
         "name": "p", "workdir": str(tmp_path / "work"), "source": {"type": "csv", "path": str(tmp_path)},
@@ -170,13 +170,13 @@ def test_privacy_review_and_gate(tmp_path):
         Pipeline(cfg2, approver=recorded_approver(ws), log=lambda m: None)._privacy_gate()
 
 
-def test_claudes_later_labels_keep_the_approval(tmp_path):
+def test_the_models_later_labels_keep_the_approval(tmp_path):
     cfg = _project(tmp_path)
     ws = Workspace(cfg.workdir)
     ws.save_json(ws.profile_json, _profile())
     refresh(cfg, ws)
     record_approval(ws, "privacy", "rita")
-    ws.save_json(ws.annotations_json, _labels())  # Claude labels two more columns: they are withheld from now on
+    ws.save_json(ws.annotations_json, _labels())  # the model labels two more columns: they are withheld from now on
     refresh(cfg, ws)
     review = build_review(cfg, ws)
     assert [w["column"] for w in review["also_withheld"]] == ["informant", "story"]
@@ -193,7 +193,7 @@ def test_nothing_is_sent_without_a_profile(tmp_path):
         Pipeline(cfg, approver=recorded_approver(Workspace(cfg.workdir)), log=lambda m: None)._privacy_gate()
 
 
-def test_no_privacy_review_without_claude(tmp_path):
+def test_no_privacy_review_without_a_model(tmp_path):
     for provider in ("none", "replay"):
         cfg = _project(tmp_path, provider=provider)
         ws = Workspace(cfg.workdir)
@@ -231,11 +231,13 @@ def test_privacy_review_applies_unless_on_premises_is_declared(tmp_path):
         assert sends_to_llm(_openai_cfg(tmp_path, on_premises=False, **kw)), url
         # declared on premises by the operator: no review, wherever the address points
         assert not sends_to_llm(_openai_cfg(tmp_path, on_premises=True, **kw)), url
-    # Claude is never on premises, whatever the setting says
-    claude = _project(tmp_path).model_copy(update={"llm": LLMConfig(provider="anthropic", on_premises=True)})
-    assert sends_to_llm(claude)
     for provider in ("replay", "none"):
         assert not sends_to_llm(_project(tmp_path, provider=provider))
+    # a provider this code does not know (a config built without validation) is reviewed, whatever
+    # it declares: the review is lifted only for the cases above
+    unknown = _project(tmp_path).model_copy(
+        update={"llm": LLMConfig.model_construct(provider="future", on_premises=True)})
+    assert sends_to_llm(unknown)
 
 
 def test_privacy_gate_stops_until_on_premises_is_declared(tmp_path):
@@ -258,13 +260,12 @@ def test_privacy_gate_stops_until_on_premises_is_declared(tmp_path):
 
 
 @pytest.mark.parametrize("make, asks", [
-    (lambda p: _project(p, provider="anthropic"), True),
     (lambda p: _openai_cfg(p, base_url="https://llm.example.org/v1"), True),
     (lambda p: _openai_cfg(p, base_url="http://127.0.0.1:8080/v1", on_premises=False), True),
     (lambda p: _openai_cfg(p, base_url="http://127.0.0.1:8080/v1", on_premises=True), True),
     (lambda p: _project(p, provider="replay"), False),
     (lambda p: _project(p, provider="none"), False),
-], ids=["anthropic", "openai-unset", "openai-off-premises", "openai-on-premises", "replay", "none"])
+], ids=["openai-unset", "openai-off-premises", "openai-on-premises", "replay", "none"])
 def test_every_model_provider_needs_a_profiled_source(tmp_path, make, asks):
     """The on-premises declaration lifts the privacy review, not the profile: the columns that
     identify people, which the repair agent's tools never show to any model, are found by it. A
@@ -323,7 +324,7 @@ def test_stage_commands_need_a_recorded_privacy_review(tmp_path):
     cfg_path = tmp_path / "omop_agent.yaml"
     cfg_path.write_text(
         "name: p\nworkdir: ./work\nsource: {type: csv, path: .}\n"
-        "target: {url: 'postgresql://nobody@127.0.0.1:1/none'}\nllm: {provider: anthropic}\n"
+        "target: {url: 'postgresql://nobody@127.0.0.1:1/none'}\nllm: {provider: openai_compatible}\n"
     )
     ws = Workspace(tmp_path / "work")
     ws.save_json(ws.profile_json, _profile())
@@ -531,22 +532,6 @@ def test_review_shows_where_the_data_goes_outside_the_digest(tmp_path):
     assert "http://llm:8080" in (ws.root / REVIEW_MD).read_text()
 
 
-def test_claude_destination_follows_the_sdk(tmp_path, monkeypatch):
-    """With no llm.base_url the Anthropic SDK (2.18.0, anthropic/_client.py) reads
-    ANTHROPIC_BASE_URL, then a profile, then api.anthropic.com: the review says what it can know."""
-    from omop_agent.privacy_review import destination
-
-    claude = _project(tmp_path)
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://u:pw-secret@gateway.example.com:9443/anthropic?k=q")
-    assert destination(claude) == "https://gateway.example.com:9443"
-    monkeypatch.delenv("ANTHROPIC_BASE_URL")
-    assert destination(claude) == ("the Anthropic SDK's default (api.anthropic.com unless ANTHROPIC_BASE_URL "
-                                   "or a profile says otherwise)")
-    explicit = claude.model_copy(update={"llm": LLMConfig(provider="anthropic", base_url="https://proxy.example.org/v1")})
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gateway.example.com")
-    assert destination(explicit) == "https://proxy.example.org"  # llm.base_url is passed to the SDK first
-
-
 def test_a_declared_skip_is_recorded(tmp_path):
     from omop_agent.report.inspection import _reviews
 
@@ -582,13 +567,12 @@ def test_a_declared_skip_is_recorded(tmp_path):
 def test_on_premises_has_no_effect_for_other_providers(tmp_path):
     from omop_agent.privacy_review import on_premises_warnings, sends_to_llm
 
-    for provider in ("anthropic", "replay", "none"):
+    for provider in ("replay", "none"):
         cfg = _project(tmp_path, provider=provider)
         cfg = cfg.model_copy(update={"llm": cfg.llm.model_copy(update={"on_premises": True})})
         [w] = on_premises_warnings(cfg)
         assert "no effect" in w and provider in w
-    claude = _project(tmp_path).model_copy(update={"llm": LLMConfig(provider="anthropic", on_premises=True)})
-    assert sends_to_llm(claude)
+        assert not sends_to_llm(cfg)
 
 
 def test_vocabulary_mapper_keeps_remembered_text_out_by_default():

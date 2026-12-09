@@ -175,7 +175,7 @@ vocabulary:
 llm:
   # A self-hosted open-weight model behind an OpenAI-compatible server (see docs/local-llm.md):
   # llama.cpp's llama-server (default URL below), Ollama (http://127.0.0.1:11434/v1) or vLLM.
-  provider: openai_compatible  # openai_compatible | anthropic | replay | none
+  provider: openai_compatible  # openai_compatible | replay | none
   base_url: ${{OMOP_AGENT_LLM_URL:-http://127.0.0.1:8080/v1}}
   model: ${{OMOP_AGENT_LLM_MODEL:-gpt-oss-120b}}   # the name the server knows the model by
   # Until this says true, a reviewer approves what is sent to the model (the privacy review), and
@@ -544,7 +544,7 @@ def approve(
 def demo(
     directory: Path = typer.Argument(Path("omop-demo"), help="Where to create the demo project."),
     db_url: str = typer.Option(..., "--db-url", envvar="OMOP_AGENT_DB_URL", help="PostgreSQL URL (schemas demo_* are created)."),
-    provider: str = typer.Option("replay", help="replay (offline, recorded answers), openai_compatible (a local model server, see --llm-url) or anthropic (Claude API)."),
+    provider: str = typer.Option("replay", help="replay (offline, recorded answers) or openai_compatible (a local model server, see --llm-url)."),
     llm_url: str = typer.Option("http://127.0.0.1:8080/v1", "--llm-url", help="openai_compatible: the model server's URL."),
     llm_model: str = typer.Option("gpt-oss-120b", "--llm-model", help="openai_compatible: the served model's name."),
     people: int = typer.Option(1500, help="Synthetic population size."),

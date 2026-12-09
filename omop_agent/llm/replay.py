@@ -85,7 +85,7 @@ class ReplayLLM(LLMClient):
             else:
                 try:
                     result = tool.invoke(call.get("input", {}))
-                except Exception as e:  # mirror AnthropicLLM: errors go back to the model as text
+                except Exception as e:  # as in a live run: errors go back to the model as text
                     result = f"ERROR: {type(e).__name__}: {e}"
             calls.append({"name": call["name"], "input": call.get("input", {}), "result": result})
         text = data.get("final_text", "")

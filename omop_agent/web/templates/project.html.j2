@@ -8,7 +8,7 @@
 {% else %}
 <p class="sub">
   Source: {{ project.cfg.source.type }} · CDM schema <code>{{ project.cfg.target.cdm_schema }}</code> ·
-  LLM: {{ project.cfg.llm.provider }}{% if project.cfg.llm.provider == 'anthropic' %} ({{ project.cfg.llm.model }}){% endif %}
+  LLM: {{ project.cfg.llm.provider }}
 </p>
 
 {% if conflicts %}

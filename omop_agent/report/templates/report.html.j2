@@ -545,15 +545,14 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
   <div class="stats">
     <div class="stat"><div class="v">{{ llm.totals.calls }}</div><div class="k">calls</div></div>
     <div class="stat"><div class="v">{{ llm.totals.input_tokens|num }}</div><div class="k">input tokens</div></div>
-    <div class="stat"><div class="v">{{ llm.totals.cache_read|num }}</div><div class="k">cache read</div></div>
     <div class="stat"><div class="v">{{ llm.totals.output_tokens|num }}</div><div class="k">output tokens</div></div>
     <div class="stat"><div class="v">{{ llm.totals.errors }}</div><div class="k">errors</div></div>
   </div>
   <p class="muted">Configured: {{ project.llm }}.</p>
   {% if llm.stages %}
   <div class="tw"><table>
-    <thead><tr><th>Stage</th><th class="n">Calls</th><th class="n">Input tokens</th><th class="n">Cache read</th><th class="n">Cache write</th><th class="n">Output tokens</th><th class="n">Errors</th><th class="n">Time</th></tr></thead>
-    <tbody>{% for s in llm.stages %}<tr><td>{{ s.stage }}</td><td class="n">{{ s.calls }}</td><td class="n">{{ s.input_tokens|num }}</td><td class="n">{{ s.cache_read|num }}</td><td class="n">{{ s.cache_write|num }}</td><td class="n">{{ s.output_tokens|num }}</td><td class="n">{{ s.errors }}</td><td class="n">{{ s.seconds|secs }}</td></tr>{% endfor %}</tbody>
+    <thead><tr><th>Stage</th><th class="n">Calls</th><th class="n">Input tokens</th><th class="n">Output tokens</th><th class="n">Errors</th><th class="n">Time</th></tr></thead>
+    <tbody>{% for s in llm.stages %}<tr><td>{{ s.stage }}</td><td class="n">{{ s.calls }}</td><td class="n">{{ s.input_tokens|num }}</td><td class="n">{{ s.output_tokens|num }}</td><td class="n">{{ s.errors }}</td><td class="n">{{ s.seconds|secs }}</td></tr>{% endfor %}</tbody>
   </table></div>
   {% endif %}
   {% if llm.errors %}

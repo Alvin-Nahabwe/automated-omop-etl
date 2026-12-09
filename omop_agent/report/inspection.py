@@ -1026,11 +1026,11 @@ def _llm_section(cfg: ProjectConfig, ws: Workspace, audit: list[dict[str, Any]])
     stages: dict[str, dict[str, Any]] = {}
     errors = []
     models: list[str] = []
+    # The model server reports OpenAI's names; audits written by the removed hosted provider
+    # used input_tokens and output_tokens, and still count.
     fields = [
-        ("input_tokens", "input_tokens"),
-        ("output_tokens", "output_tokens"),
-        ("cache_read", "cache_read_input_tokens"),
-        ("cache_write", "cache_creation_input_tokens"),
+        ("input_tokens", ("prompt_tokens", "input_tokens")),
+        ("output_tokens", ("completion_tokens", "output_tokens")),
     ]
     for e in audit:
         if e.get("event") != "llm_call":
@@ -1041,8 +1041,8 @@ def _llm_section(cfg: ProjectConfig, ws: Workspace, audit: list[dict[str, Any]])
         )
         usage = e.get("usage") if isinstance(e.get("usage"), dict) else {}
         row["calls"] += 1
-        for f, src in fields:
-            row[f] += _int(usage.get(src)) or 0
+        for f, names in fields:
+            row[f] += next((n for n in (_int(usage.get(k)) for k in names) if n is not None), 0)
         try:
             row["seconds"] += float(e.get("seconds") or 0)
         except (TypeError, ValueError):
