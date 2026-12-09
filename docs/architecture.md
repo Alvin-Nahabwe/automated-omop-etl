@@ -677,9 +677,22 @@ in it. The mapping memory (`vocab/memory.py`) is used in two ways, with differen
   (`SRC_DRUG` and `SRC_MEDICATION` do not match), and two projects that use one label for
   different code systems still match. `docs/deferred.md`, row 9.
 
-Consequences for existing sites are in the README, "Upgrading". Not changed here: which flags a
-remembered entry carries for the LLM boundary, the near-miss similarity score, and the order of
-the small-cell check against reuse (`docs/deferred.md`, row 2).
+Decision (2026-12-09): a remembered description is source text from another project, so it goes
+into a prompt only under that project's own rules. Each entry carries how often its project saw
+the term and whether its project lets values reach a model (`values_to_llm`). That flag is set
+only while the project's privacy review is not needed or is approved for what it sends now
+(`Pipeline.remember_mappings`, which every path that records goes through). A receiving project
+puts the text in a prompt only when the flag is set, the term was seen at least its own
+`privacy.min_cell_count` times, and its own prompts stay on the site (`sends_to_llm` is false);
+otherwise the prompt
+gets the concept without the text. The flag is the project's setting when it last recorded, so a
+withdrawal takes effect at its next record (`docs/deferred.md`, row 42); what the flag is used for
+across projects is row 16. The file holds reviewed descriptions and reviewer names, so other
+accounts get no access to it. Mapping only reads it, read-only, so a site can share it through a
+group or mount it read-only; only a record creates or upgrades it, in one write transaction.
+
+Consequences for existing sites are in the README, "Upgrading". Not changed here: the near-miss
+similarity score, and the order of the small-cell check against reuse (`docs/deferred.md`, row 2).
 
 ## Quality gate and repair loop
 
@@ -958,6 +971,21 @@ the same files the command line uses, not a separate system:
   managed with `omop-agent users` on the server. Sessions are signed cookies (strict SameSite,
   `Secure` behind HTTPS) that end when the account changes. Every form has a CSRF token. Pages
   load no external assets and no inline scripts, under a strict Content-Security-Policy.
+
+Decision (2026-12-09): repeated failed sign-ins lock an account (`web/security.py`,
+`LoginThrottle`) for every browser except the one the account last signed in from, which carries
+a signed device cookie and has a limit of its own. Without it, anyone who knows a user name can
+keep its owner out. The cookie names the account by a keyed hash of its name and password hash, so
+a password change ends every device cookie issued before. A sign-out does not end them, because
+the exemption has to survive the owner signing out, and a plain sign-out already signs the account
+out everywhere. Ending them separately needs a field in `users.json` (`docs/deferred.md`, row 41).
+
+Decision (2026-12-09): a credential for the model server (`OMOP_AGENT_LLM_API_KEY`, or a user,
+password or query string in `llm.base_url`) is sent only over https, or over http to this machine
+(`llm/openai_compatible.py`, `_in_clear`). A project whose network between the two machines is its
+own can allow http with `llm.allow_http_key`. A server whose certificate comes from a private CA is
+reached with `llm.ca_file`: for a private address the client ignores the environment's
+certificate settings, so the CA has to be named in the project.
 
 `deploy/` packages it for one server: an image with the CLI and the app (non-root), and
 PostgreSQL 16 with `pg_trgm` and an application role that owns its database but is not a
