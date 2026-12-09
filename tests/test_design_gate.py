@@ -674,7 +674,7 @@ def test_a_failure_of_the_check_keeps_the_sql_out_of_stderr(tmp_path, monkeypatc
     """In a web run stderr is the job log, which the project's viewers read: a database error behind
     the failure is printed with short_error, without the statement excerpt; the audit log, which the
     web app does not show, keeps the full traceback for whoever has to find the cause."""
-    from tests.conftest import SQL_LITERAL, real_sql_error
+    from conftest import SQL_LITERAL, real_sql_error
 
     def chained():
         try:
@@ -746,7 +746,7 @@ def test_a_lock_wait_outside_the_gate_is_reported_without_a_traceback(designed, 
 def test_a_failed_stage_keeps_the_sql_out_of_what_viewers_see(designed, monkeypatch):
     """A database error stopping a stage is recorded (state.json, the stage_failed audit event) and
     printed without the statement excerpt it carries: viewers see both on the project's pages."""
-    from tests.conftest import SQL_LITERAL, real_lock_wait
+    from conftest import SQL_LITERAL, real_lock_wait
 
     error = real_lock_wait()
 

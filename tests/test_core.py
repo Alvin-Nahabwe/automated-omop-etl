@@ -201,3 +201,28 @@ def test_privacy_dates_are_not_phones_and_code_ranges_hide_rare_values():
     assert [v.value for v in view.top_values] == ["1", "2"]
 
 
+def test_test_helpers_are_imported_by_module_name():
+    """CI runs the pytest script, which puts tests/ on sys.path but not the repository root, so
+    `from tests.conftest import ...` collects only under `python -m pytest`. It slipped in twice
+    (fixed in c09a2b4, then again on the open-weight branch); this keeps it out."""
+    import ast
+    from pathlib import Path
+
+    def names(node: ast.AST) -> list[str]:
+        if isinstance(node, ast.Import):
+            return [a.name for a in node.names]
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            return [node.module]
+        if isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant):
+            func = node.func
+            called = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            if called in ("__import__", "import_module") and isinstance(node.args[0].value, str):
+                return [node.args[0].value]
+        return []
+
+    here = Path(__file__).parent
+    bad = [f"{p.relative_to(here)}:{node.lineno}"
+           for p in sorted(here.rglob("*.py"))
+           for node in ast.walk(ast.parse(p.read_text(), filename=str(p)))
+           for name in names(node) if name == "tests" or name.startswith("tests.")]
+    assert bad == [], bad

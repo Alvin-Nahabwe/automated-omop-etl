@@ -443,7 +443,7 @@ def test_a_run_stopped_by_a_lock_wait_says_so(site, monkeypatch):
     _, ws, *_ = site
     cfg_path = ws.root.parent / "omop_agent.yaml"
 
-    from tests.conftest import SQL_LITERAL, real_lock_wait
+    from conftest import SQL_LITERAL, real_lock_wait
 
     error = real_lock_wait()
 
@@ -471,7 +471,7 @@ def test_a_run_stopped_by_a_database_error_keeps_the_sql_out(site, monkeypatch):
     from omop_agent.pipeline import Pipeline
     from omop_agent.web import projects, worker
     from omop_agent.web.jobs import Job
-    from tests.conftest import SQL_LITERAL, real_sql_error
+    from conftest import SQL_LITERAL, real_sql_error
 
     _, ws, *_ = site
     cfg_path = ws.root.parent / "omop_agent.yaml"
@@ -502,7 +502,7 @@ def test_a_failed_run_keeps_the_sql_out_of_the_job_log(site, monkeypatch, capsys
     from omop_agent.pipeline import Pipeline
     from omop_agent.web import projects, worker
     from omop_agent.web.jobs import Job
-    from tests.conftest import SQL_LITERAL, real_sql_error
+    from conftest import SQL_LITERAL, real_sql_error
 
     _, ws, *_ = site
     cfg_path = ws.root.parent / "omop_agent.yaml"

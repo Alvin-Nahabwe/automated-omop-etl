@@ -1846,7 +1846,7 @@ def test_a_server_error_message_keeps_the_sql_out():
     hint, not the statement excerpt (LINE/QUERY/CONTEXT) the error carries, which can hold the
     literals of the SQL that was waiting."""
     from omop_agent.etl.runner import server_error
-    from tests.conftest import SQL_LITERAL, real_lock_wait
+    from conftest import SQL_LITERAL, real_lock_wait
 
     message = server_error(real_lock_wait())  # type: ignore[arg-type]
     assert message and "lock timeout" in message and "lock_timeout" in message  # message and hint
