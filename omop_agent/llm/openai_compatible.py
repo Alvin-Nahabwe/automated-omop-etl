@@ -103,6 +103,25 @@ def safe_url(url: str | None) -> str:
     return f"{parts.scheme or 'http'}://{name}" + (f":{port}" if port else "")
 
 
+def _plain_http_elsewhere(url: str) -> bool:
+    """``url`` is plain http to a host other than this machine (loopback), or cannot be read."""
+    try:
+        parts = urlparse(url)
+        host = parts.hostname
+    except ValueError:
+        return True
+    if parts.scheme.lower() != "http":
+        return False
+    if not host:
+        return True
+    if host == "localhost":
+        return False
+    try:
+        return not ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return True
+
+
 def url_secrets(url: str | None) -> list[str]:
     """The parts of ``url`` that can carry a credential, in every form a message could quote them:
     the user and password (as written, decoded, and as httpx sends them, Basic-auth encoded) and
@@ -191,7 +210,13 @@ class OpenAICompatibleLLM(LLMClient):
         api_key = next((os.environ[v] for v in cfg.api_key_env if os.environ.get(v)), None)
         # a server may echo the Authorization header in an error body
         self._secrets = sorted({*url_secrets(self.base_url), *([api_key] if api_key else [])}, key=len, reverse=True)
-        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        # the key is never sent in clear text to another machine (llm.allow_http_key)
+        self._refused = (
+            f"llm.base_url {self.server} is plain http to another machine, so the API key would cross the "
+            "network unencrypted: use https, or set llm.allow_http_key: true if that network is yours"
+            if api_key and not cfg.allow_http_key and _plain_http_elsewhere(self.base_url) else None
+        )
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key and not self._refused else {}
         self.client = client or httpx.Client(
             headers=headers,
             timeout=httpx.Timeout(cfg.timeout_seconds, connect=30.0),
@@ -206,6 +231,8 @@ class OpenAICompatibleLLM(LLMClient):
 
     # ---- HTTP ----------------------------------------------------------------------------
     def _post(self, payload: dict[str, Any], stage: str, key: str) -> dict[str, Any]:
+        if self._refused:
+            raise LLMError(self._refused)
         body = {"model": self.cfg.model, **self.cfg.extra_body, **payload}
         if self.cfg.temperature is not None:
             body.setdefault("temperature", self.cfg.temperature)
@@ -288,7 +315,7 @@ class OpenAICompatibleLLM(LLMClient):
         A failure is not remembered, so the next call asks again."""
         if self._served is not None:
             return self._served
-        if self._down:
+        if self._down or self._refused:
             return None  # not worth another wait; nothing is kept until the server answers again
         try:
             r = self.client.get(f"{self.base_url}/models", timeout=30.0)

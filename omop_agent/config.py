@@ -154,6 +154,12 @@ class LLMConfig(_Base):
         description="Environment variables checked, in order, for the model server's API key. Default: "
         "OMOP_AGENT_LLM_API_KEY (a local server usually needs none).",
     )
+    allow_http_key: bool = Field(
+        False,
+        description="openai_compatible: send the API key even though base_url is plain http to another "
+        "machine, where anyone on the network path can read it and the prompts. Off: with a key set, such "
+        "a base_url is refused (use https, or a server on this machine).",
+    )
     timeout_seconds: float = Field(
         3600, description="openai_compatible: how long one request may take (CPU inference is slow)."
     )

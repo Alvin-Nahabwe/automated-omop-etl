@@ -65,6 +65,9 @@ itself was not pulled or run here.
   require a key, give llama-server the key in its environment (`LLAMA_API_KEY`) or in a file only
   its user can read (`--api-key-file`), not with `--api-key` on the command line, where any user of
   the machine can read it in the process list; set `OMOP_AGENT_LLM_API_KEY` for omop-agent.
+  omop-agent sends the key only over https, or over http to the same machine (`127.0.0.1`,
+  `localhost`); with a key and an `http://` address on another machine it refuses to call the
+  server unless the project sets `llm.allow_http_key: true`.
 * On a two-socket server, `numactl --interleave=all llama-server ...` (or llama.cpp's `--numa`
   options) is usually 20-30 % faster. [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp), a
   CPU-optimised fork with the same command line, is often faster still.

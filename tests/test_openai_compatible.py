@@ -583,3 +583,38 @@ def test_no_credential_reaches_the_log_at_any_level(level, caplog):
     assert llm.answer_identity()["served_model"] == "m"
     assert llm.structured(stage="s", key="k", system="", prompt="p", output=Answer).value == 1
     assert "pw-secret" not in caplog.text and "q-secret" not in caplog.text, caplog.text
+
+
+@pytest.mark.parametrize("url", ["http://10.0.0.5:8080/v1", "http://llm:8080/v1", "http://localhost.example.org/v1",
+                                 "HTTP://10.0.0.5/v1"])
+def test_the_api_key_is_never_sent_over_plain_http_to_another_machine(url, monkeypatch):
+    """A key set for the model server stays unsent while llm.base_url is plain http to another host:
+    every call refuses before a request is made, and the client carries no Authorization header."""
+    monkeypatch.setenv("OMOP_AGENT_LLM_API_KEY", "sk-PLAINHTTP")
+    server = Server(reply('{"value": 1}'))
+    llm = OpenAICompatibleLLM(LLMConfig(base_url=url), client=httpx.Client(transport=httpx.MockTransport(server)))
+    assert "authorization" not in OpenAICompatibleLLM(LLMConfig(base_url=url)).client.headers
+    with pytest.raises(LLMError) as e:
+        llm.structured(stage="s", key="k", system="", prompt="p", output=Answer)
+    assert "llm.allow_http_key" in str(e.value) and "https" in str(e.value)
+    assert llm.answer_identity() is None
+    assert server.requests == []
+
+
+@pytest.mark.parametrize("url", ["https://10.0.0.5:8080/v1", "http://127.0.0.1:8080/v1", "http://127.8.0.1/v1",
+                                 "http://localhost:11434/v1", "http://[::1]:8080/v1"])
+def test_the_api_key_is_sent_over_https_or_to_this_machine(url, monkeypatch):
+    monkeypatch.setenv("OMOP_AGENT_LLM_API_KEY", "sk-FINE")
+    assert OpenAICompatibleLLM(LLMConfig(base_url=url)).client.headers["authorization"] == "Bearer sk-FINE"
+
+
+def test_plain_http_to_another_machine_works_without_a_key_or_when_allowed(monkeypatch):
+    server = Server(reply('{"value": 1}'))
+    assert llm_for(server, base_url="http://10.0.0.5:8080/v1").structured(
+        stage="s", key="k", system="", prompt="p", output=Answer).value == 1
+    monkeypatch.setenv("OMOP_AGENT_LLM_API_KEY", "sk-ALLOWED")
+    cfg = LLMConfig(base_url="http://10.0.0.5:8080/v1", allow_http_key=True)
+    assert OpenAICompatibleLLM(cfg).client.headers["authorization"] == "Bearer sk-ALLOWED"
+    server = Server(reply('{"value": 2}'))
+    assert llm_for(server, base_url="http://10.0.0.5:8080/v1", allow_http_key=True).structured(
+        stage="s", key="k", system="", prompt="p", output=Answer).value == 2
