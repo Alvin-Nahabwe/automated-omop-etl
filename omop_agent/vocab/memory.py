@@ -29,6 +29,7 @@ retrieved: such local codes mean different things in different sources.
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 from collections import Counter
@@ -60,10 +61,19 @@ CREATE TABLE IF NOT EXISTS mapping (
     reviewed_by TEXT,
     reviewed_at TEXT,
     recorded_at TEXT NOT NULL,
+    frequency INTEGER,
+    values_to_llm INTEGER,
     PRIMARY KEY (project, source_vocabulary_id, source_code)
 );
 CREATE INDEX IF NOT EXISTS mapping_name_key ON mapping (name_key);
 """
+
+# Columns added after the first release: a file an earlier release made gains them when it is opened,
+# and its rows have NULL there, which counts as not allowed (their text stays out of prompts).
+_ADDED_COLUMNS = {"frequency": "INTEGER", "values_to_llm": "INTEGER"}
+_COLUMNS = ("project", "project_name", "source_vocabulary_id", "source_code", "source_name", "name_key",
+            "target_domain", "target_concept_id", "target_concept_name", "target_domain_id", "target_vocabulary_id",
+            "equivalence", "reviewed_by", "reviewed_at", "recorded_at", "frequency", "values_to_llm")
 
 _WORD = re.compile(r"[a-z]{3,}")
 
@@ -83,13 +93,24 @@ class Remembered:
     equivalence: str | None
     reviewed_by: str | None
     reviewed_at: str | None
+    frequency: int | None = None  # how often the recording project saw the term
+    values_to_llm: bool = False  # the recording project let its source values reach a model
     score: float = 1.0  # similarity of its description to the term it was retrieved for
 
-    def where(self) -> str:
-        """Who approved it, in which project (for rationales)."""
+    def where(self, project: str | None = None) -> str:
+        """In which project it was approved (for rationales); who approved it and when only when
+        ``project`` is that project: a reviewer's name stays with the project they reviewed in."""
+        if project != self.project:
+            return f"in project {self.project_name or self.project}"
         who = f" by {self.reviewed_by}" if self.reviewed_by else ""
         when = f" on {self.reviewed_at[:10]}" if self.reviewed_at else ""
         return f"in project {self.project_name or self.project}{who}{when}"
+
+    def text_allowed(self, min_count: int) -> bool:
+        """Whether its description may go into a prompt of a project whose small-cell threshold is
+        ``min_count``: only if the recording project let its values reach a model, and the term was
+        seen at least ``min_count`` times."""
+        return self.values_to_llm and self.frequency is not None and self.frequency >= min_count
 
 
 def name_key(text: str) -> str:
@@ -125,21 +146,37 @@ class MappingMemory:
         self._by_prefix: dict[str, set[int]] = {}  # first 3 letters of a word -> rows (similar())
 
     def _connect(self) -> sqlite3.Connection:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Reviewed descriptions and reviewer names: readable by the app's own user only. A directory
+        # made here is 0700 (an existing one is the site's to set); the file is created 0600, and
+        # one an earlier release made is tightened. SQLite gives its journal the file's mode.
+        if not self.path.parent.is_dir():
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.path.parent.chmod(0o700)  # mkdir's mode is reduced by the umask
+        os.close(os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600))
+        if os.stat(self.path).st_mode & 0o077:
+            os.chmod(self.path, 0o600)  # fails loudly on a file the app does not own
         conn = sqlite3.connect(self.path, timeout=30)
         conn.row_factory = sqlite3.Row
         conn.executescript(_SCHEMA)
+        have = {r[1] for r in conn.execute("PRAGMA table_info(mapping)")}
+        for name, kind in _ADDED_COLUMNS.items():
+            if name not in have:
+                conn.execute(f"ALTER TABLE mapping ADD COLUMN {name} {kind}")
         return conn
 
     def record(
-        self, project: str, project_name: str | None, decisions: Iterable[MappingDecision], min_count: int = 0
+        self, project: str, project_name: str | None, decisions: Iterable[MappingDecision], min_count: int = 0,
+        values_to_llm: bool = False,
     ) -> int:
-        """Replace ``project``'s entries with its human-approved decisions; returns how many."""
+        """Replace ``project``'s entries with its human-approved decisions; returns how many.
+        ``values_to_llm`` says whether that project lets its source values reach a model: only then
+        may its descriptions go into other projects' prompts (:meth:`Remembered.text_allowed`)."""
         now = utcnow().isoformat(timespec="seconds")
         rows = [
             (project, project_name, d.source_vocabulary_id, d.source_code, d.source_name, name_key(d.source_name),
              d.target_domain, d.target_concept_id, d.target_concept_name, d.target_domain_id,
-             d.target_vocabulary_id, d.equivalence, d.reviewed_by, d.reviewed_at, now)
+             d.target_vocabulary_id, d.equivalence, d.reviewed_by, d.reviewed_at, now, d.frequency,
+             int(values_to_llm))
             for d in decisions
             if human_approved(d) and d.frequency >= min_count
         ]
@@ -147,7 +184,8 @@ class MappingMemory:
         try:
             with conn:
                 conn.execute("DELETE FROM mapping WHERE project = ?", (project,))
-                conn.executemany(f"INSERT INTO mapping VALUES ({', '.join('?' * 15)})", rows)
+                conn.executemany(f"INSERT INTO mapping ({', '.join(_COLUMNS)}) VALUES ({', '.join('?' * len(_COLUMNS))})",
+                                 rows)
         finally:
             conn.close()
         self._rows = None
@@ -167,6 +205,7 @@ class MappingMemory:
                         source_name=r["source_name"], target_concept_id=r["target_concept_id"],
                         target_concept_name=r["target_concept_name"], target_domain_id=r["target_domain_id"],
                         equivalence=r["equivalence"], reviewed_by=r["reviewed_by"], reviewed_at=r["reviewed_at"],
+                        frequency=r["frequency"], values_to_llm=r["values_to_llm"] == 1,
                     )
                     for r in conn.execute("SELECT * FROM mapping ORDER BY project, source_vocabulary_id, source_code")
                 ]

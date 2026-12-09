@@ -500,7 +500,10 @@ class Pipeline:
             return None
         project = str(self.ws.root)
         try:
-            n = memory.record(project, self.cfg.name, decisions, self.cfg.privacy.min_cell_count)
+            # this project's descriptions may reach other projects' prompts only if its own values may
+            # reach a model at all
+            values = self.cfg.privacy.send_values_to_llm and self.cfg.llm.provider != "none"
+            n = memory.record(project, self.cfg.name, decisions, self.cfg.privacy.min_cell_count, values_to_llm=values)
         except Exception as e:  # noqa: BLE001 - a shared file another process holds, a read-only disk, ...
             self.log(f"  ! mapping memory {memory.path} not updated: {e}")
             self.ws.audit("mapping_memory_failed", path=str(memory.path), error=str(e))

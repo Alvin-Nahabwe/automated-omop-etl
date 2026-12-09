@@ -993,8 +993,9 @@ class _VocabMapper:
     """Maps the terms of one source vocabulary."""
 
     def __init__(self, searcher: _Searcher, llm: LLMClient, cfg: ProjectConfig, svid: str,
-                 memory: MappingMemory | None = None, memory_text: bool = False):
+                 memory: MappingMemory | None = None, memory_text: bool = False, project: str | None = None):
         self.s = searcher
+        self.project = project  # this project's key in the memory (its workspace path)
         self.llm = llm
         self.cfg = cfg
         self.svid = svid
@@ -1111,7 +1112,7 @@ class _VocabMapper:
         auto = self.cfg.mapping.memory_auto_approve and in_domain and t.auto_approve
         n = len({r.project for r in same})
         r = same[0]
-        why = (f"Reviewers mapped the same term to this concept {r.where()}"
+        why = (f"Reviewers mapped the same term to this concept {r.where(self.project)}"
                + (f" and in {n - 1} other project(s)" if n > 1 else "") + ".")
         if not in_domain:
             why += (f" (A {cand.domain_id} concept, not {t.target_domain}: the record moves to the table of the "
@@ -1150,8 +1151,8 @@ class _VocabMapper:
             ids.add(cand.concept_id)
             if cand.concept_id not in supported:
                 self.recalled_only.setdefault(t.source_code, set()).add(cand.concept_id)
-            term = (f"{json.dumps(r.source_name, ensure_ascii=False)} -> " if self.memory_text
-                    else "a similar term -> ")
+            term = (f"{json.dumps(r.source_name, ensure_ascii=False)} -> "
+                    if self.memory_text and r.text_allowed(self.cfg.privacy.min_cell_count) else "a similar term -> ")
             lines.append(f"{term}{cand.concept_id} | {cand.concept_name} | {cand.domain_id}"
                          + ("" if r.score >= 1 else f" (similarity {r.score:.2f})")
                          + ("" if r.source_vocabulary_id == t.source_vocabulary_id
@@ -1279,7 +1280,7 @@ def map_terms(
         by_vocab.setdefault(t.source_vocabulary_id, []).append(t)
     decided: dict[tuple[str, str], MappingDecision] = {}
     for svid in sorted(by_vocab):
-        vm = _VocabMapper(searcher, llm, cfg, svid, memory, memory_text)
+        vm = _VocabMapper(searcher, llm, cfg, svid, memory, memory_text, str(ws.root) if ws is not None else None)
         result = vm.run(by_vocab[svid])
         decided.update({(svid, code): d for code, d in result.items()})
         if ws is not None:
