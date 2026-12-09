@@ -21,14 +21,20 @@ from psycopg.rows import tuple_row
 
 from .cdm.ddl import _DEFINED_SIGNATURES, create_etl_tables
 from .config import ProjectConfig
-from .db import Schemas, execute, rollback_only, short_error
+from .db import Schemas, execute, qi, rollback_only, short_error
 from .etl.session import apply_session
-from .models import TableMapping
-from .vocab.evaluate import paren, source_from_sql
+from .models import KeySpec, TableMapping
+from .vocab.evaluate import paren, source_from_sql, source_ref
 
 # a reference to a whole row in a stored query (PostgreSQL's node text): its type is the row type
 _WHOLE_ROW = re.compile(r"\{VAR :varno \d+ :varattno 0 :vartype (\d+)")
 TIMEOUT_MS = 30_000
+# PostgreSQL's volatile functions that change and read nothing outside their own result (random
+# numbers, the clock): every other volatile function of PostgreSQL or of an extension is refused.
+# Any other, including one a new PostgreSQL release adds, is refused until it is judged and listed
+# here; tests/test_design.py checks that each listed one exists and is volatile.
+VOLATILE_ALLOWED = ("random", "random_normal", "gen_random_uuid", "clock_timestamp", "timeofday",
+                    "array_sample", "array_shuffle")
 
 
 class IdentifierCheckError(Exception):
@@ -72,6 +78,100 @@ EXTENSIONS = ("pg_trgm",)
 _FIRST_NORMAL_OID = 16384
 
 
+# PostgreSQL's own functions that read what is outside their arguments (other tables' rows, other
+# sessions' queries, the catalogs and statistics, definitions, privileges, the server, the session
+# and its transaction), by name, whatever their volatility. tests/test_design.py lists every other
+# STABLE function of PostgreSQL, and every IMMUTABLE one of these name roots, so one a new release
+# adds is judged.
+CATALOG_READERS = (
+    r"^((table|schema|database|query|cursor)_to_xml.*|pg_stat_get_.*|pg_get_.*|pg_cursor|pg_prepared_statement"
+    r"|pg_mcv_list.*|has_.*_privilege|pg_has_role|pg_relation_.*|pg_tablespace_.*|pg_identify_object.*"
+    r"|pg_describe_object|pg_filenode_relation|pg_sequence_.*|pg_options_to_table|pg_event_trigger_.*"
+    r"|pg_extension_.*|pg_index.*|pg_column_is_updatable|row_security_active|.*description|.*_is_visible"
+    r"|format_type|oidvectortypes|_pg_.*|pg_partition_.*|to_reg.*|inet_(client|server)_.*"
+    r"|current_(database|schemas?|setting|user|role|query)|session_user|system_user|getpgusername|version"
+    r"|pg_backend_pid|pg_available_.*|pg_conf_load_time|pg_config|pg_current_.*|pg_input_.*|pg_listening_channels"
+    r"|pg_postmaster_start_time|pg_settings_get_flags|pg_show_all_settings|pg_trigger_depth|txid_.*"
+    r"|pg_snapshot_.*|pg_visible_in_snapshot|pg_xact_.*|pg_jit_available|pg_is_in_recovery|pg_last_.*"
+    r"|pg_(safe_snapshot_)?blocking_pids|pg_isolation_test_session_is_blocked|pg_my_temp_schema"
+    r"|pg_is_other_temp_schema|pg_notification_queue_usage|pg_collation_for|pg_column_compression"
+    r"|pg_ddl_command.*|pg_dependencies.*|pg_ndistinct.*|pg_node_tree.*|aclexplode)$"
+)
+# PostgreSQL's types that name its own objects (reg*, oid and its vectors), hold catalog names
+# (name), print role names (aclitem) or number transactions (xid, xid8): a value of one of them
+# turns a number or a string into what the catalogs or the server hold, so spec SQL may not use
+# one, or a function that takes or returns one, or a value whose type holds one (an array, a
+# domain, a range, or a composite with such a column). The row types of PostgreSQL's own tables
+# and views are refused too.
+CATALOG_HANDLE_TYPES = r"^_?(reg[a-z]*|oid|oidvector|name|aclitem|xid|xid8)$"
+# in a stored query (PostgreSQL's node text): the functions a node calls and the relations it reads
+_CALLED = re.compile(r":(funcid|opfuncid|aggfnoid|winfnoid|opno) (\d+)")
+_OPNOS = re.compile(r":opnos \(o ([0-9 ]+)\)")
+_RELID = re.compile(r":relid (\d+)")
+# the type of every node's value (a column, a constant, a cast, a function's result), and the lists
+# of column types of a VALUES list or a function in FROM
+# (:rctype is a row comparison's kind, not a type)
+_TYPED = re.compile(r":(?!rctype )[a-z_]*type(?:id)? (\d+)")
+_TYPE_LISTS = re.compile(r":[a-z_]*types \(o ([0-9 ]+)\)")
+# a lock on the rows read (FOR UPDATE, FOR SHARE and their variants)
+_LOCKS = re.compile(r":hasForUpdate true|:rowMarks \(")
+# the functions a stored query calls, operators by the function they run
+_PROCS = """procs AS (SELECT unnest(%(funcs)s::oid[]) AS id
+                      UNION SELECT oprcode::oid FROM pg_operator WHERE oid = ANY(%(ops)s::oid[]))"""
+
+
+def _stored_query(conn: psycopg.Connection, view: int) -> str:
+    with conn.cursor(row_factory=tuple_row) as cur:
+        cur.execute("SELECT ev_action::text FROM pg_rewrite WHERE ev_class = %s", [view])
+        return "\n".join(action for (action,) in cur.fetchall())
+
+
+def _listed_types(query: str) -> set[int]:
+    """The types in the column type lists of a stored query."""
+    return {int(n) for group in _TYPE_LISTS.findall(query) for n in group.split()}
+
+
+def _types(query: str) -> set[int]:
+    """The types of the values in a stored query."""
+    return {int(n) for n in _TYPED.findall(query)} | _listed_types(query)
+
+
+def _calls_and_reads(query: str) -> tuple[set[int], set[int], set[int]]:
+    """``(functions, operators, relations)`` named in a stored query: every call of a function,
+    operator, aggregate and window function, and every table read, subqueries and CTEs included.
+    PostgreSQL records no dependency on its pinned objects (those initdb creates), so these are not
+    all in ``pg_depend``."""
+    funcs = {int(n) for f, n in _CALLED.findall(query) if f != "opno"}
+    ops = {int(n) for f, n in _CALLED.findall(query) if f == "opno"}
+    ops |= {int(n) for group in _OPNOS.findall(query) for n in group.split()}
+    return funcs, ops, {int(n) for n in _RELID.findall(query)}
+
+
+def _calls_canary(conn: psycopg.Connection, tag: str) -> None:
+    """Fail unless the calls, reads, types and locks of a known query are found in its stored form:
+    a function, a window function, an aggregate in a subquery, an operator, the operators of a row
+    comparison, a table, the types of nodes and of a column definition list, and a row lock."""
+    view = _create_view(conn, f"omop_agent_calls_v_{tag}",
+                        "SELECT length(c.relname::text) + count(*) OVER () AS c,"
+                        " (SELECT max(x.relpages) FROM pg_catalog.pg_class x) AS m,"
+                        " (c.relpages, c.relnatts) < (1, 2) AS r,"
+                        " (SELECT y.b FROM json_to_record('{}') AS y(a numeric, b integer)) AS j,"
+                        " (SELECT 1 FROM pg_catalog.pg_class z LIMIT 1 FOR SHARE) AS k FROM pg_catalog.pg_class c")
+    query = _stored_query(conn, view)
+    funcs, ops, rels = _calls_and_reads(query)
+    with conn.cursor(row_factory=tuple_row) as cur:
+        cur.execute("SELECT 'pg_catalog.length(text)'::regprocedure::oid, 'pg_catalog.count()'::regprocedure::oid,"
+                    " 'pg_catalog.max(integer)'::regprocedure::oid, 'pg_catalog.+(integer,bigint)'::regoperator::oid,"
+                    " 'pg_catalog.<(integer,integer)'::regoperator::oid,"
+                    " 'pg_catalog.<(smallint,integer)'::regoperator::oid, 'pg_catalog.pg_class'::regclass::oid")
+        row = cur.fetchone()
+    # relname is of type name (19), relpages of integer (23), and the cast to text gives text (25);
+    # numeric (1700) is only in the column definition list
+    if (row is None or not ({row[0], row[1], row[2]} <= funcs and {row[3], row[4], row[5]} <= ops and row[6] in rels)
+            or not {19, 23, 25} <= _types(query) or 1700 not in _listed_types(query) or not _LOCKS.search(query)):
+        raise IdentifierCheckError("this PostgreSQL version stores queries in a form the check does not read")
+
+
 def _refuse_what_cannot_be_followed(conn: psycopg.Connection, schemas: Schemas, view: int) -> None:
     """Raise unless everything the view depends on is something whose reads the check sees: a
     table of the source, ETL or vocabulary schema (the schemas spec SQL reads; a view there could
@@ -79,7 +179,12 @@ def _refuse_what_cannot_be_followed(conn: psycopg.Connection, schemas: Schemas, 
     object PostgreSQL itself defines, an object of an extension in :data:`EXTENSIONS`, or one of
     the build's helper functions in the ETL schema (by signature: another function of the same
     name is not one of them). Any other function may read any table, and its
-    reads are not in the view's dependencies."""
+    reads are not in the view's dependencies. The functions it calls must also act on nothing
+    outside the row (no volatile function but :data:`VOLATILE_ALLOWED`, and none of
+    :data:`CATALOG_READERS`), every table it reads must be one of those schemas' tables, no value
+    it has or function it calls may be of a type :data:`CATALOG_HANDLE_TYPES` refuses, and it may
+    lock no row: these are read from the stored query, since PostgreSQL's pinned objects are not in
+    its dependencies."""
     readable = [schemas.src, schemas.etl, schemas.vocab]
     with conn.cursor(row_factory=tuple_row) as cur:
         # pg_identify_object gives the schema name quoted where it needs quoting
@@ -105,11 +210,65 @@ def _refuse_what_cannot_be_followed(conn: psycopg.Connection, schemas: Schemas, 
              "first_normal": _FIRST_NORMAL_OID, "etl": schemas.etl, "helpers": list(_DEFINED_SIGNATURES)},
         )
         refused = cur.fetchall()
+        query = _stored_query(conn, view)
+        funcs, ops, rels = _calls_and_reads(query)
+        cur.execute(
+            f"""WITH {_PROCS}
+               SELECT DISTINCT o.type, o.identity FROM procs JOIN pg_proc p ON p.oid = procs.id
+               CROSS JOIN LATERAL pg_identify_object('pg_proc'::regclass, p.oid, 0) o
+               WHERE (p.provolatile = 'v' AND NOT (p.oid < %(first_normal)s AND p.proname = ANY(%(volatile_ok)s)))
+                  OR (p.oid < %(first_normal)s AND p.proname ~ %(readers)s)""",
+            {"funcs": sorted(funcs), "ops": sorted(ops), "first_normal": _FIRST_NORMAL_OID,
+             "volatile_ok": list(VOLATILE_ALLOWED), "readers": CATALOG_READERS},
+        )
+        acting = cur.fetchall()
+        # every type a value of the query has, or a function it calls takes or returns (OUT columns
+        # included), and every type those hold (an array's elements, a domain's base type, a range's
+        # subtype, a composite's columns): none may be a catalog-handle type or a row type of
+        # PostgreSQL's own tables and views, since printing or reading such a value reads the catalogs
+        cur.execute(
+            f"""WITH RECURSIVE {_PROCS},
+                    reach(oid) AS (
+                        SELECT unnest(%(types)s::oid[])
+                        UNION SELECT unnest(COALESCE(p.proallargtypes, p.proargtypes::oid[]) || p.prorettype)
+                              FROM procs JOIN pg_proc p ON p.oid = procs.id
+                        UNION SELECT n.x FROM reach r JOIN pg_type t ON t.oid = r.oid CROSS JOIN LATERAL (
+                            SELECT t.typelem UNION ALL SELECT t.typbasetype
+                            UNION ALL SELECT a.atttypid FROM pg_attribute a
+                                      WHERE a.attrelid = t.typrelid AND a.attnum > 0 AND NOT a.attisdropped
+                            UNION ALL SELECT g.rngsubtype FROM pg_range g WHERE g.rngtypid = t.oid
+                            UNION ALL SELECT g.rngtypid FROM pg_range g WHERE g.rngmultitypid = t.oid) n(x)
+                        WHERE n.x <> 0)
+               SELECT 'a value of type ' || format_type(t.oid, NULL) FROM reach JOIN pg_type t ON t.oid = reach.oid
+               WHERE t.oid < %(first_normal)s AND (t.typname ~ %(handles)s OR t.typrelid <> 0)""",
+            {"types": sorted(_types(query)), "funcs": sorted(funcs), "ops": sorted(ops),
+             "first_normal": _FIRST_NORMAL_OID, "handles": CATALOG_HANDLE_TYPES},
+        )
+        handles = sorted(h for (h,) in cur.fetchall())
+        cur.execute(
+            """SELECT DISTINCT o.type, o.identity FROM pg_class c
+               CROSS JOIN LATERAL pg_identify_object('pg_class'::regclass, c.oid, 0) o
+               WHERE c.oid = ANY(%(rels)s::oid[]) AND c.oid <> %(view)s
+                 AND NOT (c.relnamespace IN (SELECT oid FROM pg_namespace WHERE nspname = ANY(%(readable)s))
+                          AND c.relkind IN ('r', 'p', 'f'))""",
+            {"rels": sorted(rels), "view": view, "readable": readable},
+        )
+        refused += cur.fetchall()
+    if acting:
+        kind, identity = sorted(acting)[0]
+        raise IdentifierCheckError(f"it calls {kind} {identity}, which acts on or reads what is outside the row "
+                                   "it is evaluated for (a volatile function, or one that reads other tables, "
+                                   "the session, the server or the catalogs), and spec SQL may not")
     if refused:
-        kind, identity = refused[0]
+        kind, identity = sorted(refused)[0]
         raise IdentifierCheckError(f"it uses {kind} {identity}, whose reads the check cannot follow; only the "
                                    "tables of the source, ETL and vocabulary schemas, the database's own functions "
                                    "and the build's helper functions may be used")
+    if _LOCKS.search(query):
+        raise IdentifierCheckError("it locks the rows it reads (FOR UPDATE or FOR SHARE), and spec SQL may not")
+    if handles:
+        raise IdentifierCheckError(f"it uses {handles[0]}, which turns values into the names of the database's "
+                                   "own objects or reads them, and spec SQL may not")
 
 
 def source_reads(
@@ -139,8 +298,12 @@ def source_reads(
             # EXPLAIN does the same): the ones a site installed may be from an older release
             with conn.transaction():
                 create_etl_tables(conn, schemas)
+            role = cfg.target.etl_role if cfg is not None else None
+            if role:  # names resolve as they do for the build's steps, which run as this role
+                execute(conn, f"SET LOCAL ROLE {qi(role)}")
             apply_session(conn, cfg)  # the SQL is read as the build reads it
             _check_canary(conn, tag)
+            _calls_canary(conn, tag)
             view = _create_view(conn, f"omop_agent_reads_{tag}", select)
             _refuse_what_cannot_be_followed(conn, schemas, view)
             with conn.cursor(row_factory=tuple_row) as cur:
@@ -203,3 +366,63 @@ def identifier_reads(
         elif schema == schemas.etl and (table, column) in KEY_COPIES:
             out.add(f"{schema}.{table}.{column} (a copy of a source key, which may be one)")
     return sorted(out)
+
+
+# how the validator, the repair agent and the build name a refusal of the scope check
+SCOPE_REFUSED = "its SQL may use only the project's source, ETL and vocabulary tables and the allowed functions"
+
+
+SQL_UNREADABLE = "the database cannot read its SQL"
+
+
+class SQLScopeError(Exception):
+    """The SQL of a mapping or key uses something outside its project (``refused``), or the
+    database could not read it (it does not compile, or the check could not run): either way it is
+    not planned or run. ``str()`` is the reason, with :data:`SCOPE_REFUSED` or :data:`SQL_UNREADABLE`
+    in front."""
+
+    def __init__(self, detail: str, refused: bool = True) -> None:
+        super().__init__(f"{SCOPE_REFUSED if refused else SQL_UNREADABLE}: {detail}")
+        self.detail = detail
+        self.refused = refused
+
+
+def mapping_scope(conn: psycopg.Connection, schemas: Schemas, tm: TableMapping, cfg: ProjectConfig | None = None,
+                  timeout_ms: int = TIMEOUT_MS) -> None:
+    """Raise :class:`SQLScopeError` unless all the SQL of ``tm`` (every field, the joins with their
+    conditions, the filter and the dedup order) reads only the project's source, ETL and vocabulary
+    schemas and calls only what :func:`_refuse_what_cannot_be_followed` allows. The database says
+    what the query uses: it is put in a temporary view that is never executed and always rolled back."""
+    exprs = [f.expression for f in tm.fields
+             if f.kind not in ("null", "auto_id") and f.expression and f.expression.strip()]
+    select = "SELECT " + (",\n".join(f"{paren(e)} AS c{n}" for n, e in enumerate(exprs)) or "1")
+    if tm.dedup_order and tm.dedup_order.strip():  # where the build writes it (compiler: RANK() OVER)
+        select += f",\n RANK() OVER (ORDER BY {tm.dedup_order}\n) AS dedup"  # \n: a trailing -- comment
+    _check_scope(conn, schemas, f"{select}\n{source_from_sql(tm, cfg.etl if cfg is not None else None)}",
+                 cfg, timeout_ms)
+
+
+def key_scope(conn: psycopg.Connection, schemas: Schemas, key: KeySpec, cfg: ProjectConfig | None = None,
+              timeout_ms: int = TIMEOUT_MS) -> None:
+    """:func:`mapping_scope` for a person or visit key."""
+    _check_scope(conn, schemas, f"SELECT {paren(key.expression)}::text\nFROM {source_ref(key.table)}", cfg, timeout_ms)
+
+
+def _check_scope(conn: psycopg.Connection, schemas: Schemas, sql: str, cfg: ProjectConfig | None,
+                 timeout_ms: int) -> None:
+    try:
+        with rollback_only(conn, timeout_ms):
+            with conn.transaction():  # the helpers this release defines, as the build installs them
+                create_etl_tables(conn, schemas)
+            role = cfg.target.etl_role if cfg is not None else None
+            if role:  # names resolve as they do for the build's steps, which run as this role
+                execute(conn, f"SET LOCAL ROLE {qi(role)}")
+            apply_session(conn, cfg)  # the SQL is read as the build reads it
+            tag = uuid.uuid4().hex[:12]
+            _calls_canary(conn, tag)
+            view = _create_view(conn, f"omop_agent_scope_{tag}", schemas.render(sql))
+            _refuse_what_cannot_be_followed(conn, schemas, view)
+    except IdentifierCheckError as e:
+        raise SQLScopeError(str(e)) from e
+    except psycopg.Error as e:  # read by the parser only: its errors quote the SQL, not the data
+        raise SQLScopeError(short_error(e), refused=False) from e

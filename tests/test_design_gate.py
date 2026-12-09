@@ -763,3 +763,26 @@ def test_a_failed_stage_keeps_the_sql_out_of_what_viewers_see(designed, monkeypa
     assert "lock timeout" in state and SQL_LITERAL not in state and "LINE 1" not in state
     failed = [e for e in ws.read_audit() if e["event"] == "stage_failed"]
     assert failed and all(SQL_LITERAL not in json.dumps(e) for e in failed)
+
+
+@pytest.mark.postgres
+def test_the_vocabulary_re_measure_runs_only_what_the_build_would(designed, monkeypatch):
+    """After repair the coverage measure executes the spec's mappings; one the build refused for
+    reading outside the project stays in the spec, and is left out of the measure."""
+    import omop_agent.vocab.evaluate as evaluate
+
+    p = Pipeline(load_config(designed), log=lambda m: None)
+    try:
+        if not p.ws.vocab_eval_json.exists():
+            p.ws.vocab_eval_json.write_text("{}")
+        measured: list = []
+        monkeypatch.setattr(evaluate, "evaluate_vocabulary", lambda conn, schemas, spec, cfg: measured.append(spec)
+                            or evaluate.VocabEvaluation())
+        spec = p.load_spec()
+        tm = spec.mapping_for("measurement")
+        tm.where = f"table_to_xml('{p.schemas.src}.individuals'::regclass, true, false, '') IS NOT NULL"
+        p._refresh_vocab_evaluation(spec)
+        assert measured and not [t for t in measured[0].table_mappings if t.target_table == "measurement"]
+        assert [t for t in measured[0].table_mappings if t.target_table == "person"]
+    finally:
+        p.close()

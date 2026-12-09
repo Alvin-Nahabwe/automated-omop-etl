@@ -989,7 +989,7 @@ def test_update_field_mapping(repair_env):
 
     out = update({"target_table": "visit_occurrence", "target_field": "visit_end_date", "kind": "expression",
                   "expression": "v.no_such_column::date", "rationale": "typo"})
-    assert out.startswith("REJECTED: EXPLAIN failed") and "no_such_column" in out
+    assert out.startswith("REJECTED: the database cannot read its SQL") and "no_such_column" in out
     assert update({"target_table": "visit_occurrence", "target_field": "bogus", "kind": "null",
                    "rationale": "x"}).startswith("REJECTED")
     assert update({"target_table": "specimen", "target_field": "specimen_id", "kind": "auto_id",
@@ -1109,6 +1109,10 @@ def test_identifier_keyed_mappings_stay_editable(repair_env):
     loading = tm.model_copy(update={"fields": [f.model_copy(update={"expression": "i.phone"})
                                                if f.target_field == "person_source_value" else f for f in tm.fields]})
     assert "individuals.phone" in _pii_tokens(state, loading)
+    quoted = loading.model_copy(update={"fields": [f.model_copy(update={"expression": f.expression.replace("i.phone", 'i."phone"')})
+                                                   if f.expression else f for f in loading.fields]})
+    assert not any("i.phone" in (f.expression or "") for f in quoted.fields)
+    assert "individuals.phone" in _pii_tokens(state, quoted)  # a quoted name is the column it names
     state.cfg = state.cfg.model_copy(update={"privacy": state.cfg.privacy.model_copy(
         update={"not_pii_columns": ["individuals.phone"]})})
     assert "individuals.phone" not in _pii_tokens(state, loading)
@@ -1143,7 +1147,8 @@ def test_repair_refuses_reads_the_identifier_check_cannot_judge(repair_env):
             out = tools["update_field_mapping"].invoke({"target_table": "person", "target_field": "person_source_value",
                                                         "kind": "expression", "expression": expression,
                                                         "rationale": "x"})
-            assert out.startswith("REJECTED:") and "could not check which source columns" in out, (expression, out)
+            assert out.startswith("REJECTED:") and ("whose reads the check cannot follow" in out
+                                                    or "could not check which source columns" in out), (expression, out)
     finally:
         execute(state.conn, f"DROP TABLE {src}.extra; DROP FUNCTION {src}.lookup(text)")
         state.conn.commit()
@@ -1537,3 +1542,61 @@ def test_build_history_spots_lost_records_and_blanked_fields():
     assert h.losses(run(2986), report(False)) == ["measurement loaded 2986 rows, 6400 before"]
     lost = h.losses(run(6400), report(True))
     assert len(lost) == 1 and "no longer apply" in lost[0]
+
+
+@pytest.mark.postgres
+def test_repair_refuses_spec_sql_outside_the_project(repair_env):
+    """The repair agent's edits are checked by the database for what all of the mapping's SQL reads,
+    not only the values it loads: a dedup order reading another schema is refused."""
+    state, tools = repair_env
+    other = state.schemas.src[:-3] + "otherproj"
+    execute(state.conn, f'CREATE SCHEMA "{other}"; CREATE TABLE "{other}".individuals AS '
+                        f"SELECT * FROM {state.schemas.src}.individuals")
+    state.conn.commit()
+    try:
+        tm = state.spec.mapping_for("person").model_dump(mode="json")
+        tm["dedup_order"] = (f'(SELECT MIN(o.phone) FROM "{other}".individuals o '
+                             "WHERE o.individual_id = i.individual_id)")
+        out = tools["replace_table_mapping"].invoke({"target_table": "person", "mapping_yaml": yaml.safe_dump(tm),
+                                                     "rationale": "x"})
+        assert out.startswith("REJECTED:") and "may use only the project's" in out, out
+    finally:
+        execute(state.conn, f'DROP SCHEMA "{other}" CASCADE')
+        state.conn.commit()
+
+
+@pytest.mark.postgres
+def test_repair_checks_before_it_plans_or_counts(repair_env, monkeypatch):
+    """The repair agent's edit is checked before its EXPLAIN and its dry-run counts, whose errors
+    and numbers go back to the model."""
+    import omop_agent.quality.repair as repair
+
+    state, tools = repair_env
+    order: list[str] = []
+    scope, validate = repair.scope_issue, repair.validate_mapping
+    monkeypatch.setattr(repair, "scope_issue", lambda *a, **k: (order.append("check"), scope(*a, **k))[1])
+    monkeypatch.setattr(repair, "validate_mapping", lambda *a, **k: (order.append("plan"), validate(*a, **k))[1])
+    tools["update_field_mapping"].invoke({"target_table": "visit_occurrence", "target_field": "visit_end_date",
+                                          "kind": "expression", "expression": "v.visit_date::date",
+                                          "rationale": "x"})
+    assert order and order[0] == "check", order
+
+
+def test_the_repair_agent_reads_quoted_names_as_columns_but_not_as_known_identifiers():
+    """Which columns a mapping reads is read from its SQL with quoted names as the names they are,
+    strings and comments left out."""
+    from omop_agent.quality.repair import _context_identifiers, _tokens
+
+    assert _tokens('i."First Name" || \'"x"\' /* "y" */') == {"i", "first name"}
+    # an error message is told only the names the SQL writes bare: a quoted name may be a value
+    assert "Patient Name" not in _context_identifiers('SELECT "Patient Name" FROM x')
+
+
+def test_an_error_echoing_a_value_the_sql_quotes_as_a_name_is_redacted():
+    """A quoted name in the SQL can hold any text, so an error that echoes it is redacted."""
+    from omop_agent.quality.repair import WITHHELD, redact_error
+
+    out = redact_error('time zone "Wafula Mwangi" not recognized', context='SELECT 1 AS "Wafula Mwangi"')
+    assert "Wafula" not in out and WITHHELD in out, out
+    out = redact_error('time zone "Wafula" not recognized', context='SELECT 1 AS "Wafula"')
+    assert "Wafula" not in out and WITHHELD in out, out

@@ -302,6 +302,8 @@ def test_a_server_that_stays_down_is_unavailable_after_the_retries():
     assert len(n) == 3
 
 
+# credentials in a plain-http address to another machine are refused unless the site allows them
+# (llm.allow_http_key); the tests that use one allow it, so what they test is the scrubbing
 SECRET_URL = "http://user:pw-secret@llm:8080/v1?token=q-secret"
 
 
@@ -332,7 +334,7 @@ def test_errors_never_carry_the_url_credentials(failure, tmp_path, caplog):
     # httpx's own INFO request line quotes the full URL
     caplog.set_level("WARNING")
     with pytest.raises((LLMError, LLMUnavailable)) as e:
-        llm_for(server, ws, base_url=SECRET_URL).structured(stage="s", key="k", system="", prompt="p", output=Answer)
+        llm_for(server, ws, base_url=SECRET_URL, allow_http_key=True).structured(stage="s", key="k", system="", prompt="p", output=Answer)
     msg = str(e.value)
     audit = ws.audit_log.read_text() if ws.audit_log.exists() else ""
     for text in (msg, audit, caplog.text):
@@ -390,7 +392,7 @@ def test_a_secret_at_the_cut_is_scrubbed_before_cutting(status):
         return httpx.Response(status, text="x" * 494 + "pwSECRETVALUE")
 
     with pytest.raises(LLMError) as e:
-        llm_for(server, base_url=url).structured(stage="s", key="k", system="", prompt="p", output=Answer)
+        llm_for(server, base_url=url, allow_http_key=True).structured(stage="s", key="k", system="", prompt="p", output=Answer)
     assert "pwSECR" not in str(e.value), str(e.value)[-40:]
 
 
@@ -398,7 +400,7 @@ def test_a_secret_at_the_cut_is_scrubbed_before_cutting(status):
 def test_an_unusable_url_is_an_llm_error_without_credentials(host):
     url = f"http://user:pw-secret@{host}:8080/v1"
     with pytest.raises(LLMError) as e:
-        llm_for(Server(reply("{}")), base_url=url).structured(stage="s", key="k", system="", prompt="p", output=Answer)
+        llm_for(Server(reply("{}")), base_url=url, allow_http_key=True).structured(stage="s", key="k", system="", prompt="p", output=Answer)
     assert "pw-secret" not in str(e.value) and e.value.__cause__ is None and e.value.__suppress_context__
 
 
@@ -539,10 +541,10 @@ def test_the_served_model_lookup_names_the_server_without_credentials(caplog):
         raise httpx.ConnectError(f"cannot connect to {request.url}", request=request)
 
     caplog.set_level("WARNING")
-    assert llm_for(refuses, base_url=SECRET_URL).answer_identity() is None
+    assert llm_for(refuses, base_url=SECRET_URL, allow_http_key=True).answer_identity() is None
     assert "pw-secret" not in caplog.text and "q-secret" not in caplog.text and "http://llm:8080" in caplog.text
     for host in ("ll\x00m", "ex\udcff.com"):
-        assert llm_for(Server(), base_url=f"http://user:pw-secret@{host}:8080/v1").answer_identity() is None
+        assert llm_for(Server(), base_url=f"http://user:pw-secret@{host}:8080/v1", allow_http_key=True).answer_identity() is None
     assert "pw-secret" not in caplog.text
 
 
@@ -579,7 +581,135 @@ def test_no_credential_reaches_the_log_at_any_level(level, caplog):
         return httpx.Response(200, json=reply('{"value": 1}'))
 
     caplog.set_level(level)  # the root logger, as basicConfig(level=...) sets it
-    llm = llm_for(ok, base_url=SECRET_URL)
+    llm = llm_for(ok, base_url=SECRET_URL, allow_http_key=True)
     assert llm.answer_identity()["served_model"] == "m"
     assert llm.structured(stage="s", key="k", system="", prompt="p", output=Answer).value == 1
     assert "pw-secret" not in caplog.text and "q-secret" not in caplog.text, caplog.text
+
+
+@pytest.mark.parametrize("url", ["http://10.0.0.5:8080/v1", "http://llm:8080/v1", "http://localhost.example.org/v1",
+                                 "HTTP://10.0.0.5/v1"])
+def test_the_api_key_is_never_sent_over_plain_http_to_another_machine(url, monkeypatch):
+    """A key set for the model server stays unsent while llm.base_url is plain http to another host:
+    every call refuses before a request is made, and the client carries no Authorization header."""
+    monkeypatch.setenv("OMOP_AGENT_LLM_API_KEY", "sk-PLAINHTTP")
+    server = Server(reply('{"value": 1}'))
+    llm = OpenAICompatibleLLM(LLMConfig(base_url=url), client=httpx.Client(transport=httpx.MockTransport(server)))
+    assert "authorization" not in OpenAICompatibleLLM(LLMConfig(base_url=url)).client.headers
+    with pytest.raises(LLMError) as e:
+        llm.structured(stage="s", key="k", system="", prompt="p", output=Answer)
+    assert "llm.allow_http_key" in str(e.value) and "https" in str(e.value)
+    assert llm.answer_identity() is None
+    assert server.requests == []
+
+
+@pytest.mark.parametrize("url", ["https://10.0.0.5:8080/v1", "http://127.0.0.1:8080/v1", "http://127.8.0.1/v1",
+                                 "http://localhost:11434/v1", "http://[::1]:8080/v1"])
+def test_the_api_key_is_sent_over_https_or_to_this_machine(url, monkeypatch):
+    monkeypatch.setenv("OMOP_AGENT_LLM_API_KEY", "sk-FINE")
+    assert OpenAICompatibleLLM(LLMConfig(base_url=url)).client.headers["authorization"] == "Bearer sk-FINE"
+
+
+def test_plain_http_to_another_machine_works_without_a_key_or_when_allowed(monkeypatch):
+    server = Server(reply('{"value": 1}'))
+    assert llm_for(server, base_url="http://10.0.0.5:8080/v1").structured(
+        stage="s", key="k", system="", prompt="p", output=Answer).value == 1
+    monkeypatch.setenv("OMOP_AGENT_LLM_API_KEY", "sk-ALLOWED")
+    cfg = LLMConfig(base_url="http://10.0.0.5:8080/v1", allow_http_key=True)
+    assert OpenAICompatibleLLM(cfg).client.headers["authorization"] == "Bearer sk-ALLOWED"
+    server = Server(reply('{"value": 2}'))
+    assert llm_for(server, base_url="http://10.0.0.5:8080/v1", allow_http_key=True).structured(
+        stage="s", key="k", system="", prompt="p", output=Answer).value == 2
+
+
+@pytest.mark.parametrize("url", ["http://user:s3cret@10.0.0.5:8080/v1", "http://10.0.0.5:8080/v1?api_key=s3cret"])
+def test_credentials_written_in_the_url_are_never_sent_over_plain_http_to_another_machine(url, monkeypatch):
+    monkeypatch.delenv("OMOP_AGENT_LLM_API_KEY", raising=False)
+    server = Server(reply('{"value": 1}'))
+    llm = OpenAICompatibleLLM(LLMConfig(base_url=url), client=httpx.Client(transport=httpx.MockTransport(server)))
+    with pytest.raises(LLMError) as e:
+        llm.structured(stage="s", key="k", system="", prompt="p", output=Answer)
+    assert "llm.allow_http_key" in str(e.value) and "s3cret" not in str(e.value)
+    assert llm.answer_identity() is None  # the model list is not asked for either
+    assert server.requests == []
+
+
+@pytest.mark.parametrize("url", ["ftp://10.0.0.5/v1", "ws://localhost/v1", "10.0.0.5:8080/v1"])
+def test_the_api_key_is_sent_only_where_https_or_this_machine_is_certain(url, monkeypatch):
+    """Only https, or http to this machine, carries the key: any other scheme is refused."""
+    monkeypatch.setenv("OMOP_AGENT_LLM_API_KEY", "sk-ODD")
+    assert "authorization" not in OpenAICompatibleLLM(LLMConfig(base_url=url)).client.headers
+
+
+def test_llm_check_reports_the_refusal_without_a_wrong_hint(monkeypatch):
+    monkeypatch.setenv("OMOP_AGENT_LLM_API_KEY", "sk-PLAINHTTP")
+    llm = OpenAICompatibleLLM(LLMConfig(base_url="http://10.0.0.5:8080/v1"))
+    ok, detail = llm.schema_accepted(Answer)
+    assert not ok and "llm.allow_http_key" in detail and "structured_output" not in detail
+
+
+@pytest.fixture
+def private_ca_server(tmp_path):
+    """An https chat-completions server on this machine whose certificate a private CA signed."""
+    import http.server
+    import shutil
+    import ssl
+    import subprocess
+    import threading
+
+    if shutil.which("openssl") is None:
+        pytest.skip("openssl is not installed")
+
+    def run(*args):
+        subprocess.run(["openssl", *args], check=True, capture_output=True, cwd=tmp_path)
+
+    run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "2",
+        "-subj", "/CN=omop-agent test CA", "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-addext", "subjectKeyIdentifier=hash")
+    run("req", "-newkey", "rsa:2048", "-nodes", "-keyout", "srv.key", "-out", "srv.csr", "-subj", "/CN=127.0.0.1")
+    (tmp_path / "ext.cnf").write_text("subjectAltName=IP:127.0.0.1\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+                                      "extendedKeyUsage=serverAuth\nauthorityKeyIdentifier=keyid\n")
+    run("x509", "-req", "-in", "srv.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-out", "srv.pem",
+        "-days", "2", "-extfile", "ext.cnf")
+    body = json.dumps(reply('{"value": 7}')).encode()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            self.rfile.read(int(self.headers.get("content-length", 0)))
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(tmp_path / "srv.pem", tmp_path / "srv.key")
+    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield f"https://127.0.0.1:{httpd.server_address[1]}/v1", tmp_path / "ca.pem"
+    httpd.shutdown()
+
+
+def test_https_to_a_server_whose_certificate_a_private_ca_signed(private_ca_server, monkeypatch):
+    """The remedy the key refusal names, https, works for a server on the site's network: llm.ca_file
+    names the CA that signed its certificate (the system's CAs do not know it)."""
+    url, ca = private_ca_server
+    monkeypatch.setenv("OMOP_AGENT_LLM_API_KEY", "sk-TLS")
+    with pytest.raises((LLMUnavailable, LLMError)):
+        llm = OpenAICompatibleLLM(LLMConfig(base_url=url, http_retries=0))
+        llm._sleep = lambda s: None
+        llm.structured(stage="s", key="k", system="", prompt="p", output=Answer)
+    llm = OpenAICompatibleLLM(LLMConfig(base_url=url, ca_file=ca))
+    assert llm.structured(stage="s", key="k", system="", prompt="p", output=Answer).value == 7
+
+
+def test_ca_file_is_read_relative_to_the_project(tmp_path):
+    from omop_agent.config import load_config
+
+    (tmp_path / "omop_agent.yaml").write_text(
+        "name: x\nsource: {type: csv, path: ./data}\ntarget: {url: 'postgresql://u@h/d'}\nllm: {ca_file: certs/ca.pem}\n")
+    assert load_config(tmp_path / "omop_agent.yaml").llm.ca_file == (tmp_path / "certs/ca.pem").resolve()

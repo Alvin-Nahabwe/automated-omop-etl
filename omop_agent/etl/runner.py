@@ -56,7 +56,7 @@ from ..cdm.spec import load_cdm_spec
 from ..config import ProjectConfig
 from ..db import Schemas, execute, fetch_all, fetch_one, qi, scalar, short_error
 from ..fsutil import atomic_write_text
-from ..models import ETLRunResult, ETLSpec, RoutedRows, TableLoadResult
+from ..models import ETLRunResult, ETLSpec, KeySpec, RoutedRows, TableLoadResult, TableMapping
 from ..workspace import Workspace, utcnow
 from .compiler import CompiledStep, compile_spec, target_tables
 from .policies import ROW_SITE
@@ -379,6 +379,36 @@ def _refuse_unsafe(steps: list[CompiledStep]) -> None:
             s.error = "refused: unsafe SQL in the spec: " + "; ".join(problems)
 
 
+def _refuse_out_of_scope(conn: psycopg.Connection, schemas: Schemas, steps: list[CompiledStep],
+                         cfg: ProjectConfig) -> None:
+    """Mark steps whose mappings or keys read or call something outside the project (as the
+    database records it, ``pii_reads.mapping_scope``) as errors, so they are not run. Checked here,
+    right before the build, because a spec can change after it was validated (hand edits, the
+    repair agent); a mapping or key that cannot be checked is refused too."""
+    from ..pii_reads import SQLScopeError, key_scope, mapping_scope
+
+    verdicts: dict[int, str | None] = {}
+    for s in steps:
+        if s.error:
+            continue
+        for origin in s.origins:
+            if not isinstance(origin, (TableMapping, KeySpec)):
+                continue  # custom SQL is a person's, and is warned about (README, "Privacy and safety")
+            if id(origin) not in verdicts:
+                try:
+                    if isinstance(origin, TableMapping):
+                        mapping_scope(conn, schemas, origin, cfg)
+                    else:
+                        key_scope(conn, schemas, origin, cfg)
+                    verdicts[id(origin)] = None
+                except SQLScopeError as e:
+                    what = origin.target_table if isinstance(origin, TableMapping) else f"key {origin.table}"
+                    verdicts[id(origin)] = f"{what}: {e}"
+            if verdicts[id(origin)]:
+                s.error = f"refused: {verdicts[id(origin)]}"
+                break
+
+
 def _skip_reason(step: CompiledStep, failed: set[str]) -> str | None:
     if not step.requires or step.requires not in failed:
         return None
@@ -427,6 +457,13 @@ def run_etl(
 
     create_cdm_tables(conn, schemas, include_vocab=False)
     create_etl_tables(conn, schemas, cfg.target.etl_role)
+    conn.commit()
+    # refused before anything is emptied or run: nothing of a refused mapping is executed
+    indexed = vocab_indexed(conn, schemas) if route_sources(spec) else True
+    steps = compile_spec(spec, schemas, cfg.cdm_source, etl=cfg.etl, vocab_indexed=indexed, strict=False)
+    _refuse_unsafe(steps)
+    _refuse_out_of_scope(conn, schemas, steps, cfg)
+
     # the route destinations too, and the tables an earlier build moved records to
     tables = sorted(set(target_tables(spec)) | set(route_targets(spec)) | _previous_tables(ws))
     if ws is not None:  # until etl_run.json names them, a cancelled build must not leave rows behind
@@ -436,9 +473,6 @@ def run_etl(
     execute(conn, f"DELETE FROM {qi(schemas.etl)}.build_facts")
     conn.commit()
 
-    indexed = vocab_indexed(conn, schemas) if route_sources(spec) else True
-    steps = compile_spec(spec, schemas, cfg.cdm_source, etl=cfg.etl, vocab_indexed=indexed, strict=False)
-    _refuse_unsafe(steps)
     if ws is not None:
         _write_sql(ws, steps, cfg)
 

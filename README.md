@@ -386,6 +386,64 @@ measures the build on synthetic sources of a million people and a full Athena vo
 
 ## Upgrading
 
+**A spec's SQL may use only its project's own tables, and functions that act on the row.** The
+design validator, the repair agent, the build and the coverage measure now ask PostgreSQL what all
+of a mapping's SQL uses (every field, join, filter and dedup order, and the person and visit keys),
+before anything plans or runs it (docs/architecture.md, "Keeping direct identifiers out of the
+CDM"). Refused: a table outside the project's source, ETL and vocabulary schemas, the system
+catalogs, a volatile function other than random numbers and the clock, PostgreSQL's functions that
+read other tables, sessions, the catalogs, the server or the session's own state, values of the
+types that name the database's own objects (`regclass`, `oid`, `name` and the like, also inside an
+array, a domain or a row) and functions that take or return them, and row locks. Among them are a
+named text-search configuration (`to_tsvector('english', x)`; `to_tsvector(x)` passes) and an
+encoding name (`convert_from(x, 'UTF8')`). SQL the database cannot read is reported as "the
+database cannot read its SQL" instead of "EXPLAIN failed". A spec that built before and uses any of
+these is refused at its next validation, and its mapping is not built: fix it in the review, or
+let the designer revise it. The check runs as `target.etl_role` when one is set, so that role
+needs the right to create temporary objects (PostgreSQL grants it to every role by default).
+Errors the validator sends back to the designing model withhold quoted values, as the repair
+agent's already did. Not run: an upgrade of an existing install; the change was checked with the
+test suite and the offline demo.
+
+**The model server's API key is sent only over https or to this machine.** With a key set
+(`OMOP_AGENT_LLM_API_KEY` or `llm.api_key_env`) and an `llm.base_url` that is plain `http://` to
+another machine, every model call now fails with a message saying so, and `omop-agent llm-check`
+reports it. A user, password or query string written in `llm.base_url` counts as a key, and with a
+key any address other than `https`, or `http` to this machine, is refused. Use an `https://`
+address (`llm.ca_file` names the certificate authority that signed a server's certificate when the
+authorities omop-agent trusts by default, those of the `certifi` package rather than the system's
+store, do not include it; with `llm.ca_file` only that authority is trusted), or set `llm.allow_http_key: true` in the project's `omop_agent.yaml` if the network
+between the two machines is yours. The bundle's `llm` service (`http://llm:8080/v1`) is not
+affected while no key is set; with `OMOP_AGENT_LLM_API_KEY` set for it, each project needs
+`llm.allow_http_key: true`. Not run: an upgrade of an existing install.
+
+**Sign-in remembers the browsers an account has used.** A successful sign-in sets a second
+cookie, `omop_agent_device`, sent only to `/login`. Repeated failed sign-ins for an account from
+other places no longer lock its owner out of the browser the account last signed in from; they
+still lock every other browser for 15 minutes. A browser keeps this across sign-outs until the
+account's password changes. Changing the web app's secret key makes every browser a new one
+again.
+
+**The mapping memory records each project's privacy settings.** The first time a project of the
+new version records its mappings, it adds two columns to the memory file (`mapping.memory_path`).
+A file the new version creates is readable by its owner only (0600; a folder it creates is 0700);
+an existing file loses other accounts' access when it is next opened, and keeps its owner's and
+group's, so a file a site shares through a group still works. Mapping only reads the file, and
+works on one it may read but not write. A file left open to other accounts that this account
+cannot change is reported in the run's log. A remembered term's description now goes into another
+project's prompts only if the project that recorded it lets its values reach a model
+(`privacy.send_values_to_llm`, and a `provider` other than `none`) under a privacy review that was
+approved for what it sends now (or is not needed), and the term was seen at least as often as the
+receiving project's `privacy.min_cell_count`. The setting is the one in force when the project last
+recorded: after turning `send_values_to_llm` off, run `omop-agent mapping-memory` for the project
+to withdraw its descriptions at once. Descriptions already sent in other projects' prompts stay in
+those projects' `work/llm_calls/`. Entries written by an earlier version carry neither setting, so
+their descriptions stay out of prompts until their project records its mappings again
+(`omop-agent mapping-memory`, or its next mapping stage); their concepts are still offered.
+An explanation of a mapping reused from another project names that project, no longer its
+reviewer. An earlier version of omop-agent can still read the file, but can no longer record in it
+(its `mapping memory ... not updated` message is logged and the run goes on).
+
 **The check that keeps direct identifiers out of the CDM now asks the database.** The design
 validator, the repair agent and the mapper used to find identifiers by reading the SQL for
 `alias.column`; they now also ask PostgreSQL which source columns each loaded value reads

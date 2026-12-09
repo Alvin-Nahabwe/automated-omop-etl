@@ -384,6 +384,8 @@ def mapping_memory(config: Path = ConfigOpt) -> None:
             if n is not None:
                 console.print(f"recorded {n} reviewed mappings of this project")
         st = memory.stats()
+        if memory.warning:
+            console.print(f"[yellow]{memory.warning}[/]")
         console.print(f"{memory.path}: {st['mappings']} mappings to {st['concepts']} concepts "
                       f"from {st['projects']} project(s)")
     finally:

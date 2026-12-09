@@ -164,7 +164,8 @@ def test_a_reused_mapping_waits_for_a_reviewer_by_default(staged, tmp_path):
         d = by[code]
         assert (d.method, d.target_concept_id, d.status) == ("memory", AL_TAB, "UNCHECKED")
         assert d.confidence < 1.0  # no model was certain of this: it is the wording similarity, as for 'lexical'
-        assert "Kisumu HDSS by amina on 2026-11-01" in d.rationale
+        # another project's reviewer and date stay with that project
+        assert "in project Kisumu HDSS." in d.rationale and "amina" not in d.rationale
         assert "similarity of the term to the concept's name" in d.rationale
         assert d.candidates[0].concept_id == AL_TAB
     for code in ("X2", "X3", "X4", "1"):
@@ -218,7 +219,7 @@ def test_similar_reviewed_terms_are_retrieved_for_the_model(staged, tmp_path, me
     conn, schemas, cfg = staged
     cfg.mapping.candidates_per_term = 2
     mem = MappingMemory(tmp_path / "m.sqlite")
-    mem.record("/p/a", "a", [decision("AL", "Artemether lumefantrine 20/120 tabs", AL_TAB)])
+    mem.record("/p/a", "a", [decision("AL", "Artemether lumefantrine 20/120 tabs", AL_TAB)], values_to_llm=True)
     llm = CapturingLLM({"AL6": AL_TAB})
     [d] = map_terms(conn, schemas, [term("AL6", "Artemether lumefantrine tabs x6")], llm, cfg, memory=mem,
                     memory_text=memory_text)
@@ -257,6 +258,12 @@ def test_pipeline_records_reviewed_mappings(staged, tmp_path):
                                                                                reviewed_at=None)]) == 1
     st = MappingMemory(cfg.mapping.memory_path).stats()
     assert st == {"mappings": 1, "projects": 1, "concepts": 1}
+    # whether this project's descriptions may reach other projects' prompts follows its own settings
+    for send, provider, stored in ((True, "replay", 1), (False, "replay", 0), (True, "none", 0)):
+        cfg.privacy.send_values_to_llm, cfg.llm.provider = send, provider
+        p.remember_mappings([decision("AL", "Coartem tabs", AL_TAB)])
+        with sqlite3.connect(cfg.mapping.memory_path) as db:
+            assert db.execute("SELECT values_to_llm, frequency FROM mapping").fetchall() == [(stored, 50)]
     cfg.mapping.memory_path = tmp_path  # a directory: cannot be opened as a database
     assert p.remember_mappings([decision("AL", "Coartem tabs", AL_TAB)]) is None
     p.close()
@@ -277,3 +284,178 @@ def test_a_projects_own_remembered_mapping_waits_for_a_reviewer_too(staged, tmp_
     mem.record(str(ws.root), "p", [decision("AL", "Coartem tabs", AL_TAB, svid="SRC_RX")])
     [d] = map_terms(conn, schemas, [term("X1", "Coartem tabs")], CapturingLLM(), cfg, ws=ws, memory=mem)
     assert (d.method, d.status, d.reviewed_by) == ("memory", "UNCHECKED", None)
+    assert "by amina on 2026-11-01" in d.rationale  # the project's own reviewer is named
+
+
+# --------------------------------------------------------------------------------------
+# another project's privacy settings travel with its remembered terms
+# --------------------------------------------------------------------------------------
+
+
+def _recall_prompt(staged, mem, min_cell_count=5) -> str:
+    conn, schemas, cfg = staged
+    cfg.privacy.min_cell_count = min_cell_count
+    llm = CapturingLLM()
+    map_terms(conn, schemas, [term("AL6", "Artemether lumefantrine tabs x6")], llm, cfg, memory=mem, memory_text=True)
+    return "\n".join(llm.prompts)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("allowed", [False, True])
+def test_a_remembered_description_reaches_a_prompt_only_if_its_project_allowed_values(staged, tmp_path, allowed):
+    mem = MappingMemory(tmp_path / "m.sqlite")
+    mem.record("/p/a", "a", [decision("AL", "Artemether lumefantrine 20/120 tabs", AL_TAB)], values_to_llm=allowed)
+    prompt = _recall_prompt(staged, mem)
+    assert f"-> {AL_TAB} | " in prompt  # the reviewed concept is offered either way
+    assert ("Artemether lumefantrine 20/120 tabs" in prompt) is allowed
+
+
+@pytest.mark.postgres
+def test_a_remembered_description_below_this_projects_small_cell_threshold_stays_out(staged, tmp_path):
+    mem = MappingMemory(tmp_path / "m.sqlite")
+    mem.record("/p/a", "a", [decision("AL", "Artemether lumefantrine 20/120 tabs", AL_TAB, freq=7)],
+               min_count=3, values_to_llm=True)  # project a's threshold is lower than this project's
+    assert "Artemether lumefantrine 20/120 tabs" not in _recall_prompt(staged, mem, min_cell_count=10)
+    assert "Artemether lumefantrine 20/120 tabs" in _recall_prompt(staged, mem, min_cell_count=5)
+
+
+def _old_format(path: Path) -> None:
+    """A memory file as a release before the privacy columns wrote it, with one entry."""
+    with sqlite3.connect(path) as conn:
+        conn.executescript("""CREATE TABLE mapping (project TEXT NOT NULL, project_name TEXT,
+            source_vocabulary_id TEXT NOT NULL, source_code TEXT NOT NULL, source_name TEXT NOT NULL,
+            name_key TEXT NOT NULL, target_domain TEXT, target_concept_id INTEGER NOT NULL,
+            target_concept_name TEXT, target_domain_id TEXT, target_vocabulary_id TEXT, equivalence TEXT,
+            reviewed_by TEXT, reviewed_at TEXT, recorded_at TEXT NOT NULL,
+            PRIMARY KEY (project, source_vocabulary_id, source_code));""")
+        conn.execute("INSERT INTO mapping VALUES ('/p/old', 'old', 'SRC_DRUG', 'AL', "
+                     "'Artemether lumefantrine 20/120 tabs', 'artemether lumefantrine 20 120 tabs', 'Drug', ?, "
+                     "'c', 'Drug', 'RxNorm', 'EQUAL', 'amina', '2026-11-01', '2026-11-01')", (AL_TAB,))
+    conn.close()
+
+
+def _columns(path: Path) -> set[str]:
+    conn = sqlite3.connect(path)
+    try:
+        return {r[1] for r in conn.execute("PRAGMA table_info(mapping)")}
+    finally:
+        conn.close()
+
+
+@pytest.mark.postgres
+def test_a_description_recorded_by_an_earlier_release_stays_out_of_prompts(staged, tmp_path):
+    """Entries written before the privacy settings were stored carry none: their text is withheld
+    until their project records again. Reading leaves the file as it is; the next record adds the
+    new columns."""
+    path = tmp_path / "m.sqlite"
+    _old_format(path)
+    mem = MappingMemory(path)
+    prompt = _recall_prompt(staged, mem)
+    assert f"-> {AL_TAB} | " in prompt and "Artemether lumefantrine 20/120 tabs" not in prompt
+    assert not {"frequency", "values_to_llm"} & _columns(path)
+    mem.record("/p/new", "new", [decision("PCM", "Paracetamol 500mg tabs", PCM_TAB)])
+    assert {"frequency", "values_to_llm"} <= _columns(path)
+
+
+def test_reading_the_memory_never_writes_to_it(tmp_path, monkeypatch):
+    """Mapping only reads the memory, so it works on a file the app may read but not write (another
+    account's, shared through a group, or mounted read-only): it opens the file read-only, and an
+    older file's missing columns read as unset, which keeps its descriptions out of prompts."""
+    import hashlib
+    import os
+
+    path = tmp_path / "ro" / "m.sqlite"
+    path.parent.mkdir()
+    _old_format(path)
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+    path.chmod(0o444)
+    path.parent.chmod(0o550)
+
+    def no_chmod(*a, **kw):
+        raise PermissionError(1, "Operation not permitted")  # as for a file another account owns
+
+    monkeypatch.setattr(os, "chmod", no_chmod)
+    try:
+        mem = MappingMemory(path)
+        assert mem.stats() == {"mappings": 1, "projects": 1, "concepts": 1}
+        [hit] = mem.same("Artemether lumefantrine 20/120 tabs", "SRC_DRUG")
+        assert hit.target_concept_id == AL_TAB and not hit.text_allowed(0)
+        assert "open to other accounts (mode 444)" in mem.warning  # reported for the pipeline to log
+        assert MappingMemory(tmp_path / "ro" / "absent.sqlite").stats()["mappings"] == 0
+    finally:
+        monkeypatch.undo()
+        path.parent.chmod(0o750)
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before
+    assert sorted(p.name for p in path.parent.iterdir()) == ["m.sqlite"]  # no journal, nothing created
+
+
+def test_two_processes_recording_on_an_older_file_at_once_both_succeed(tmp_path):
+    """The first record on a file an earlier release made adds the new columns; two processes doing
+    that at the same moment must not fail on each other's change."""
+    import multiprocessing as mp
+
+    ctx = mp.get_context("fork")
+    failures = []
+    for i in range(20):
+        path = tmp_path / f"m{i}.sqlite"
+        _old_format(path)
+        barrier, errors = ctx.Barrier(2), ctx.Queue()
+        procs = [ctx.Process(target=_record_after, args=(path, f"/p/{n}", barrier, errors)) for n in "ab"]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(30)
+        while not errors.empty():
+            failures.append(errors.get())
+    assert failures == []
+
+
+def _record_after(path, project, barrier, errors):
+    try:
+        barrier.wait(10)
+        MappingMemory(path).record(project, project, [decision("PCM", "Paracetamol 500mg tabs", PCM_TAB)])
+    except Exception as e:  # noqa: BLE001 - reported to the parent
+        errors.put(f"{type(e).__name__}: {e}")
+
+
+def _mode(path: Path) -> int:
+    return path.stat().st_mode & 0o777
+
+
+def test_the_memory_file_is_not_readable_by_other_accounts(tmp_path, monkeypatch):
+    """The memory holds reviewed source descriptions and reviewer names, so a file it creates (and
+    its journal, which SQLite gives the database file's mode) is 0600, and a directory it creates
+    0700, whatever the umask; an existing file keeps only its owner's and group's access."""
+    import os
+
+    old = os.umask(0o022)
+    try:
+        mem = MappingMemory(tmp_path / "data" / "memory.sqlite")
+        mem.record("/p/one", "one", [decision("AL", "AL 20/120 tabs", AL_TAB)])
+        assert _mode(mem.path) == 0o600
+        assert _mode(mem.path.parent) == 0o700
+        # the journal SQLite writes during a write transaction
+        conn = sqlite3.connect(mem.path)
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM mapping")
+        journal = mem.path.with_name(mem.path.name + "-journal")
+        assert journal.exists() and _mode(journal) == 0o600
+        conn.rollback()
+        conn.close()
+
+        # a file an earlier release made 0644 loses its other-user bits when it is next written or
+        # read; a group the site shares it with keeps its access; an existing directory's mode is the
+        # site's, and is left as it is
+        shared = tmp_path / "shared"
+        shared.mkdir(mode=0o755)
+        old_file = shared / "memory.sqlite"
+        sqlite3.connect(old_file).close()
+        old_file.chmod(0o644)
+        MappingMemory(old_file).stats()
+        assert _mode(old_file) == 0o640
+        old_file.chmod(0o666)
+        MappingMemory(old_file).record("/p/one", "one", [decision("AL", "AL 20/120 tabs", AL_TAB)])
+        assert _mode(old_file) == 0o660
+        assert _mode(shared) == 0o755
+    finally:
+        os.umask(old)
