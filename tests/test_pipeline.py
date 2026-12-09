@@ -14,7 +14,7 @@ from omop_agent.cli import app
 from omop_agent.config import load_config
 from omop_agent.db import Schemas, connect, execute, qi, scalar
 from omop_agent.demo import create_demo_project
-from omop_agent.models import ETLSpec, RepairAction
+from omop_agent.models import ETLSpec, MappingDecision, RepairAction
 from omop_agent.pipeline import Pipeline, PipelineStopped, SpecInvalid
 
 DB_URL = os.environ.get("OMOP_AGENT_TEST_DB_URL")
@@ -366,6 +366,107 @@ def test_memory_text_reaches_the_model_only_when_on_premises_is_declared(demo_pr
         p.map_vocabulary(remap=True)
         p.close()
         assert seen[-1] is expected, on_premises
+
+
+@pytest.mark.postgres
+def test_the_memory_marks_a_projects_text_as_allowed_only_while_its_privacy_review_holds(demo_project, tmp_path):
+    """Every path that records a project's mappings (the mapping stage, applying reviewed mappings,
+    `omop-agent mapping-memory`) goes through ``remember_mappings``: it lets the project's
+    descriptions reach other projects' prompts only when its own values may reach a model and its
+    privacy review is approved and unchanged since (or not needed)."""
+    import sqlite3
+
+    from omop_agent.approvals import record_approval
+    from omop_agent.config import LLMConfig
+    from omop_agent.privacy_review import refresh
+    from omop_agent.vocab.memory import MappingMemory
+
+    cfg = load_config(demo_project)
+    Pipeline(cfg, log=lambda m: None).run_all()  # replay: profiles the source
+    memory_path = tmp_path / "memory.sqlite"
+    llm = LLMConfig(provider="openai_compatible", base_url="http://127.0.0.1:8080/v1")  # not declared on premises
+    remote = cfg.model_copy(update={"llm": llm, "mapping": cfg.mapping.model_copy(update={"memory_path": memory_path})})
+    approved = MappingDecision(
+        source_vocabulary_id="SRC_DRUG", source_code="AL", source_name="Artemether lumefantrine tabs", frequency=50,
+        target_domain="Drug", target_concept_id=2000003001, target_concept_name="c", target_domain_id="Drug",
+        equivalence="EQUAL", status="APPROVED", method="manual", reviewed_by="amina", reviewed_at="2026-11-01",
+    )
+
+    def recorded(c) -> list[int | None]:
+        p = Pipeline(c, log=lambda m: None)
+        assert p.remember_mappings([approved]) == 1
+        with sqlite3.connect(MappingMemory(memory_path).path) as conn:
+            return [r[0] for r in conn.execute("SELECT values_to_llm FROM mapping")]
+
+    assert recorded(remote) == [0]  # the privacy review was never approved
+    ws = Pipeline(remote, log=lambda m: None).ws
+    refresh(remote, ws)
+    record_approval(ws, "privacy", "rita")
+    assert recorded(remote) == [1]
+    fewer = remote.model_copy(update={"privacy": remote.privacy.model_copy(update={"max_values_per_column": 3})})
+    assert recorded(fewer) == [0]  # what the reviewer approved is no longer what is sent
+    off = remote.model_copy(update={"privacy": remote.privacy.model_copy(update={"send_values_to_llm": False})})
+    assert recorded(off) == [0]  # the project keeps its values from the model
+    assert recorded(cfg.model_copy(update={"mapping": remote.mapping})) == [1]  # replay: no review needed
+
+    # a review that cannot be checked withdraws the text, and the record still happens
+    import omop_agent.privacy_review as privacy_review
+
+    def unreadable(*a, **kw):
+        raise OSError(30, "Read-only file system")
+
+    refresh(remote, ws)
+    record_approval(ws, "privacy", "rita")
+    assert recorded(remote) == [1]
+    privacy_review.refresh, saved = unreadable, privacy_review.refresh
+    try:
+        assert recorded(remote) == [0]
+    finally:
+        privacy_review.refresh = saved
+
+
+@pytest.mark.postgres
+def test_a_memory_file_open_to_other_accounts_is_reported_in_the_run(demo_project, tmp_path, monkeypatch):
+    """A shared memory file that other accounts can read and this account cannot change is named in
+    the run's log and audit trail, whether the run only reads it (mapping) or fails to write it."""
+    import os
+
+    import omop_agent.vocab.mapper as mapper
+    from omop_agent.vocab.memory import MappingMemory
+
+    cfg = load_config(demo_project)
+    Pipeline(cfg, log=lambda m: None).run_all()
+    path = tmp_path / "memory.sqlite"
+    MappingMemory(path).record("/p/other", "other", [])
+    path.chmod(0o644)
+    real_open, real_chmod = os.open, os.chmod
+
+    def no_chmod(file, *a, **kw):
+        if str(file) == str(path):
+            raise PermissionError(1, "Operation not permitted")  # another account's file
+        return real_chmod(file, *a, **kw)
+
+    def no_write(file, flags, *a, **kw):
+        if str(file) == str(path) and flags & (os.O_RDWR | os.O_WRONLY):
+            raise PermissionError(13, "Permission denied")
+        return real_open(file, flags, *a, **kw)
+
+    def reading_map_terms(*args, memory, **kw):
+        memory.stats()  # mapping reads the memory
+        return []
+
+    monkeypatch.setattr(os, "chmod", no_chmod)
+    monkeypatch.setattr(os, "open", no_write)
+    monkeypatch.setattr(mapper, "map_terms", reading_map_terms)
+    shared = cfg.model_copy(update={"mapping": cfg.mapping.model_copy(update={"memory_path": path})})
+    for step in ("map", "record"):
+        logs: list[str] = []
+        p = Pipeline(shared, log=logs.append)
+        p.map_vocabulary(remap=True) if step == "map" else p.remember_mappings([])
+        p.close()
+        assert any("open to other accounts (mode 644)" in m for m in logs), (step, logs)
+        events = [e for e in p.ws.read_audit() if e["event"] == "mapping_memory_open"]
+        assert events, step
 
 
 @pytest.mark.postgres

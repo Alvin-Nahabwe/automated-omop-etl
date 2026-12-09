@@ -69,10 +69,10 @@ from ..models import (
     TableLoadResult,
     TableMapping,
 )
-from ..pii_reads import IdentifierCheckError, identifier_reads
+from ..pii_reads import SCOPE_REFUSED, SQL_UNREADABLE, IdentifierCheckError, SQLScopeError, identifier_reads, mapping_scope
 from ..privacy import name_rule, pii_columns, pii_references, profile_prompt_text
 from ..profiling.profiler import KEY_MAX_LISTED_DISTINCT, _is_key_column
-from ..sqlguard import fragment_issues, strip_literals
+from ..sqlguard import fragment_issues, strip_literals, strip_values
 from ..workspace import Workspace, utcnow
 from .checks import derived_tables, repairable
 
@@ -419,7 +419,7 @@ _QUOTED_IDENT = re.compile(r'"((?:[^"]|"")+)"')
 
 def _tokens(text: str | None) -> set[str]:
     """Lower-cased identifiers and words of a SQL fragment, literals and comments removed."""
-    bare = strip_literals(text or "")
+    bare = strip_values(text or "")
     quoted = {m.replace('""', '"').lower() for m in _QUOTED_IDENT.findall(bare)}
     return quoted | {m.lower() for m in _IDENT.findall(_QUOTED_IDENT.sub(" ", bare))}
 
@@ -753,10 +753,11 @@ def known_identifiers(profile: SourceProfile | None, schemas: Schemas | None) ->
 
 
 def _context_identifiers(context: str | None) -> set[str]:
-    """Identifiers written in the SQL (as written and as PostgreSQL folds them); literals excluded."""
-    bare = strip_literals(context or "")
-    out = {m.replace('""', '"') for m in _QUOTED_IDENT.findall(bare)}
-    for word in _IDENT.findall(_QUOTED_IDENT.sub(" ", bare)):
+    """Identifiers written bare in the SQL (as written and as PostgreSQL folds them). Strings,
+    comments and quoted names are left out: a quoted name can hold any text, a record value
+    included, and an error that echoes it must not pass for an identifier."""
+    out: set[str] = set()
+    for word in _IDENT.findall(strip_literals(context or "")):
         out |= {word, word.lower()}
     return out
 
@@ -928,6 +929,21 @@ def loaded_identifier_issue(state: RepairState, tm: TableMapping) -> str | None:
     if pii:
         return (f"loads direct-identifier (PII) column(s) {', '.join(pii)} into a CDM field; direct identifiers must "
                 "never be loaded into the CDM (a person_id or visit_id key, a filter or a join may read them)")
+    return None
+
+
+def scope_issue(state: RepairState, tm: TableMapping) -> str | None:
+    """Why ``tm`` may not be applied because its SQL reads or calls something outside the project,
+    as the database records it (``pii_reads.mapping_scope``); a mapping that cannot be checked is
+    refused."""
+    try:
+        mapping_scope(state.conn, state.schemas, tm, state.cfg)
+    except SQLScopeError as e:
+        from ..design.validate import loaded_expressions
+
+        written = [*loaded_expressions(tm), tm.where or "", tm.dedup_order or "", *(j.on for j in tm.joins)]
+        reason = redact_error(e.detail, "\n".join(written), state.known_identifiers())
+        return f"{SCOPE_REFUSED if e.refused else SQL_UNREADABLE}: {reason}"
     return None
 
 
@@ -1296,6 +1312,11 @@ def _apply(
     issues = mapping_issues(state, new_tm)
     if issues:
         return "REJECTED: " + "; ".join(issues)
+    # before anything plans or runs the new SQL: an EXPLAIN evaluates some functions, and its
+    # errors and the guards' counts are told to the model
+    error = scope_issue(state, new_tm)
+    if error:
+        return f"REJECTED: {error}"
     identity = identity_issues(old_tm, new_tm)
     if identity and old_tm is not None and validate_mapping(old_tm, state.spec, state.conn, state.schemas,
                                                             state.cfg) is not None:

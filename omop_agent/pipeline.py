@@ -67,6 +67,7 @@ class Pipeline:
     llm: LLMClient = field(init=False)
     _conn: psycopg.Connection | None = field(default=None, init=False)
     _privacy_checked: bool = field(default=False, init=False)
+    _memory_warned: set[str] = field(default_factory=set, init=False)
     # the digest of the spec the design gate checked, while it asks its approver: an approver that
     # records an approval records it of that spec only (cli.py, the terminal prompt)
     checked_design_digest: str | None = field(default=None, init=False)
@@ -442,6 +443,7 @@ class Pipeline:
             memory = self.mapping_memory()
             decisions = kept + (map_terms(self.conn, self.schemas, new_terms, self.llm, self.cfg, self.ws, memory=memory,
                                           memory_text=not sends_to_llm(self.cfg)) if new_terms else [])
+            self._memory_warning(memory)
             decisions.sort(key=lambda d: (d.source_vocabulary_id, -d.frequency, d.source_code))
             export_review(self.ws, decisions)
             n = write_source_to_concept_map(
@@ -492,6 +494,15 @@ class Pipeline:
         path = self.cfg.mapping.memory_path
         return MappingMemory(path) if path is not None else None
 
+    def _privacy_holds(self) -> bool:
+        """Whether this project's privacy review is not needed, or approved for what it sends now."""
+        from .approvals import gate_state
+        from .privacy_review import refresh, sends_to_llm
+
+        if not sends_to_llm(self.cfg):
+            return True
+        return refresh(self.cfg, self.ws) is not None and gate_state(self.ws, "privacy").current
+
     def remember_mappings(self, decisions: list[MappingDecision]) -> int | None:
         """Replace this project's entries in the mapping memory with its human-approved decisions.
         A memory that cannot be written is logged, never fatal."""
@@ -499,14 +510,34 @@ class Pipeline:
         if memory is None:
             return None
         project = str(self.ws.root)
+        # this project's descriptions may reach other projects' prompts only if its own values may
+        # reach a model, under a privacy review that is approved and unchanged since (or not needed)
+        values = self.cfg.privacy.send_values_to_llm and self.cfg.llm.provider != "none"
+        if values:
+            try:
+                values = self._privacy_holds()
+            except Exception as e:  # noqa: BLE001 - recorded as not allowed: a review not checked does not hold
+                values = False
+                self.log(f"  ! privacy review not checked ({e}): this project's descriptions are kept from other "
+                         "projects' prompts")
+                self.ws.audit("privacy_review_unchecked", error=str(e))
         try:
-            n = memory.record(project, self.cfg.name, decisions, self.cfg.privacy.min_cell_count)
+            n = memory.record(project, self.cfg.name, decisions, self.cfg.privacy.min_cell_count, values_to_llm=values)
         except Exception as e:  # noqa: BLE001 - a shared file another process holds, a read-only disk, ...
             self.log(f"  ! mapping memory {memory.path} not updated: {e}")
             self.ws.audit("mapping_memory_failed", path=str(memory.path), error=str(e))
+            self._memory_warning(memory)
             return None
         self.ws.audit("mapping_memory_recorded", path=str(memory.path), mappings=n)
+        self._memory_warning(memory)
         return n
+
+    def _memory_warning(self, memory) -> None:
+        """Log and audit, once per run, that the memory file is open to other accounts."""
+        if memory is not None and memory.warning and memory.warning not in self._memory_warned:
+            self._memory_warned.add(memory.warning)
+            self.log(f"  ! {memory.warning}")
+            self.ws.audit("mapping_memory_open", path=str(memory.path), warning=memory.warning)
 
     def validated_spec(self) -> ETLSpec:
         """Load etl_spec.yaml and validate it again: it may have been edited by hand since it was
@@ -688,8 +719,20 @@ class Pipeline:
         change the vocab_code expressions after the mapping stage measured them."""
         from .vocab.evaluate import evaluate_vocabulary, render_vocab_evaluation_md
 
+        from .pii_reads import SQLScopeError, mapping_scope
+
         if not self.ws.vocab_eval_json.exists():
             return
+        # the build refused what reads outside the project, and the spec may still hold it: the
+        # measure executes the mappings' SQL, so it runs only what the build would
+        kept = []
+        for tm in spec.table_mappings:
+            try:
+                mapping_scope(self.conn, self.schemas, tm, self.cfg)
+                kept.append(tm)
+            except SQLScopeError as e:
+                self.log(f"  {tm.target_table}: left out of the vocabulary re-measure: {e}")
+        spec = spec.model_copy(update={"table_mappings": kept})
         try:
             ev = evaluate_vocabulary(self.conn, self.schemas, spec, self.cfg)
         except psycopg.Error as e:

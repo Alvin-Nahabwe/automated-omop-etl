@@ -180,14 +180,51 @@ statement inside a transaction that is always rolled back: nothing is executed o
 record is read. The check fails closed: when the view cannot be created, when a whole row of a
 subquery or CTE is read as a value, or when a canary (a known whole-row read, checked on every
 call) is not found in the stored query (a PostgreSQL release that stores queries differently), the
-mapping is refused, not passed. It runs in the design validator once a mapping `EXPLAIN`s cleanly
-(an error of the design gate), in the repair agent's edit check after its `EXPLAIN`, and in the
+mapping is refused, not passed. It runs in the design validator once a mapping passes the scope
+check below and `EXPLAIN`s cleanly (an error of the design gate), in the repair agent's edit check
+after its `EXPLAIN`, and in the
 mapper for each `concept_map` field and the unit values sent with measurement codes (a field that
-fails is skipped and audited as `vocab_pii_fields_skipped`). It relies on the SQL guard
-(`sqlguard.py`) to refuse the functions that run SQL given to them as text, whose reads no stored
-query shows, and the system catalogs, whose reads are not recorded as dependencies. The connection needs the right to create temporary objects (PostgreSQL grants it to
+fails is skipped and audited as `vocab_pii_fields_skipped`). The connection needs the right to create temporary objects (PostgreSQL grants it to
 every role by default). Considered and rejected: a stricter text scan, and an allow-list of
 expression forms (it would refuse much of what designs need).
+
+Decision (2026-12-09): all of a mapping's SQL, not only the values it loads, may use only the
+project's own schemas and the allowed functions, and the database decides this too (`mapping_scope`
+and `key_scope` in `pii_reads.py`). The view holds every field, the joins with their conditions,
+the filter, the dedup order (in the window the compiler writes it in) and the person and visit
+keys. PostgreSQL records no dependency on its pinned objects (those initdb creates), so the
+functions, operators, aggregates and tables the stored query names, the types of its values and its
+row locks are read from it as well (with a canary on every call, as for whole rows). Refused
+besides what the identifier check refuses: a table of the system catalogs, a volatile function (it
+acts on state outside the row) other than the few that only make random numbers or read the clock
+(`VOLATILE_ALLOWED`), the build's own volatile helpers (they keep the counts the checks read),
+PostgreSQL's functions that read beyond their arguments, whatever their volatility
+(`CATALOG_READERS`: other tables' rows by name, other sessions, the catalogs, statistics,
+definitions, privileges, the server's settings and addresses, and the session's user and
+transaction), and a row lock (`FOR UPDATE`, `FOR SHARE`). Also refused, by type
+(`CATALOG_HANDLE_TYPES`): a value whose type names the database's own objects, holds catalog names,
+prints role names or numbers transactions (the `reg*` types, `oid`, `name`, `aclitem`, `xid`), or
+holds one through an array, a domain, a range or a composite's columns, and a value of a row type
+of PostgreSQL's own tables and views. The types are those of every node in the stored query and
+every type, OUT columns included, of the functions it calls. This refuses named text-search
+configurations and encoding names too; `to_tsvector(x)`, which uses the session's configuration,
+passes. Two tests generated from `pg_proc` fail when a PostgreSQL release adds a function that no
+rule refuses and that is not judged: every STABLE function, and every IMMUTABLE one whose name
+suggests the catalogs, the server or the session. The check runs as `target.etl_role`, as the
+build's steps do, under the build's session settings. It runs before anything plans or runs the
+same SQL, because an `EXPLAIN` evaluates some functions to estimate a filter and its errors, like
+the repair agent's dry-run counts, go back to a model: first in the design validator (a mapping or
+key it refuses, or whose SQL the database cannot read, is never `EXPLAIN`ed), in the repair agent's
+edit check right after the static checks, in the build before any table is emptied (a refused
+mapping's steps are not run), and before the coverage measure that runs the repaired spec. The SQL
+guard (`sqlguard.py`) still refuses by name first; the two checks overlap on purpose. The guard
+also refuses a fragment that leaves a comment, a string or a quoted name open at its end, or that
+continues a string on another line: each fragment must be complete on its own. What the design
+validator sends back to the designing model is redacted as the repair agent's errors are
+(`redact_error`): a database error can quote a value.
+Not done: a database role per project, which would stop by privilege what neither check names
+(`docs/deferred.md`, row 39), and reading the compiled statement instead of one built from the
+mapping (row 40).
 
 ### Resuming a design that failed part-way
 
@@ -650,9 +687,22 @@ in it. The mapping memory (`vocab/memory.py`) is used in two ways, with differen
   (`SRC_DRUG` and `SRC_MEDICATION` do not match), and two projects that use one label for
   different code systems still match. `docs/deferred.md`, row 9.
 
-Consequences for existing sites are in the README, "Upgrading". Not changed here: which flags a
-remembered entry carries for the LLM boundary, the near-miss similarity score, and the order of
-the small-cell check against reuse (`docs/deferred.md`, row 2).
+Decision (2026-12-09): a remembered description is source text from another project, so it goes
+into a prompt only under that project's own rules. Each entry carries how often its project saw
+the term and whether its project lets values reach a model (`values_to_llm`). That flag is set
+only while the project's privacy review is not needed or is approved for what it sends now
+(`Pipeline.remember_mappings`, which every path that records goes through). A receiving project
+puts the text in a prompt only when the flag is set, the term was seen at least its own
+`privacy.min_cell_count` times, and its own prompts stay on the site (`sends_to_llm` is false);
+otherwise the prompt
+gets the concept without the text. The flag is the project's setting when it last recorded, so a
+withdrawal takes effect at its next record (`docs/deferred.md`, row 42); what the flag is used for
+across projects is row 16. The file holds reviewed descriptions and reviewer names, so other
+accounts get no access to it. Mapping only reads it, read-only, so a site can share it through a
+group or mount it read-only; only a record creates or upgrades it, in one write transaction.
+
+Consequences for existing sites are in the README, "Upgrading". Not changed here: the near-miss
+similarity score, and the order of the small-cell check against reuse (`docs/deferred.md`, row 2).
 
 ## Quality gate and repair loop
 
@@ -931,6 +981,21 @@ the same files the command line uses, not a separate system:
   managed with `omop-agent users` on the server. Sessions are signed cookies (strict SameSite,
   `Secure` behind HTTPS) that end when the account changes. Every form has a CSRF token. Pages
   load no external assets and no inline scripts, under a strict Content-Security-Policy.
+
+Decision (2026-12-09): repeated failed sign-ins lock an account (`web/security.py`,
+`LoginThrottle`) for every browser except the one the account last signed in from, which carries
+a signed device cookie and has a limit of its own. Without it, anyone who knows a user name can
+keep its owner out. The cookie names the account by a keyed hash of its name and password hash, so
+a password change ends every device cookie issued before. A sign-out does not end them, because
+the exemption has to survive the owner signing out, and a plain sign-out already signs the account
+out everywhere. Ending them separately needs a field in `users.json` (`docs/deferred.md`, row 41).
+
+Decision (2026-12-09): a credential for the model server (`OMOP_AGENT_LLM_API_KEY`, or a user,
+password or query string in `llm.base_url`) is sent only over https, or over http to this machine
+(`llm/openai_compatible.py`, `_in_clear`). A project whose network between the two machines is its
+own can allow http with `llm.allow_http_key`. A server whose certificate comes from a private CA is
+reached with `llm.ca_file`: for a private address the client ignores the environment's
+certificate settings, so the CA has to be named in the project.
 
 `deploy/` packages it for one server: an image with the CLI and the app (non-root), and
 PostgreSQL 16 with `pg_trgm` and an application role that owns its database but is not a

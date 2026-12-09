@@ -553,7 +553,7 @@ class _Compiled:
     returns: Literal["rowcount", "row", "rows"] = "rowcount"
     id_lines: list[str] = field(default_factory=list)  # the INNER id-map joins (they drop rows)
     # the other mappings whose SQL the retained count runs (the visit sources of the link classes)
-    count_origins: tuple[TableMapping, ...] = ()
+    count_origins: tuple[TableMapping | KeySpec, ...] = ()
 
 
 def _compile_insert(tm: TableMapping, spec: ETLSpec, etl: EtlConfig | None = None) -> str:
@@ -722,16 +722,16 @@ def _compile(tm: TableMapping, spec: ETLSpec, etl: EtlConfig | None = None) -> _
                      returns="row" if keys else "rowcount", id_lines=joins.id_lines, count_origins=count_origins)
 
 
-def _visit_source_keys(spec: ETLSpec) -> tuple[list[str], tuple[TableMapping, ...]]:
+def _visit_source_keys(spec: ETLSpec) -> tuple[list[str], tuple[TableMapping | KeySpec, ...]]:
     """The distinct visit keys of the rows of every visit_occurrence mapping before its WHERE (its
     joins as LEFT joins, so they do not filter either), as one query (lines) with a column
     ``source_value``; with custom SQL into visit_occurrence also the visit_key's keys, which that
     SQL resolves. ``[]`` when nothing writes visits. A record whose visit key is one of these but
     has no visit names a visit the visit mappings deliberately left out (filtered out, a person
     not loaded, a required value missing), not a key in another form. Also the visit mappings
-    whose SQL the query runs (the runner re-checks it)."""
+    and the visit key whose SQL the query runs (the runner checks them again)."""
     parts: list[str] = []
-    used: list[TableMapping] = []
+    used: list[TableMapping | KeySpec] = []
     for tm in spec.table_mappings:
         kf = _key_field(tm, "visit_occurrence_id", "visit_id") if tm.target_table.lower() == "visit_occurrence" else None
         if kf is None:
@@ -745,6 +745,7 @@ def _visit_source_keys(spec: ETLSpec) -> tuple[list[str], tuple[TableMapping, ..
     if vk is not None and any(cs.target_table.lower() == "visit_occurrence" for cs in spec.custom_sql):
         parts.append(f"SELECT {_p(vk.expression)}::text AS source_value\nFROM {source_ref(vk.table)}\n"
                      f"WHERE {_p(vk.expression)} IS NOT NULL")
+        used.append(vk)
     if not parts:
         return [], ()
     return (["SELECT DISTINCT k.source_value", "FROM (", *_indent("\nUNION ALL\n".join(parts).splitlines()), ") k"],
@@ -753,7 +754,7 @@ def _visit_source_keys(spec: ETLSpec) -> tuple[list[str], tuple[TableMapping, ..
 
 def _retained_count(
     tm: TableMapping, spec: ETLSpec, joins: _Joins, etl: EtlConfig | None
-) -> tuple[str, tuple[TableMapping, ...]]:
+) -> tuple[str, tuple[TableMapping | KeySpec, ...]]:
     """The retained-row COUNT (see ``retained_count_sql``) and, when the rows link to a visit of
     their person, the link classes of the rows (one pass; the visit map and the visit sources'
     keys are joined on unique keys, so they do not change the count): ``with_key`` (a visit key),
@@ -763,7 +764,7 @@ def _retained_count(
     visit source (``etlVisitLinkLoss``): a key in another form than the visit mappings write. The
     visit sources are read as they are now, so neither a visit_key that no visit mapping writes
     nor keys retired by builds of an older spec count as filtered. Also the visit mappings whose
-    SQL the count runs."""
+    SQL the count runs, and the visit key when it does."""
     if joins.visit_link is None or joins.person_alias is None:
         return _source_count(tm, joins.id_lines, etl), ()
     key, pm = _p(joins.visit_link), joins.person_alias
