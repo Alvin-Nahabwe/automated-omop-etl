@@ -27,8 +27,10 @@ import re
 #   does not open a dollar quote;
 # - a string followed by white space with a line break in it, then another string, continues as
 #   one string with the escapes of the first.
-_NAME_START = re.compile(r"[A-Za-z_\x80-\U0010ffff]")
-_NAME_PART = re.compile(r"[A-Za-z0-9_$\x80-\U0010ffff]")
+# A name is read whole, so neither an E nor a '$' inside one (xE'..', 0x1E'..', a$b$) starts a
+# string or a dollar quote. A digit directly followed by letters (1E'..') is an error to PostgreSQL.
+_NAME = re.compile(r"[A-Za-z_\x80-\U0010ffff][A-Za-z0-9_$\x80-\U0010ffff]*")
+_LINE_END = re.compile(r"[\n\r]")
 _DOLLAR_OPEN = re.compile(r"\$(?:[A-Za-z_\x80-\U0010ffff][A-Za-z0-9_\x80-\U0010ffff]*)?\$")
 # Any text shaped like a dollar-quote delimiter, wherever it is: fragment_issues refuses them all.
 _DOLLAR_QUOTE = re.compile(r"\$[A-Za-z0-9_\x80-\U0010ffff]*\$")
@@ -67,15 +69,6 @@ _DENIED_WORDS = re.compile(
 _UNICODE_PREFIX = re.compile(r"(?:^|[^\w$])U&$", re.I)
 
 
-def _continues_name(sql: str, i: int, floor: int) -> bool:
-    """Whether the character at ``i`` belongs to a name that starts before it: the run of name
-    characters right before ``i`` (not reaching back past ``floor``) starts like a name."""
-    j = i
-    while j > floor and _NAME_PART.match(sql[j - 1]):
-        j -= 1
-    return j < i and bool(_NAME_START.match(sql[j]))
-
-
 def _string_end(sql: str, i: int, escapes: bool) -> int | None:
     """The index after the quote that closes the string opened at ``sql[i]``, or None."""
     j, n = i + 1, len(sql)
@@ -96,14 +89,16 @@ def _scan(sql: str) -> tuple[list[tuple[str, int, int]], str | None]:
     order, and why ``sql`` cannot be read on its own (None when it can). A fragment is checked on
     its own and joined with other text to run, so a comment, string or quoted name left open would
     carry into that text, and a string continued on another line reads differently from its parts.
-    Scanning stops where something is left open; the rest is read as code."""
+    Scanning stops where something is left open; the rest is read as code. One pass, in time
+    proportional to the length of ``sql``."""
     segments: list[tuple[str, int, int]] = []
     continued = False
     i, n = 0, len(sql)
     while i < n:
-        floor = segments[-1][2] if segments else 0
+        c = sql[i]
         if sql.startswith("--", i):
-            end = min((e for e in (sql.find("\n", i), sql.find("\r", i)) if e >= 0), default=n)
+            line_end = _LINE_END.search(sql, i)
+            end = line_end.start() if line_end else n
             segments.append(("comment", i, end))
             i = end
         elif sql.startswith("/*", i):
@@ -119,9 +114,10 @@ def _scan(sql: str) -> tuple[list[tuple[str, int, int]], str | None]:
                 return segments, "leaves a comment open"
             segments.append(("comment", i, j))
             i = j
-        elif sql[i] == "'":
-            escapes = i > floor and sql[i - 1] in "Ee" and not _continues_name(sql, i - 1, floor)
-            start, j = (i - 1 if escapes else i), i
+        elif c == "'" or (c in "Ee" and sql.startswith("'", i + 1)):
+            # an E that the main loop reaches starts a token: one inside a name was read with it
+            escapes = c != "'"
+            j = i + 1 if escapes else i
             while True:
                 end = _string_end(sql, j, escapes)
                 if end is None:
@@ -129,9 +125,9 @@ def _scan(sql: str) -> tuple[list[tuple[str, int, int]], str | None]:
                 if not (more := _CONTINUED.match(sql, end)):
                     break
                 continued, j = True, more.end() - 1
-            segments.append(("string", start, end))
+            segments.append(("string", i, end))
             i = end
-        elif sql[i] == '"':
+        elif c == '"':
             j = i + 1
             while (close := sql.find('"', j)) >= 0 and sql.startswith('""', close):
                 j = close + 2
@@ -139,12 +135,14 @@ def _scan(sql: str) -> tuple[list[tuple[str, int, int]], str | None]:
                 return segments, "leaves a quoted name open"
             segments.append(("name", i, close + 1))
             i = close + 1
-        elif sql[i] == "$" and not _continues_name(sql, i, floor) and (tag := _DOLLAR_OPEN.match(sql, i)):
+        elif c == "$" and (tag := _DOLLAR_OPEN.match(sql, i)):
             close = sql.find(tag.group(0), tag.end())
             if close < 0:
                 return segments, "leaves a dollar quote open"
             segments.append(("dollar", i, close + len(tag.group(0))))
             i = close + len(tag.group(0))
+        elif word := _NAME.match(sql, i):
+            i = word.end()
         else:
             i += 1
     return segments, ("continues a string on another line" if continued else None)
@@ -154,35 +152,43 @@ def _incomplete(sql: str) -> str | None:
     return _scan(sql)[1]
 
 
-def _replace_segments(sql: str, keep_names: bool) -> str:
+def _replace_segments(sql: str, segments: list[tuple[str, int, int]], names: str) -> str:
+    """``sql`` with its strings, comments and dollar quotes blanked, and its quoted names blanked
+    (``names="blank"``), unquoted ("unquote") or kept as written ("keep")."""
     parts, at = [], 0
-    for kind, start, end in _scan(sql)[0]:
+    for kind, start, end in segments:
         parts.append(sql[at:start])
-        parts.append(sql[start + 1:end - 1].replace('""', '"') if keep_names and kind == "name" else " ")
+        if kind == "name" and names == "unquote":
+            parts.append(sql[start + 1:end - 1].replace('""', '"'))
+        elif kind == "name" and names == "keep":
+            parts.append(sql[start:end])
+        else:
+            parts.append(" ")
         at = end
     parts.append(sql[at:])
     return "".join(parts)
 
 
 def strip_literals(sql: str) -> str:
-    return _replace_segments(sql, keep_names=False)
+    """``sql`` without its strings, comments and quoted names."""
+    return _replace_segments(sql, _scan(sql)[0], "blank")
+
+
+def strip_values(sql: str) -> str:
+    """``sql`` without its strings and comments, its quoted names kept as written ("First Name")."""
+    return _replace_segments(sql, _scan(sql)[0], "keep")
 
 
 def code_text(sql: str) -> str:
-    """``sql`` as it runs: without string literals and comments, with quoted identifiers unquoted."""
-    return _unquote_names(sql)
+    """``sql`` as it runs: without strings and comments, quoted names unquoted, so a quoted name
+    ("pg_catalog"."set_config"(...)) is seen as the schema or function it names."""
+    return _replace_segments(sql, _scan(sql)[0], "unquote")
 
 
-def _unquote_names(sql: str) -> str:
-    """``sql`` with string literals and comments removed and quoted identifiers unquoted, so a
-    quoted name ("pg_catalog"."set_config"(...)) is seen as the schema or function it names."""
-    return _replace_segments(sql, keep_names=True)
-
-
-def _unicode_escapes(sql: str) -> bool:
+def _unicode_escapes(sql: str, segments: list[tuple[str, int, int]]) -> bool:
     return any(
         kind in ("string", "name") and _UNICODE_PREFIX.search(sql[max(0, start - 3) : start])
-        for kind, start, _ in _scan(sql)[0]
+        for kind, start, _ in segments
     )
 
 
@@ -190,12 +196,13 @@ def fragment_issues(fragment: str | None) -> list[str]:
     """Problems that make an LLM-written SQL fragment unsafe to execute (empty when fine)."""
     if not fragment:
         return []
-    bare = strip_literals(fragment)
-    calls = _unquote_names(fragment)
+    segments, left_open = _scan(fragment)
+    bare = _replace_segments(fragment, segments, "blank")
+    calls = _replace_segments(fragment, segments, "unquote")
     issues = []
     if ";" in bare:
         issues.append("contains ';' (only a single expression is allowed)")
-    if (left_open := _incomplete(fragment)) is not None:
+    if left_open is not None:
         issues.append(f"is not complete on its own: it {left_open}")
     for pattern, text, template in (
         (_DENIED_FUNCTIONS, calls, "calls a function that is not allowed in ETL SQL: {}()"),
@@ -211,6 +218,6 @@ def fragment_issues(fragment: str | None) -> list[str]:
                 issues.append(template.format(m.group(1)))
     if "$" in fragment and _DOLLAR_QUOTE.search(fragment):
         issues.append("dollar-quoted strings are not allowed")
-    if _unicode_escapes(fragment):
+    if _unicode_escapes(fragment, segments):
         issues.append("Unicode-escaped names and strings (U&\"...\", U&'...') are not allowed")
     return issues

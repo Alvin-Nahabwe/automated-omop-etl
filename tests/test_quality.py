@@ -1109,6 +1109,10 @@ def test_identifier_keyed_mappings_stay_editable(repair_env):
     loading = tm.model_copy(update={"fields": [f.model_copy(update={"expression": "i.phone"})
                                                if f.target_field == "person_source_value" else f for f in tm.fields]})
     assert "individuals.phone" in _pii_tokens(state, loading)
+    quoted = loading.model_copy(update={"fields": [f.model_copy(update={"expression": f.expression.replace("i.phone", 'i."phone"')})
+                                                   if f.expression else f for f in loading.fields]})
+    assert not any("i.phone" in (f.expression or "") for f in quoted.fields)
+    assert "individuals.phone" in _pii_tokens(state, quoted)  # a quoted name is the column it names
     state.cfg = state.cfg.model_copy(update={"privacy": state.cfg.privacy.model_copy(
         update={"not_pii_columns": ["individuals.phone"]})})
     assert "individuals.phone" not in _pii_tokens(state, loading)
@@ -1576,3 +1580,12 @@ def test_repair_checks_before_it_plans_or_counts(repair_env, monkeypatch):
                                           "kind": "expression", "expression": "v.visit_date::date",
                                           "rationale": "x"})
     assert order and order[0] == "check", order
+
+
+def test_the_repair_agents_sql_words_include_quoted_names():
+    """Which columns a mapping reads, and which identifiers an error may quote back to the model,
+    are read from its SQL with quoted names as the names they are, strings and comments left out."""
+    from omop_agent.quality.repair import _context_identifiers, _tokens
+
+    assert _tokens('i."First Name" || \'"x"\' /* "y" */') == {"i", "first name"}
+    assert "Patient Name" in _context_identifiers('SELECT "Patient Name" FROM x')

@@ -72,7 +72,7 @@ from ..models import (
 from ..pii_reads import SCOPE_REFUSED, SQL_UNREADABLE, IdentifierCheckError, SQLScopeError, identifier_reads, mapping_scope
 from ..privacy import name_rule, pii_columns, pii_references, profile_prompt_text
 from ..profiling.profiler import KEY_MAX_LISTED_DISTINCT, _is_key_column
-from ..sqlguard import fragment_issues, strip_literals
+from ..sqlguard import fragment_issues, strip_literals, strip_values
 from ..workspace import Workspace, utcnow
 from .checks import derived_tables, repairable
 
@@ -419,7 +419,7 @@ _QUOTED_IDENT = re.compile(r'"((?:[^"]|"")+)"')
 
 def _tokens(text: str | None) -> set[str]:
     """Lower-cased identifiers and words of a SQL fragment, literals and comments removed."""
-    bare = strip_literals(text or "")
+    bare = strip_values(text or "")
     quoted = {m.replace('""', '"').lower() for m in _QUOTED_IDENT.findall(bare)}
     return quoted | {m.lower() for m in _IDENT.findall(_QUOTED_IDENT.sub(" ", bare))}
 
@@ -754,7 +754,7 @@ def known_identifiers(profile: SourceProfile | None, schemas: Schemas | None) ->
 
 def _context_identifiers(context: str | None) -> set[str]:
     """Identifiers written in the SQL (as written and as PostgreSQL folds them); literals excluded."""
-    bare = strip_literals(context or "")
+    bare = strip_values(context or "")
     out = {m.replace('""', '"') for m in _QUOTED_IDENT.findall(bare)}
     for word in _IDENT.findall(_QUOTED_IDENT.sub(" ", bare)):
         out |= {word, word.lower()}

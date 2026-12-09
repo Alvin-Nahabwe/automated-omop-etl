@@ -1379,6 +1379,7 @@ _INCOMPLETE = [
     "x --\r'",  # a line comment ends at a carriage return too
     "E'a'\n'\\'",  # a string continued on the next line keeps the backslash escapes of E''
     "'a'\n'b'",  # a string continued on another line, refused even when it is complete
+    "0x1E'\\''",  # the E ends a number, so the string is a plain one, and a quote is left open
     "\u20acE'\\''",  # a non-ASCII character is part of a name, so E'' does not start here
     "\u00a0E'\\''",
 ]
@@ -1435,7 +1436,7 @@ def test_the_static_checks_read_strings_and_comments_as_postgresql_does(fragment
     ("x --\r y", "y", "--"),
     ("'it''s' || y", "|| y", "s"),
     ("\"it\"\"s\" || y", "|| y", "\""),
-    ("x$a$ || y || z$a$", "|| y ||", "#"),  # a '$' inside a name opens no dollar quote
+    ("x$a$ || y || z$a$ || 'q'", "|| y ||", "q"),  # a '$' inside a name opens no dollar quote
     ("x || E'a' || y", "|| y", "E"),  # the E of E'' belongs to the string
 ])
 def test_code_text_is_what_postgresql_reads_as_code(sql, code, not_code):
@@ -1447,6 +1448,19 @@ def test_code_text_is_what_postgresql_reads_as_code(sql, code, not_code):
         assert code in read, (sql, read)
     assert not_code not in strip_literals(sql), (sql, strip_literals(sql))
 
+
+
+@pytest.mark.parametrize("sql", ["x" + "$" * 20000, "--\n" * 100000, "a$b " * 20000, "/* */ 'a' \"b\" " * 20000])
+def test_reading_a_fragment_takes_time_in_proportion_to_its_length(sql):
+    """A long fragment, written by the model or by hand, is read in one pass: it cannot stall the
+    checks that run before every build."""
+    import time
+
+    from omop_agent.sqlguard import fragment_issues
+
+    start = time.perf_counter()
+    fragment_issues(sql)
+    assert time.perf_counter() - start < 2, len(sql)
 
 def test_code_text_reads_a_doubled_quote_in_a_quoted_name_as_one_quote():
     from omop_agent.sqlguard import code_text
