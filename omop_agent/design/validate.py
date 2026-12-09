@@ -397,7 +397,8 @@ def _pii_loaded_db(
             continue
         try:
             read = identifier_reads(conn, schemas, tm, loaded_expressions(tm),
-                                    lambda table, column: column in pii.get(table, set()), cfg)
+                                    lambda table, column: column in pii.get(table, set()), cfg,
+                                    profiled=[t.name for t in profile.tables] if profile else None)
         except IdentifierCheckError as e:
             _stop_on_lock_wait(e.__cause__)
             out.append(SpecIssue(severity="error", target_table=tm.target_table, message=(

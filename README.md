@@ -393,7 +393,10 @@ validator, the repair agent and the mapper used to find identifiers by reading t
 now fail the design gate with `loads direct identifier column(s) ...`: change or clear the field
 it names. A mapping that cannot be checked is refused with `could not check which source columns
 its values read (...)`; the reason in brackets says what to change (for example, a whole row of a
-subquery used as a value). The check creates a temporary view in a transaction that is rolled back,
+subquery used as a value). Loaded values may now call only PostgreSQL's own functions, those of
+`pg_trgm` and the build's helper functions; a call of a function a site created, in any schema, is
+refused, as is a read of a staging table that the source profile does not describe (run
+`omop-agent profile` again after adding one). The check creates a temporary view in a transaction that is rolled back,
 so the database role in `target.url` needs the right to create temporary objects, which PostgreSQL
 grants to every role unless a site has revoked it. The mapper may now skip `concept_map` fields it
 read before; they are listed in the log and in the `vocab_pii_fields_skipped` audit event. The

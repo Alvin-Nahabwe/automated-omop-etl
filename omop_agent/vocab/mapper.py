@@ -204,7 +204,8 @@ def _db_reads_pii(
     """What makes ``expr`` unfit to read for the LLM, as the database records the columns it
     reads (``pii_reads``), or None. A read that cannot be checked is unfit."""
     try:
-        refs = identifier_reads(conn, schemas, tm, [expr], _identifier_test(profile, privacy), cfg)
+        refs = identifier_reads(conn, schemas, tm, [expr], _identifier_test(profile, privacy), cfg,
+                                profiled=[t.name for t in profile.tables] if profile else None)
     except IdentifierCheckError as e:
         return f"could not be checked for direct identifiers ({e})"
     return f"reads {', '.join(refs)}" if refs else None

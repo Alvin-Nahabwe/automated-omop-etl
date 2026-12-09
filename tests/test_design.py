@@ -10,7 +10,7 @@ import pytest
 import yaml
 
 from omop_agent.config import PrivacyConfig, ProjectConfig
-from omop_agent.db import Schemas, execute, list_columns, list_tables, row_count, scalar
+from omop_agent.db import Schemas, execute, fetch_all, list_columns, list_tables, row_count, scalar
 from omop_agent.design.designer import DESIGN_SYSTEM, design_etl, reference_concepts_text
 from omop_agent.design.render import render_spec_md
 from omop_agent.design.validate import SpecIssue, sql_safety_issues, validate_spec, validate_table_mapping
@@ -691,6 +691,80 @@ def test_reads_the_check_cannot_follow_are_refused(staged):
         execute(conn, f'DROP SCHEMA "{other}" CASCADE; DROP TABLE public.{table}; DROP FUNCTION public.{function}(text);'
                       f"DROP VIEW {schemas.src}.contacts")
         conn.commit()
+
+def fetch_all_rows(conn, sql: str, params: list[tuple]) -> list[tuple]:
+    """The first row of ``sql`` for each of ``params``."""
+    from psycopg.rows import tuple_row
+
+    with conn.cursor(row_factory=tuple_row) as cur:
+        return [cur.execute(sql, p).fetchone() for p in params]
+
+
+@pytest.mark.postgres
+def test_only_the_builds_helpers_and_pg_trgm_may_be_called(staged):
+    """A function in the staging, ETL or vocabulary schema that is not one of the build's own
+    helpers, or a function of an extension other than pg_trgm, may read any table, so a call of it
+    is refused; the helpers and pg_trgm's functions are still allowed."""
+    conn, schemas, _ = staged
+    body = (f"(k text) RETURNS text LANGUAGE sql STABLE AS "
+            f"'SELECT min(phone) FROM {schemas.src}.individuals WHERE individual_id = k'")
+    from omop_agent.cdm.ddl import _DEFINED_SIGNATURES, _functions_sql
+
+    # the allowed helpers are exactly the functions the build installed in the ETL schema
+    assert len(_DEFINED_SIGNATURES) == _functions_sql().count("CREATE OR REPLACE FUNCTION {etl}.")
+    allowed = {r[0] for r in fetch_all_rows(conn, "SELECT to_regprocedure(%s)::oid",
+                                            [(f"{schemas.etl}.{h}",) for h in _DEFINED_SIGNATURES])}
+    installed = {r["oid"] for r in fetch_all(conn, "SELECT p.oid FROM pg_proc p JOIN pg_namespace n ON "
+                                             "n.oid = p.pronamespace WHERE n.nspname = %s", (schemas.etl,))}
+    assert None not in allowed and allowed == installed
+    ext = schemas.src[:-3] + "ext"
+    catalog = schemas.src[:-3] + "lookup"  # made by a superuser in pg_catalog, so not PostgreSQL's own
+    overload = (f"(k text, n int) RETURNS date LANGUAGE sql STABLE AS "
+                f"'SELECT min(dob)::date FROM {schemas.src}.individuals WHERE phone = k'")
+    execute(conn, f"CREATE FUNCTION pg_catalog.{catalog}{body};"
+                  f"CREATE FUNCTION {schemas.src}.lookup{body}; CREATE FUNCTION {schemas.etl}.lookup{body};"
+                  f"CREATE FUNCTION {schemas.vocab}.lookup{body}; CREATE FUNCTION {schemas.etl}.try_date{overload};"
+                  f"CREATE SCHEMA {ext}; CREATE EXTENSION tablefunc SCHEMA {ext}")
+    conn.commit()
+    try:
+        for expression in ["{src}.lookup(i.individual_id)", "{etl}.lookup(i.individual_id)",
+                           "{vocab}.lookup(i.individual_id)",
+                           "{etl}.try_date(i.individual_id, 1)::text",  # a helper's name, not its signature
+                           f"{catalog}(i.individual_id)",
+                           f"(SELECT MIN(v) FROM {ext}.crosstab('SELECT individual_id, ''k'', phone FROM "
+                           f"{schemas.src}.individuals') AS ct(k text, v text))"]:
+            spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
+            issues = validate_spec(spec, demo_profile(), conn, schemas)
+            assert has(issues, "person", None, "could not check which source columns"), (expression, issues)
+            # a function in the ETL schema may be a helper from an older release
+            assert has(issues, "person", None, "omop-agent build") == expression.startswith("{etl}"), issues
+        for expression in ["{etl}.try_date(i.dob)::text", "similarity(i.individual_id, 'x')::text"]:
+            spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
+            assert errors(validate_spec(spec, demo_profile(), conn, schemas)) == [], expression
+    finally:
+        execute(conn, f"DROP FUNCTION pg_catalog.{catalog}(text);"
+                      f"DROP FUNCTION {schemas.src}.lookup(text); DROP FUNCTION {schemas.etl}.lookup(text);"
+                      f"DROP FUNCTION {schemas.vocab}.lookup(text); DROP FUNCTION {schemas.etl}.try_date(text, int);"
+                      f"DROP SCHEMA {ext} CASCADE")
+        conn.commit()
+
+
+@pytest.mark.postgres
+def test_reads_of_a_staging_table_the_profile_does_not_describe_are_refused(staged):
+    """Which columns are identifiers is known only for the tables the profile describes, so a read
+    of another table in the staging schema is refused rather than passed."""
+    conn, schemas, _ = staged
+    execute(conn, f"CREATE TABLE {schemas.src}.extra AS SELECT individual_id, phone FROM {schemas.src}.individuals")
+    conn.commit()
+    try:
+        for expression in ["(SELECT MIN(x.phone) FROM {src}.extra x)", "(SELECT MIN(individual_id) FROM {src}.extra)"]:
+            spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
+            issues = validate_spec(spec, demo_profile(), conn, schemas)
+            assert has(issues, "person", None, "could not check which source columns"), (expression, issues)
+    finally:
+        execute(conn, f"DROP TABLE {schemas.src}.extra")
+        conn.commit()
+
 
 @pytest.mark.postgres
 def test_identifier_check_reads_a_mixed_case_staging_schema(staged):

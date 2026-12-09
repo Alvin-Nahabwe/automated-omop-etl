@@ -14,11 +14,12 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 
 import psycopg
 from psycopg.rows import tuple_row
 
+from .cdm.ddl import _DEFINED_SIGNATURES
 from .config import ProjectConfig
 from .db import Schemas, execute, rollback_only, short_error
 from .etl.session import apply_session
@@ -64,13 +65,21 @@ def _check_canary(conn: psycopg.Connection, tag: str) -> None:
         raise IdentifierCheckError("this PostgreSQL version stores queries in a form the check does not read")
 
 
+# extensions whose functions spec SQL may call: they compute from their arguments and read no table
+EXTENSIONS = ("pg_trgm",)
+# objects created by initdb have oids below this (FirstNormalObjectId); anything at or above it
+# was created later, by the site, an extension or the build
+_FIRST_NORMAL_OID = 16384
+
+
 def _refuse_what_cannot_be_followed(conn: psycopg.Connection, schemas: Schemas, view: int) -> None:
     """Raise unless everything the view depends on is something whose reads the check sees: a
     table of the source, ETL or vocabulary schema (the schemas spec SQL reads; a view there could
-    rename what it reads, and staging makes tables only), and a function,
-    operator, type or other object of PostgreSQL itself, of an extension, or of those schemas
-    (the build's helper functions are in the ETL schema). A function the site created elsewhere
-    may read any table, and its reads are not in the view's dependencies."""
+    rename what it reads, and staging makes tables only), a function, operator, type or other
+    object PostgreSQL itself defines, an object of an extension in :data:`EXTENSIONS`, or one of
+    the build's helper functions in the ETL schema (by signature: another function of the same
+    name is not one of them). Any other function may read any table, and its
+    reads are not in the view's dependencies."""
     readable = [schemas.src, schemas.etl, schemas.vocab]
     with conn.cursor(row_factory=tuple_row) as cur:
         # pg_identify_object gives the schema name quoted where it needs quoting
@@ -78,21 +87,33 @@ def _refuse_what_cannot_be_followed(conn: psycopg.Connection, schemas: Schemas, 
             """SELECT DISTINCT o.type, o.identity FROM pg_depend d
                JOIN pg_rewrite r ON r.oid = d.objid AND d.classid = 'pg_rewrite'::regclass
                CROSS JOIN LATERAL pg_identify_object(d.refclassid, d.refobjid, 0) o
-               WHERE r.ev_class = %s AND NOT (d.refclassid = 'pg_class'::regclass AND d.refobjid = %s)
-                 AND NOT (o.schema IS NOT NULL AND o.schema IN (SELECT quote_ident(x) FROM unnest(%s::text[]) x)
-                          AND o.type NOT IN ('view', 'materialized view'))
-                 AND (d.refclassid = 'pg_class'::regclass OR NOT (
-                      o.schema IS NULL OR o.schema = 'pg_catalog'
-                      OR EXISTS (SELECT 1 FROM pg_depend e WHERE e.classid = d.refclassid AND e.objid = d.refobjid
-                                 AND e.deptype = 'e')))""",
-            [view, view, readable],
+               LEFT JOIN LATERAL (SELECT x.extname FROM pg_depend e JOIN pg_extension x ON x.oid = e.refobjid
+                                  WHERE e.classid = d.refclassid AND e.objid = d.refobjid AND e.deptype = 'e'
+                                    AND e.refclassid = 'pg_extension'::regclass LIMIT 1) ext ON TRUE
+               LEFT JOIN pg_proc p ON d.refclassid = 'pg_proc'::regclass AND p.oid = d.refobjid
+               WHERE r.ev_class = %(view)s AND NOT (d.refclassid = 'pg_class'::regclass AND d.refobjid = %(view)s)
+                 AND NOT COALESCE(CASE
+                     WHEN ext.extname IS NOT NULL THEN ext.extname = ANY(%(extensions)s)
+                     WHEN d.refclassid = 'pg_class'::regclass THEN
+                          o.schema IN (SELECT quote_ident(x) FROM unnest(%(readable)s::text[]) x)
+                          AND o.type NOT IN ('view', 'materialized view')
+                     WHEN d.refobjid < %(first_normal)s THEN TRUE
+                     WHEN p.oid IS NOT NULL THEN p.oid IN (
+                          SELECT to_regprocedure(quote_ident(%(etl)s) || '.' || h) FROM unnest(%(helpers)s::text[]) h)
+                     ELSE FALSE END, FALSE)""",
+            {"view": view, "extensions": list(EXTENSIONS), "readable": readable,
+             "first_normal": _FIRST_NORMAL_OID, "etl": schemas.etl, "helpers": list(_DEFINED_SIGNATURES)},
         )
         refused = cur.fetchall()
     if refused:
         kind, identity = refused[0]
+        hint = ""
+        if kind == "function" and identity.split(".", 1)[0].strip('"') == schemas.etl:
+            hint = (" (if it is one of the build's helper functions, the installed ones are out of date: run "
+                    "`omop-agent build` once as their owner, see README, Upgrading)")
         raise IdentifierCheckError(f"it uses {kind} {identity}, whose reads the check cannot follow; only the "
-                                   "tables of the source, ETL and vocabulary schemas and the database's own functions "
-                                   "may be used")
+                                   "tables of the source, ETL and vocabulary schemas, the database's own functions "
+                                   f"and the build's helper functions may be used{hint}")
 
 
 def source_reads(
@@ -163,12 +184,19 @@ KEY_COPIES = {(t, c) for t in ("person_map", "visit_map", "person_map_retired", 
 def identifier_reads(
     conn: psycopg.Connection, schemas: Schemas, tm: TableMapping, expressions: Sequence[str],
     is_identifier: Callable[[str, str], bool], cfg: ProjectConfig | None = None,
+    profiled: Collection[str] | None = None,
 ) -> list[str]:
     """The direct identifiers that ``expressions`` read, sorted: ``table.column`` of the staging
     columns that ``is_identifier(table, column)`` flags, and ``schema.table.column`` of the copies
-    of source keys in the id maps, so labelled (see :func:`source_reads`)."""
+    of source keys in the id maps, so labelled (see :func:`source_reads`). With ``profiled`` (the
+    staging tables the profile describes, the only ones ``is_identifier`` can judge), a read of
+    another staging table raises :class:`IdentifierCheckError`."""
+    known = None if profiled is None else {t.lower() for t in profiled}
     out = set()
-    for schema, table, column in source_reads(conn, schemas, tm, expressions, cfg):
+    for schema, table, column in sorted(source_reads(conn, schemas, tm, expressions, cfg)):
+        if schema == schemas.src and known is not None and table not in known:
+            raise IdentifierCheckError(f"it reads staging table {table}, which the source profile does not describe, "
+                                       "so which of its columns are identifiers is not known")
         if schema == schemas.src and is_identifier(table, column):
             out.add(f"{table}.{column}")
         elif schema == schemas.etl and (table, column) in KEY_COPIES:

@@ -166,8 +166,12 @@ whole row of a table counts as a read of every column it has. Reads are counted 
 schema and in the ETL schema, where the id maps keep a copy of every source key: since a key may
 read an identifier, a loaded value may not read those copies. Whatever the check cannot see
 through is refused: a table outside the source, ETL and vocabulary schemas (the schemas spec SQL
-reads), a view, and a function that is neither PostgreSQL's own, an extension's nor in those
-schemas. The SQL is read under the build's session settings (`etl/session.py`), so a server
+reads), a view, a staging table the profile does not describe (which of its columns are identifiers
+is not known), and any function other than PostgreSQL's own (created by `initdb`), those of the
+extensions in `pii_reads.EXTENSIONS` (`pg_trgm`) and the build's helpers in the ETL schema
+(the signatures `etl/functions.sql` defines, `_DEFINED_SIGNATURES` in `cdm/ddl.py`): any other
+function, whoever made it and wherever it lives, may read tables its caller's stored query does not
+show. The check trusts the roles that own those helpers and extensions, as the build does. The SQL is read under the build's session settings (`etl/session.py`), so a server
 default cannot change how it is lexed. The view is created as one prepared
 statement inside a transaction that is always rolled back: nothing is executed or kept, and no
 record is read. The check fails closed: when the view cannot be created, when a whole row of a
@@ -178,7 +182,7 @@ mapping is refused, not passed. It runs in the design validator once a mapping `
 mapper for each `concept_map` field and the unit values sent with measurement codes (a field that
 fails is skipped and audited as `vocab_pii_fields_skipped`). It relies on the SQL guard
 (`sqlguard.py`) to refuse the functions that run SQL given to them as text, whose reads no stored
-query shows. The connection needs the right to create temporary objects (PostgreSQL grants it to
+query shows, and the system catalogs, whose reads are not recorded as dependencies. The connection needs the right to create temporary objects (PostgreSQL grants it to
 every role by default). Considered and rejected: a stricter text scan, and an allow-list of
 expression forms (it would refuse much of what designs need).
 

@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from conftest import complete_profile
 from omop_agent.db import execute, fetch_all
 from omop_agent.llm import LLMClient, NullLLM, ReplayLLM
 from omop_agent.llm.replay import save_recording
@@ -293,6 +294,34 @@ def test_collect_terms_skips_identifier_reads_found_by_the_database(staged, tmp_
         "which may be one)"]
 
 @pytest.mark.postgres
+def test_mapper_skips_fields_the_identifier_check_cannot_judge(staged):
+    """The mapper passes the profile's tables to the identifier check: a concept_map field that
+    reads a staging table the profile does not describe is skipped, as one that cannot be checked."""
+    from omop_agent.profiling.profiler import profile_staging
+
+    conn, schemas, cfg = staged
+    profile = profile_staging(conn, schemas, cfg)
+    execute(conn, f"CREATE TABLE {schemas.src}.extra AS SELECT individual_id, phone FROM {schemas.src}.individuals")
+    conn.commit()
+    try:
+        spec = load_spec()
+        spec.mapping_for("person").fields.append(
+            FieldMapping(target_field="race_source_concept_id", kind="concept_map",
+                         expression="(SELECT MIN(x.individual_id) FROM {src}.extra x)",
+                         vocabulary="SRC_EXTRA", target_domain="Race"))
+        skipped = pii_concept_fields(spec, profile, cfg.privacy, conn, schemas)
+        assert [s for s in skipped if s.startswith("person.race_source_concept_id")] == [
+            "person.race_source_concept_id could not be checked for direct identifiers (it reads staging table "
+            "extra, which the source profile does not describe, so which of its columns are identifiers is not "
+            "known)"], skipped
+        assert "SRC_EXTRA" not in {t.source_vocabulary_id for t in collect_terms(conn, schemas, spec, profile,
+                                                                                 cfg.privacy)}
+    finally:
+        execute(conn, f"DROP TABLE {schemas.src}.extra")
+        conn.commit()
+
+
+@pytest.mark.postgres
 def test_collect_terms_skips_fields_that_read_identifiers(staged, tmp_path):
     conn, schemas, cfg = staged
     spec = load_spec()
@@ -340,6 +369,7 @@ def test_collect_terms_skips_fields_that_read_identifiers(staged, tmp_path):
             )
         ],
     )
+    profile = complete_profile(profile, conn, schemas, cfg)
     vocabs = {t.source_vocabulary_id for t in collect_terms(conn, schemas, spec, profile, privacy)}
     assert vocabs == {"SRC_DRUG", "SRC_LAB", "SRC_RESULT"}
     assert pii_concept_fields(spec, profile, privacy)[2:] == [

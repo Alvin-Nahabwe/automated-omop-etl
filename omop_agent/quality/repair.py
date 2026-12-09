@@ -919,7 +919,8 @@ def loaded_identifier_issue(state: RepairState, tm: TableMapping) -> str | None:
 
     exprs = loaded_expressions(tm)
     try:
-        pii = identifier_reads(state.conn, state.schemas, tm, exprs, _identifier_test(state), state.cfg)
+        pii = identifier_reads(state.conn, state.schemas, tm, exprs, _identifier_test(state), state.cfg,
+                               profiled=[t.name for t in state.profile.tables] if state.profile else None)
     except IdentifierCheckError as e:
         why = redact_error(str(e), "\n".join(exprs), state.known_identifiers())
         return (f"could not check which source columns its values read ({why}); a mapping that may load a direct "
