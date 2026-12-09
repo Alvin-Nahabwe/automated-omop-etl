@@ -313,7 +313,7 @@ def test_mapper_skips_fields_the_identifier_check_cannot_judge(staged):
         assert [s for s in skipped if s.startswith("person.race_source_concept_id")] == [
             "person.race_source_concept_id could not be checked for direct identifiers (it reads staging table "
             "extra, which the source profile does not describe, so which of its columns are identifiers is not "
-            "known)"], skipped
+            "known (profile the source again: `omop-agent profile`))"], skipped
         assert "SRC_EXTRA" not in {t.source_vocabulary_id for t in collect_terms(conn, schemas, spec, profile,
                                                                                  cfg.privacy)}
     finally:

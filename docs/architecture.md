@@ -171,7 +171,10 @@ is not known), and any function other than PostgreSQL's own (created by `initdb`
 extensions in `pii_reads.EXTENSIONS` (`pg_trgm`) and the build's helpers in the ETL schema
 (the signatures `etl/functions.sql` defines, `_DEFINED_SIGNATURES` in `cdm/ddl.py`): any other
 function, whoever made it and wherever it lives, may read tables its caller's stored query does not
-show. The check trusts the roles that own those helpers and extensions, as the build does. The SQL is read under the build's session settings (`etl/session.py`), so a server
+show. The check trusts the roles that own those helpers and extensions, as the build does. Like the
+validator's `EXPLAIN`, it first installs the helpers this release defines inside its rolled-back
+transaction, so helpers left by an older release do not decide what is allowed. It runs whatever the
+profile flags: the id maps' key copies are identifiers in every project. The SQL is read under the build's session settings (`etl/session.py`), so a server
 default cannot change how it is lexed. The view is created as one prepared
 statement inside a transaction that is always rolled back: nothing is executed or kept, and no
 record is read. The check fails closed: when the view cannot be created, when a whole row of a

@@ -736,8 +736,6 @@ def test_only_the_builds_helpers_and_pg_trgm_may_be_called(staged):
             spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
             issues = validate_spec(spec, demo_profile(), conn, schemas)
             assert has(issues, "person", None, "could not check which source columns"), (expression, issues)
-            # a function in the ETL schema may be a helper from an older release
-            assert has(issues, "person", None, "omop-agent build") == expression.startswith("{etl}"), issues
         for expression in ["{etl}.try_date(i.dob)::text", "similarity(i.individual_id, 'x')::text"]:
             spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
             assert errors(validate_spec(spec, demo_profile(), conn, schemas)) == [], expression
@@ -761,8 +759,58 @@ def test_reads_of_a_staging_table_the_profile_does_not_describe_are_refused(stag
             spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
             issues = validate_spec(spec, demo_profile(), conn, schemas)
             assert has(issues, "person", None, "could not check which source columns"), (expression, issues)
+            assert has(issues, "person", None, "`omop-agent profile`"), issues
     finally:
         execute(conn, f"DROP TABLE {schemas.src}.extra")
+        conn.commit()
+
+
+@pytest.mark.postgres
+def test_the_identifier_check_runs_when_no_column_is_flagged(staged):
+    """With no column flagged as an identifier, what the check cannot follow is still refused: the
+    id maps' key copies are identifiers whatever the profile says, and an unknown function or table
+    may read anything."""
+    conn, schemas, _ = staged
+    profile = demo_profile()
+    profile = profile.model_copy(update={"tables": [t.model_copy(update={"columns": [
+        c.model_copy(update={"is_pii": False, "pii_reason": None}) for c in t.columns]}) for t in profile.tables]})
+    execute(conn, f"CREATE FUNCTION {schemas.src}.lookup(k text) RETURNS text LANGUAGE sql STABLE AS "
+                  f"'SELECT min(phone) FROM {schemas.src}.individuals WHERE individual_id = k'")
+    conn.commit()
+    try:
+        spec = set_field(load_ref(), "person", "person_source_value", kind="expression",
+                         expression="{src}.lookup(i.individual_id)")
+        assert has(validate_spec(spec, profile, conn, schemas), "person", None, "could not check which source columns")
+        spec = set_field(load_ref(), "person", "person_source_value", kind="expression",
+                         expression="(SELECT MIN(m.source_value) FROM {etl}.person_map m)")
+        assert has(validate_spec(spec, profile, conn, schemas), "person", None, "person_map.source_value")
+    finally:
+        execute(conn, f"DROP FUNCTION {schemas.src}.lookup(text)")
+        conn.commit()
+
+
+@pytest.mark.postgres
+def test_the_identifier_check_uses_the_current_helpers(staged):
+    """Helpers installed by an older release are replaced, inside the check's rolled-back
+    transaction, by the ones this release defines, as the build will install them: a spec that
+    calls a helper is not refused because the installed ones are out of date."""
+    from omop_agent.cdm.ddl import install_etl_functions
+
+    conn, schemas, _ = staged
+    etl = schemas.etl
+    execute(conn, f"DROP FUNCTION {etl}.try_date(text, text, text);"
+                  f"CREATE FUNCTION {etl}.try_date(x text, fmt text DEFAULT 'ISO') RETURNS date LANGUAGE sql "
+                  f"IMMUTABLE AS 'SELECT NULL::date';"
+                  f"CREATE OR REPLACE FUNCTION {etl}.omop_agent_functions_version() RETURNS text LANGUAGE sql "
+                  f"IMMUTABLE AS $$SELECT 'an older release'$$")
+    conn.commit()
+    try:
+        spec = set_field(load_ref(), "person", "person_source_value", kind="expression",
+                         expression="{etl}.try_date(i.dob)::text")
+        assert errors(validate_spec(spec, demo_profile(), conn, schemas)) == []
+    finally:
+        execute(conn, f"DROP FUNCTION IF EXISTS {etl}.try_date(text, text)")
+        install_etl_functions(conn, schemas)
         conn.commit()
 
 
@@ -843,8 +891,10 @@ def test_identifier_check_fails_closed(staged, monkeypatch):
     monkeypatch.setattr(pii_reads, "_WHOLE_ROW", re.compile(r"(?!x)x"))
     issues = validate_spec(load_ref(), demo_profile(), conn, schemas)
     assert has(issues, "person", None, "could not check which source columns"), issues
-    # without identifiers to protect there is nothing to check
-    assert errors(validate_spec(load_ref(), profile_from_db(conn, schemas), conn, schemas)) == []
+    # with no column flagged the check still runs (the id maps' key copies are identifiers), so it
+    # still refuses when it cannot run
+    issues = validate_spec(load_ref(), profile_from_db(conn, schemas), conn, schemas)
+    assert has(issues, "person", None, "could not check which source columns"), issues
 
 @pytest.mark.postgres
 @pytest.mark.parametrize("use_profile", [True, False])

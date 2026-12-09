@@ -396,9 +396,11 @@ its values read (...)`; the reason in brackets says what to change (for example,
 subquery used as a value). Loaded values may now call only PostgreSQL's own functions, those of
 `pg_trgm` and the build's helper functions; a call of a function a site created, in any schema, is
 refused, as is a read of a staging table that the source profile does not describe (run
-`omop-agent profile` again after adding one). The check creates a temporary view in a transaction that is rolled back,
-so the database role in `target.url` needs the right to create temporary objects, which PostgreSQL
-grants to every role unless a site has revoked it. The mapper may now skip `concept_map` fields it
+`omop-agent profile` again after adding one). The check runs in every project, also when the profile
+flags no identifier. It creates a temporary view, and installs the build's helper functions as the
+design validator's `EXPLAIN` already does, in a transaction that is rolled back, so the database role
+in `target.url` needs the right to create temporary objects (PostgreSQL grants it to every role
+unless a site has revoked it) and the rights the build already needs. The mapper may now skip `concept_map` fields it
 read before; they are listed in the log and in the `vocab_pii_fields_skipped` audit event. The
 review files and mapping decisions that earlier runs wrote (`work/mappings/`, with
 `decisions.json`) are not rewritten: if a field is now skipped, check those files for values it

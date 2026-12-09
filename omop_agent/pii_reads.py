@@ -19,7 +19,7 @@ from collections.abc import Callable, Collection, Sequence
 import psycopg
 from psycopg.rows import tuple_row
 
-from .cdm.ddl import _DEFINED_SIGNATURES
+from .cdm.ddl import _DEFINED_SIGNATURES, create_etl_tables
 from .config import ProjectConfig
 from .db import Schemas, execute, rollback_only, short_error
 from .etl.session import apply_session
@@ -107,13 +107,9 @@ def _refuse_what_cannot_be_followed(conn: psycopg.Connection, schemas: Schemas, 
         refused = cur.fetchall()
     if refused:
         kind, identity = refused[0]
-        hint = ""
-        if kind == "function" and identity.split(".", 1)[0].strip('"') == schemas.etl:
-            hint = (" (if it is one of the build's helper functions, the installed ones are out of date: run "
-                    "`omop-agent build` once as their owner, see README, Upgrading)")
         raise IdentifierCheckError(f"it uses {kind} {identity}, whose reads the check cannot follow; only the "
                                    "tables of the source, ETL and vocabulary schemas, the database's own functions "
-                                   f"and the build's helper functions may be used{hint}")
+                                   "and the build's helper functions may be used")
 
 
 def source_reads(
@@ -139,6 +135,10 @@ def source_reads(
     names = [schemas.src, schemas.etl, schemas.vocab]
     try:
         with rollback_only(conn, timeout_ms):
+            # the helpers this release defines, as the build installs them (the design validator's
+            # EXPLAIN does the same): the ones a site installed may be from an older release
+            with conn.transaction():
+                create_etl_tables(conn, schemas)
             apply_session(conn, cfg)  # the SQL is read as the build reads it
             _check_canary(conn, tag)
             view = _create_view(conn, f"omop_agent_reads_{tag}", select)
@@ -196,7 +196,8 @@ def identifier_reads(
     for schema, table, column in sorted(source_reads(conn, schemas, tm, expressions, cfg)):
         if schema == schemas.src and known is not None and table not in known:
             raise IdentifierCheckError(f"it reads staging table {table}, which the source profile does not describe, "
-                                       "so which of its columns are identifiers is not known")
+                                       "so which of its columns are identifiers is not known (profile the source again: "
+                                       "`omop-agent profile`)")
         if schema == schemas.src and is_identifier(table, column):
             out.add(f"{table}.{column}")
         elif schema == schemas.etl and (table, column) in KEY_COPIES:

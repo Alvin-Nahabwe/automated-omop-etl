@@ -388,8 +388,6 @@ def _pii_loaded_db(
     see in the text. A mapping that cannot be checked is refused. Mappings of a target table
     that already has an error are left until it is fixed."""
     pii = pii_columns(profile, privacy or PrivacyConfig())
-    if not pii:
-        return []
     failed = {i.target_table for i in prior if i.severity == "error"}
     out: list[SpecIssue] = []
     for tm in tables:
