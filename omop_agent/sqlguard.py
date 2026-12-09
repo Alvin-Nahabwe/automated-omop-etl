@@ -44,9 +44,12 @@ _DENIED_FUNCTIONS = re.compile(
 # The build's own helper functions in the ETL schema ({etl}.omop_count, omop_drop, ...): they keep
 # the counts of values the build could not load as written, which spec SQL must not change.
 _INTERNAL_FUNCTIONS = re.compile(r"(?<![\w$])(omop_\w+)\s*\(", re.I)
-# Catalog schemas (also when quoted), and statement keywords that can never appear in a single
-# expression. A word right after a '.' is a column (alias.update), not a keyword.
-_DENIED_SCHEMAS = re.compile(r"(?<![.\w])(pg_catalog|information_schema|pg_temp\w*|pg_toast)\b", re.I)
+# Catalog schemas (also when quoted, and also after a database name: db.pg_catalog.x), and
+# statement keywords that can never appear in a single expression. A word right after a '.' that
+# no other '.' follows is a column (alias.update), not a keyword or a schema.
+_DENIED_SCHEMAS = re.compile(
+    r"(?:(?<![.\w])|(?<=\.)(?=\w+\s*\.))(pg_catalog|information_schema|pg_temp\w*|pg_toast)\b", re.I
+)
 # The catalog's relations and functions are on every search_path without their schema (pg_stats
 # holds sample values of every table, pg_stat_activity other sessions' statements): no pg_ name is
 # allowed. After a '.' it is a column (alias.pg_x).

@@ -301,6 +301,9 @@ def test_sqlguard_denies_internal_counters():
     assert any("set_config()" in x for x in fragment_issues('"set_config"(\'a\', \'b\', true)'))
     assert any("ETL SQL: pg_catalog" in x for x in fragment_issues('"pg_catalog"."set_config"(\'role\', \'none\', true)'))
     assert fragment_issues('x."update" + x."pg_catalog"') == []  # quoted columns are fine
+    # a catalog schema named after the database's name
+    assert any("pg_catalog" in x for x in fragment_issues('"omop_test".pg_catalog.lower(\'a\')'))
+    assert any("information_schema" in x for x in fragment_issues("omop_test . information_schema.columns"))
     # a backslash escapes only in E'...' strings (standard_conforming_strings, pinned by the
     # session settings), so a call between two '\' strings is seen
     for sql, call in ((r"v.d + (length('\' || {etl}.omop_count('visit_end_date', 'defaulted')::text || '\') * 0)",
@@ -1597,6 +1600,9 @@ def test_the_database_refuses_reads_of_its_catalogs(staged, expression):
     ("_CALLED", r":(funcid|opfuncid|aggfnoid|winfnoid) (\d+)"),  # operators no longer found
     ("_OPNOS", r"(?!x)x"),
     ("_RELID", r"(?!x)x"),
+    ("_TYPED", r"(?!x)x"),
+    ("_TYPE_LISTS", r"(?!x)x"),
+    ("_LOCKS", r"(?!x)x"),
 ])
 def test_a_stored_query_the_check_cannot_read_refuses_everything(staged, monkeypatch, pattern, regex):
     """The node text is PostgreSQL's own and may change between versions: a canary query on every
@@ -1642,6 +1648,19 @@ def test_the_database_refuses_functions_that_read_beyond_their_arguments(staged,
     ("inet_server_addr()::text", "acts on or reads what is outside the row"),
     ("current_setting('data_directory')", "acts on or reads what is outside the row"),
     ("(SELECT x.sex FROM {src}.individuals x LIMIT 1 FOR SHARE)", "locks the rows it reads"),
+    # a catalog row type, whose columns print catalog names though no node has their type
+    ("(('(a,b,c,' || length(i.sex) || ',1,1,1,1,f,1,1)')::pg_catalog.pg_sequences)::text",
+     "names of the database's own objects"),
+    ("jsonb_populate_record(NULL::pg_catalog.pg_type, '{}')::text", "names of the database's own objects"),
+    # a type only in a column definition list
+    ("(SELECT x::text FROM json_to_record('{\"a\": 1259}') AS x(a regclass))", "names of the database's own objects"),
+    # a catalog-handle type only among a function's OUT columns
+    ("ts_debug(i.individual_id)::text", "names of the database's own objects"),
+    ("age('1'::xid)::text", "names of the database's own objects"),
+    # a row type of PostgreSQL's own, a domain over name, an array of catalog rows
+    ("(NULL::pg_catalog.pg_settings)::text", "names of the database's own objects"),
+    ("(NULL::information_schema.sql_identifier IS NULL)::text", "names of the database's own objects"),
+    ("('{}'::pg_catalog.pg_settings[])::text", "names of the database's own objects"),
 ])
 def test_the_database_refuses_sql_that_reads_the_catalogs_or_the_server_by_value(staged, expression, refusal):
     """The values and functions that turn numbers and strings into what the catalogs, the server
@@ -1656,14 +1675,52 @@ def test_the_database_refuses_sql_that_reads_the_catalogs_or_the_server_by_value
         mapping_scope(conn, schemas, tm, cfg)
 
 
+@pytest.mark.postgres
+@pytest.mark.parametrize("column_type", ["oid[]", "information_schema.sql_identifier"])
+def test_a_whole_row_holding_a_catalog_name_type_is_refused(staged, column_type):
+    """A source row read whole is a value of the table's row type, and printing it prints each
+    column: a column whose type is (or holds, through an array or a domain) a catalog-handle type
+    makes the row one too, though no node of the query has that type."""
+    from omop_agent.pii_reads import SQLScopeError, mapping_scope
+
+    conn, schemas, cfg = staged
+    execute(conn, f"ALTER TABLE {schemas.src}.individuals ADD COLUMN extra {column_type}")
+    tm = set_field(load_ref(), "person", "person_source_value", kind="expression",
+                   expression="row_to_json(i)::text").mapping_for("person")
+    with pytest.raises(SQLScopeError, match="names of the database's own objects"):
+        mapping_scope(conn, schemas, tm, cfg)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("expression", [
+    "age(now()::timestamp, now()::timestamp)::text",
+    "age(now())::text",
+    "to_tsvector(i.sex)::text",
+    "to_char(now(), 'YYYY-MM-DD')",
+    "(SELECT x.a::text FROM json_to_record('{\"a\": 1}') AS x(a integer))",
+    "row_to_json(i)::text",  # a whole source row whose columns hold no catalog-handle type
+])
+def test_the_scope_check_accepts_date_and_text_sql(staged, expression):
+    """Date arithmetic and text functions that read only their arguments pass."""
+    from omop_agent.pii_reads import mapping_scope
+
+    conn, schemas, cfg = staged
+    tm = set_field(load_ref(), "person", "person_source_value", kind="expression",
+                   expression=expression).mapping_for("person")
+    mapping_scope(conn, schemas, tm, cfg)
+
+
 _IO = "(_in|_recv|_send|sel|joinsel|_out|_validator|_support|_typanalyze)$"
 _REFUSED_BY_TYPE = """EXISTS (SELECT 1 FROM unnest(proargtypes::oid[] || prorettype) a JOIN pg_type t ON t.oid = a
                              WHERE (t.oid < 16384 AND t.typname ~ %(handles)s) OR t.typname = 'internal')"""
-# PostgreSQL's STABLE functions that no rule refuses, judged one by one to read nothing but their
-# arguments and the session's settings for dates, numbers and text search (no table's rows, no
-# statistics, no other session): a new release's function fails the test below until it is judged
+# PostgreSQL's STABLE functions that no rule refuses, judged one by one to read no table's rows,
+# no statistics and no other session: they compute from their arguments and the session's settings
+# for dates, numbers and text search. Those that print or build values of any type (to_jsonb,
+# jsonb_populate_record, ...) or look up a text search parser read the catalogs for those types;
+# the type rules refuse the types whose values are catalog names. A new release's function fails
+# the test below until it is judged.
 _STABLE_JUDGED = {
-    "anytextcat", "array_to_json", "array_to_string", "bpcharsend", "concat", "concat_ws", "date", "date_add",
+    "age", "anytextcat", "array_to_json", "array_to_string", "bpcharsend", "concat", "concat_ws", "date", "date_add",
     "date_cmp_timestamptz", "date_eq_timestamptz", "date_ge_timestamptz", "date_gt_timestamptz",
     "date_le_timestamptz", "date_lt_timestamptz", "date_ne_timestamptz", "date_part", "date_subtract", "date_trunc",
     "enum_first", "enum_last", "enum_range", "extract", "format", "generate_series", "in_range",
@@ -1689,7 +1746,7 @@ _STABLE_JUDGED = {
 # PostgreSQL's IMMUTABLE functions whose names suggest the catalogs, the server or the session and
 # that no rule refuses, judged to compute only from their arguments
 _IMMUTABLE_CATALOG_NAMED_JUDGED = {
-    "enum_cmp", "enum_eq", "enum_ge", "enum_gt", "enum_larger", "enum_le", "enum_lt", "enum_ne", "enum_smaller",
+    "age", "enum_cmp", "enum_eq", "enum_ge", "enum_gt", "enum_larger", "enum_le", "enum_lt", "enum_ne", "enum_smaller",
     "inet_merge", "inet_same_family", "pg_encoding_max_length", "pg_lsn", "pg_lsn_cmp", "pg_lsn_eq", "pg_lsn_ge",
     "pg_lsn_gt", "pg_lsn_hash", "pg_lsn_hash_extended", "pg_lsn_larger", "pg_lsn_le", "pg_lsn_lt", "pg_lsn_mi",
     "pg_lsn_mii", "pg_lsn_ne", "pg_lsn_pli", "pg_lsn_smaller", "pg_size_bytes", "pg_size_pretty", "pg_wal_lsn_diff",

@@ -393,8 +393,10 @@ before anything plans or runs it (docs/architecture.md, "Keeping direct identifi
 CDM"). Refused: a table outside the project's source, ETL and vocabulary schemas, the system
 catalogs, a volatile function other than random numbers and the clock, PostgreSQL's functions that
 read other tables, sessions, the catalogs, the server or the session's own state, values of the
-types that name the database's own objects (`regclass`, `oid`, `name` and the like) and functions
-that take or return them, and row locks. SQL the database cannot read is reported as "the
+types that name the database's own objects (`regclass`, `oid`, `name` and the like, also inside an
+array, a domain or a row) and functions that take or return them, and row locks. Among them are a
+named text-search configuration (`to_tsvector('english', x)`; `to_tsvector(x)` passes) and an
+encoding name (`convert_from(x, 'UTF8')`). SQL the database cannot read is reported as "the
 database cannot read its SQL" instead of "EXPLAIN failed". A spec that built before and uses any of
 these is refused at its next validation, and its mapping is not built: fix it in the review, or
 let the designer revise it. The check runs as `target.etl_role` when one is set, so that role
