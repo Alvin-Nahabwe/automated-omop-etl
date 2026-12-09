@@ -753,10 +753,11 @@ def known_identifiers(profile: SourceProfile | None, schemas: Schemas | None) ->
 
 
 def _context_identifiers(context: str | None) -> set[str]:
-    """Identifiers written in the SQL (as written and as PostgreSQL folds them); literals excluded."""
-    bare = strip_values(context or "")
-    out = {m.replace('""', '"') for m in _QUOTED_IDENT.findall(bare)}
-    for word in _IDENT.findall(_QUOTED_IDENT.sub(" ", bare)):
+    """Identifiers written bare in the SQL (as written and as PostgreSQL folds them). Strings,
+    comments and quoted names are left out: a quoted name can hold any text, a record value
+    included, and an error that echoes it must not pass for an identifier."""
+    out: set[str] = set()
+    for word in _IDENT.findall(strip_literals(context or "")):
         out |= {word, word.lower()}
     return out
 

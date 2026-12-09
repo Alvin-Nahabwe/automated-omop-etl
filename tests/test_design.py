@@ -1449,7 +1449,6 @@ def test_code_text_is_what_postgresql_reads_as_code(sql, code, not_code):
     assert not_code not in strip_literals(sql), (sql, strip_literals(sql))
 
 
-
 @pytest.mark.parametrize("sql", ["x" + "$" * 20000, "--\n" * 100000, "a$b " * 20000, "/* */ 'a' \"b\" " * 20000])
 def test_reading_a_fragment_takes_time_in_proportion_to_its_length(sql):
     """A long fragment, written by the model or by hand, is read in one pass: it cannot stall the
@@ -1461,6 +1460,7 @@ def test_reading_a_fragment_takes_time_in_proportion_to_its_length(sql):
     start = time.perf_counter()
     fragment_issues(sql)
     assert time.perf_counter() - start < 2, len(sql)
+
 
 def test_code_text_reads_a_doubled_quote_in_a_quoted_name_as_one_quote():
     from omop_agent.sqlguard import code_text

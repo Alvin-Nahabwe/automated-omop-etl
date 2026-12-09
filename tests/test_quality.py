@@ -1583,9 +1583,19 @@ def test_repair_checks_before_it_plans_or_counts(repair_env, monkeypatch):
 
 
 def test_the_repair_agents_sql_words_include_quoted_names():
-    """Which columns a mapping reads, and which identifiers an error may quote back to the model,
-    are read from its SQL with quoted names as the names they are, strings and comments left out."""
+    """Which columns a mapping reads is read from its SQL with quoted names as the names they are,
+    strings and comments left out."""
     from omop_agent.quality.repair import _context_identifiers, _tokens
 
     assert _tokens('i."First Name" || \'"x"\' /* "y" */') == {"i", "first name"}
-    assert "Patient Name" in _context_identifiers('SELECT "Patient Name" FROM x')
+    # an error message is told only the names the SQL writes bare: a quoted name may be a value
+    assert "Patient Name" not in _context_identifiers('SELECT "Patient Name" FROM x')
+
+
+def test_an_error_echoing_a_value_the_sql_quotes_as_a_name_is_redacted():
+    from omop_agent.quality.repair import WITHHELD, redact_error
+
+    out = redact_error('time zone "Wafula Mwangi" not recognized', context='SELECT 1 AS "Wafula Mwangi"')
+    assert "Wafula" not in out and WITHHELD in out, out
+    out = redact_error('time zone "Wafula" not recognized', context='SELECT 1 AS "Wafula"')
+    assert "Wafula" not in out and WITHHELD in out, out
