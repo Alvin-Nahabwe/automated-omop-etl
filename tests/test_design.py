@@ -599,6 +599,87 @@ def test_reference_spec_is_valid_against_db(staged):
     assert errors(validate_spec(load_ref(), None, conn, schemas)) == []  # columns from the staging schema
 
 
+
+# Forms of SQL that read a direct identifier without spelling ``alias.column``: the database's own
+# record of what a query reads (pg_depend, and the stored query for whole rows) catches them.
+_IDENTIFIER_READS = [
+    ("phone", ["individuals.phone"]),
+    ('i."phone"', ["individuals.phone"]),
+    ("(i).phone", ["individuals.phone"]),
+    ("left(to_jsonb(i)::text, 200)", ["individuals.first_name", "individuals.last_name", "individuals.phone"]),
+    ("left(i::text, 200)", ["individuals.first_name", "individuals.last_name", "individuals.phone"]),
+    ("left(row(i.*)::text, 200)", ["individuals.first_name", "individuals.last_name", "individuals.phone"]),
+    ("(SELECT MIN(z.p) FROM (SELECT phone AS p FROM {src}.individuals) z)", ["individuals.phone"]),
+    ("(SELECT MIN(z.f) FROM {src}.individuals AS z(a, b, c, d, e, f) WHERE z.a = i.individual_id)",
+     ["individuals.first_name"]),
+    ("(WITH w AS (SELECT phone FROM {src}.individuals) SELECT MIN(phone) FROM w)", ["individuals.phone"]),
+    ("(SELECT left(q::text, 200) FROM {src}.individuals q WHERE q.individual_id = i.individual_id)",
+     ["individuals.first_name", "individuals.last_name", "individuals.phone"]),
+]
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("expression, read", _IDENTIFIER_READS)
+def test_source_reads_find_every_spelling(staged, expression, read):
+    from omop_agent.pii_reads import identifier_reads
+
+    conn, schemas, _ = staged
+    tm = load_ref().mapping_for("person")
+    assert identifier_reads(conn, schemas, tm, [expression], lambda t, c: c in PII) == read
+
+
+# the validator's alias checks refuse the other two before the database is asked
+@pytest.mark.postgres
+@pytest.mark.parametrize("expression, read", [r for r in _IDENTIFIER_READS if " z" not in r[0]])
+def test_identifier_reads_are_found_by_the_database(staged, expression, read):
+    conn, schemas, _ = staged
+    spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
+    issues = validate_spec(spec, demo_profile(), conn, schemas)
+    assert has(issues, "person", None, f"loads direct identifier column(s) {', '.join(read)} into the CDM"), issues
+    tm = spec.mapping_for("person")
+    assert has(validate_table_mapping(tm, spec, demo_profile(), conn, schemas), "person", None, read[0]), read
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("expression", [
+    "i.village",
+    "upper(trim(i.village))",
+    "i.individual_id || '-' || i.sex",
+    "(SELECT MIN(q.village) FROM {src}.individuals q WHERE q.individual_id = i.individual_id)",
+    "(SELECT count(*) FROM {src}.individuals q WHERE q.village = i.village)::text",
+])
+def test_reads_of_other_columns_pass_the_database_check(staged, expression):
+    conn, schemas, _ = staged
+    spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
+    assert errors(validate_spec(spec, demo_profile(), conn, schemas)) == []
+
+
+@pytest.mark.postgres
+def test_identifiers_that_only_select_rows_pass_the_database_check(staged):
+    """A filter, a join condition or a person key may read an identifier: their values are not loaded."""
+    conn, schemas, _ = staged
+    spec = _replace(load_ref(), "death", joins=[JoinSpec(table="individuals", alias="q", on="q.phone IS NOT NULL "
+                                                         "AND q.individual_id = x.individual_id")],
+                    where="q.first_name IS NOT NULL")
+    spec = set_field(spec, "person", "person_id", expression="COALESCE(i.individual_id, i.phone)")
+    assert errors(validate_spec(spec, demo_profile(), conn, schemas)) == []
+
+
+@pytest.mark.postgres
+def test_identifier_check_fails_closed(staged, monkeypatch):
+    """When the stored query cannot be read for whole-row reads (the canary is not found), every
+    mapping is refused rather than passed."""
+    import re
+
+    from omop_agent import pii_reads
+
+    conn, schemas, _ = staged
+    monkeypatch.setattr(pii_reads, "_WHOLE_ROW", re.compile(r"(?!x)x"))
+    issues = validate_spec(load_ref(), demo_profile(), conn, schemas)
+    assert has(issues, "person", None, "could not check which source columns"), issues
+    # without identifiers to protect there is nothing to check
+    assert errors(validate_spec(load_ref(), profile_from_db(conn, schemas), conn, schemas)) == []
+
 @pytest.mark.postgres
 @pytest.mark.parametrize("use_profile", [True, False])
 @pytest.mark.parametrize(

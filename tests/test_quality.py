@@ -1112,6 +1112,19 @@ def test_identifier_keyed_mappings_stay_editable(repair_env):
     assert "individuals.phone" not in _pii_tokens(state, loading)
 
 
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("expression", [
+    "left(to_jsonb(i)::text, 200)",
+    "(SELECT MIN(z.f) FROM src.individuals AS z(a, b, c, d, e, f) WHERE z.a = i.individual_id)",
+])
+def test_repair_refuses_identifier_reads_found_by_the_database(repair_env, expression):
+    state, tools = repair_env
+    expression = expression.replace("src.", state.schemas.src + ".")
+    out = tools["update_field_mapping"].invoke({"target_table": "person", "target_field": "person_source_value",
+                                                "kind": "expression", "expression": expression, "rationale": "x"})
+    assert out.startswith("REJECTED:") and "individuals.first_name" in out and "never be loaded" in out, out
+
 @pytest.mark.postgres
 def test_replace_table_mapping(repair_env):
     state, tools = repair_env

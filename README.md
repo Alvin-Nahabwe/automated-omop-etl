@@ -386,6 +386,18 @@ measures the build on synthetic sources of a million people and a full Athena vo
 
 ## Upgrading
 
+**The check that keeps direct identifiers out of the CDM now asks the database.** The design
+validator, the repair agent and the mapper used to find identifiers by reading the SQL for
+`alias.column`; they now also ask PostgreSQL which source columns each loaded value reads
+(docs/architecture.md, "Keeping direct identifiers out of the CDM"). A spec that passed before can
+now fail the design gate with `loads direct identifier column(s) ...`: change or clear the field
+it names. A mapping that cannot be checked is refused with `could not check which source columns
+its values read (...)`; the reason in brackets says what to change (for example, a whole row of a
+subquery used as a value). The check creates a temporary view in a transaction that is rolled back,
+so the database role in `target.url` needs the right to create temporary objects, which PostgreSQL
+grants to every role unless a site has revoked it. The mapper may now skip `concept_map` fields it
+read before; they are listed in the log and in the `vocab_pii_fields_skipped` audit event.
+
 **The Claude provider is removed.** omop-agent now runs only on a model you host
 (`llm.provider: openai_compatible`), on recorded answers (`replay`) or with no model (`none`). A
 project whose `omop_agent.yaml` still says `provider: anthropic`, or sets `llm.effort` or

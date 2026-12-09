@@ -52,6 +52,7 @@ from ..config import PrivacyConfig, ProjectConfig
 from ..db import Schemas, execute, fetch_all, short_error
 from ..etl.routing import VocabularyDomains, vocabulary_domains
 from ..llm import LLMClient, LLMError, LLMUnavailable
+from ..pii_reads import IdentifierCheckError, identifier_reads
 from ..models import (
     ConceptCandidate,
     ETLSpec,
@@ -185,6 +186,45 @@ def _pii_fields(
     return out
 
 
+def _identifier_test(profile: SourceProfile | None, privacy: PrivacyConfig | None):
+    """``(table, column) -> bool``: a direct identifier, as :func:`_field_pii` judges a name."""
+    privacy = privacy or PrivacyConfig()
+    pii = pii_columns(profile, privacy)
+
+    def is_identifier(table: str, column: str) -> bool:
+        return column in pii.get(table, set()) or detect_pii(table, column, [], privacy) is not None
+
+    return is_identifier
+
+
+def _db_reads_pii(
+    conn: psycopg.Connection, schemas: Schemas, tm: TableMapping, expr: str,
+    profile: SourceProfile | None, privacy: PrivacyConfig | None,
+) -> str | None:
+    """What makes ``expr`` unfit to read for the LLM, as the database records the columns it
+    reads (``pii_reads``), or None. A read that cannot be checked is unfit."""
+    try:
+        refs = identifier_reads(conn, schemas, tm, [expr], _identifier_test(profile, privacy))
+    except IdentifierCheckError as e:
+        return f"could not be checked for direct identifiers ({e})"
+    return f"reads {', '.join(refs)}" if refs else None
+
+
+def _db_pii_fields(
+    conn: psycopg.Connection, schemas: Schemas, spec: ETLSpec, profile: SourceProfile | None,
+    privacy: PrivacyConfig | None, skip: dict[tuple[int, int], str],
+) -> dict[tuple[int, int], str]:
+    """The ``concept_map`` fields that :func:`_pii_fields` lets through and the database finds
+    reading a direct identifier (or cannot check), described as there."""
+    out: dict[tuple[int, int], str] = {}
+    for i, tm in enumerate(spec.table_mappings):
+        for j, fm in enumerate(tm.fields):
+            if fm.kind == "concept_map" and (fm.expression or "").strip() and (i, j) not in skip:
+                if why := _db_reads_pii(conn, schemas, tm, fm.expression or "", profile, privacy):
+                    out[(i, j)] = f"{tm.target_table}.{fm.target_field} {why}"
+    return out
+
+
 UNIT_CONTEXT_FIELDS = {"measurement_concept_id", "observation_concept_id"}
 MAX_UNITS_PER_TERM = 3
 
@@ -197,10 +237,12 @@ def _units_by_code(
     expr: str,
     privacy: PrivacyConfig | None,
     cfg: ProjectConfig | None = None,
+    profile: SourceProfile | None = None,
 ) -> dict[str, list[ValueFreq]]:
     """Units recorded with each code of a measurement/observation concept field (the mapper needs
     them to tell, e.g., Glucose [Mass/volume] from [Moles/volume]). Only (code, unit) pairs seen at
-    least ``min_cell_count`` times are returned, like any value that can reach the LLM."""
+    least ``min_cell_count`` times are returned, like any value that can reach the LLM, and none
+    when the unit field reads a direct identifier (or cannot be checked)."""
     if fm.target_field not in UNIT_CONTEXT_FIELDS:
         return {}
     unit = next(
@@ -208,6 +250,9 @@ def _units_by_code(
         None,
     ) or next((f for f in tm.fields if f.target_field == "unit_concept_id" and f.expression and f.kind == "concept_map"), None)
     if unit is None:
+        return {}
+    if _field_pii(tm, unit, profile, privacy or PrivacyConfig()) or _db_reads_pii(
+            conn, schemas, tm, unit.expression or "", profile, privacy):
         return {}
     k = (privacy or PrivacyConfig()).min_cell_count
     sql = (
@@ -228,15 +273,21 @@ def _units_by_code(
 
 
 def pii_concept_fields(
-    spec: ETLSpec, profile: SourceProfile | None = None, privacy: PrivacyConfig | None = None
+    spec: ETLSpec, profile: SourceProfile | None = None, privacy: PrivacyConfig | None = None,
+    conn: psycopg.Connection | None = None, schemas: Schemas | None = None,
 ) -> list[str]:
     """``concept_map`` fields that :func:`collect_terms` skips because they read a direct identifier.
 
     One line per field: ``'<target_table>.<target_field> reads <table.column>[, ...]'``. PII
     columns come from the profile (``is_pii``), ``privacy.pii_columns`` and the PII name
-    patterns (``privacy`` defaults to :class:`PrivacyConfig`).
+    patterns (``privacy`` defaults to :class:`PrivacyConfig`). With ``conn`` and ``schemas`` the
+    list also has the fields the database finds reading one, or cannot check, as
+    :func:`collect_terms` does; without them, only what the SQL text shows.
     """
-    return list(_pii_fields(spec, profile, privacy).values())
+    skip = _pii_fields(spec, profile, privacy)
+    if conn is not None and schemas is not None:
+        skip.update(_db_pii_fields(conn, schemas, spec, profile, privacy, skip))
+    return [skip[k] for k in sorted(skip)]
 
 
 def source_vocabulary_domains(
@@ -277,6 +328,7 @@ def collect_terms(
     different domains the audit records ``vocab_domain_conflict``.
     """
     skip = _pii_fields(spec, profile, privacy)
+    skip = dict(sorted({**skip, **_db_pii_fields(conn, schemas, spec, profile, privacy, skip)}.items()))
     if skip and ws is not None:
         ws.audit("vocab_pii_fields_skipped", fields=list(skip.values()))
     domains = vocabulary_domains(spec, skip=set(skip))
@@ -305,7 +357,7 @@ def collect_terms(
                 raise ValueError(
                     f"{tm.target_table}.{fm.target_field}: could not read source codes: {short_error(e)}"
                 ) from e
-            units = _units_by_code(conn, schemas, tm, fm, expr, privacy, cfg)
+            units = _units_by_code(conn, schemas, tm, fm, expr, privacy, cfg, profile)
             vd = domains[vocab]
             for r in rows:
                 key = (vocab, r["code"])

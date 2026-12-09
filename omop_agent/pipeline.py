@@ -423,7 +423,7 @@ class Pipeline:
             for issue in ev.issues:
                 self.log(f"  vocabulary: {issue}")
             profile = self.load_profile() if self.ws.profile_json.exists() else None
-            for f in pii_concept_fields(spec, profile, self.cfg.privacy):
+            for f in pii_concept_fields(spec, profile, self.cfg.privacy, self.conn, self.schemas):
                 self.log(f"  skipped {f}: direct identifiers are never mapped or loaded")
             terms = collect_terms(self.conn, self.schemas, spec, profile, self.cfg.privacy, self.ws, cfg=self.cfg)
             prior: dict[tuple[str, str], MappingDecision] = {}

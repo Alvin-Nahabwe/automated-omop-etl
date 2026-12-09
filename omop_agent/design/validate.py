@@ -87,6 +87,7 @@ from ..etl.routing import hand_routing_issue, route_sources, shared_codes, vocab
 from ..etl.session import apply_session
 from ..etl.tolerant import DATE_KINDS, LexError, lex, rewrite, without_conversions
 from ..models import ColumnProfile, CustomSQL, ETLSpec, KeySpec, SourceProfile, TableMapping
+from ..pii_reads import IdentifierCheckError, identifier_reads
 from ..privacy import pii_columns, pii_references
 from ..profiling.profiler import EXCEL_NOTE
 from ..sqlguard import fragment_issues, strip_literals
@@ -371,6 +372,43 @@ def loading_view(tm: TableMapping) -> TableMapping:
 def _pii_loaded(tm: TableMapping, profile: SourceProfile | None, privacy: PrivacyConfig) -> list[str]:
     """Direct-identifier columns whose values a mapping loads into the CDM (``loading_view``)."""
     return pii_references(loading_view(tm), profile, privacy)
+
+
+def loaded_expressions(tm: TableMapping) -> list[str]:
+    """The SQL of the values a mapping loads into the CDM (``loading_view``)."""
+    return [f.expression for f in loading_view(tm).fields if f.kind not in ("null", "auto_id") and f.expression]
+
+
+def _pii_loaded_db(
+    tables: list[TableMapping], profile: SourceProfile | None, privacy: PrivacyConfig | None,
+    conn: psycopg.Connection, schemas: Schemas, prior: list[SpecIssue],
+) -> list[SpecIssue]:
+    """Direct-identifier columns that the mappings load into the CDM, as the database records
+    what their values read (``pii_reads``): it also finds the reads that ``_pii_loaded`` cannot
+    see in the text. A mapping that cannot be checked is refused. Mappings of a target table
+    that already has an error are left until it is fixed."""
+    pii = pii_columns(profile, privacy or PrivacyConfig())
+    if not pii:
+        return []
+    failed = {i.target_table for i in prior if i.severity == "error"}
+    out: list[SpecIssue] = []
+    for tm in tables:
+        if tm.target_table in failed:
+            continue
+        try:
+            read = identifier_reads(conn, schemas, tm, loaded_expressions(tm),
+                                    lambda table, column: column in pii.get(table, set()))
+        except IdentifierCheckError as e:
+            _stop_on_lock_wait(e.__cause__)
+            out.append(SpecIssue(severity="error", target_table=tm.target_table, message=(
+                f"could not check which source columns its values read ({e}); a mapping that may load a direct "
+                "identifier is refused until the check can run")))
+            continue
+        if read:
+            out.append(SpecIssue(severity="error", target_table=tm.target_table, message=(
+                f"loads direct identifier column(s) {', '.join(read)} into the CDM; direct identifiers must never be "
+                "loaded (leave these fields unmapped or NULL)")))
+    return out
 
 
 # Kinds of field whose expression the build evaluates as written (keys of the id maps and lookups).
@@ -1301,6 +1339,7 @@ def validate_table_mapping(
         issues += _db_concepts(tm, conn, schemas)
         if not any(i.severity == "error" for i in issues):
             issues += _explain_all(spec, [tm], [], conn, schemas, keys=False, cfg=cfg)
+            issues += _pii_loaded_db([tm], profile, privacy, conn, schemas, issues)
     return issues
 
 
@@ -1337,4 +1376,5 @@ def validate_spec(
             c for c in spec.custom_sql if load_cdm_spec().has_table(c.target_table) and not _custom_sql_problems(c)
         ]
         issues += _explain_all(spec, clean, customs, conn, schemas, cfg=cfg)
+        issues += _pii_loaded_db(clean, profile, privacy, conn, schemas, issues)
     return issues
