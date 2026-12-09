@@ -1480,6 +1480,37 @@ def test_the_build_refuses_spec_sql_outside_the_project_however_the_spec_reached
 
 
 @pytest.mark.postgres
+def test_the_build_runs_no_sql_of_a_refused_key(staged, other_project, no_static_guard, monkeypatch):
+    """Other steps embed a key's SQL too (the visit links counted for every table that links to a
+    visit, when custom SQL also writes visits): once the key is refused, no statement the build runs
+    holds its SQL. The check's own views, which are never run, are the only statements that do."""
+    import psycopg
+
+    from omop_agent.etl.runner import run_etl
+    from omop_agent.models import CustomSQL
+
+    conn, schemas, cfg = staged
+    other = other_project.split(".")[0].strip('"')
+    spec = load_ref().model_copy(deep=True)
+    spec.visit_key.expression = (f"CASE WHEN EXISTS (SELECT 1 FROM {other_project}) THEN ({spec.visit_key.expression}) END")
+    spec.custom_sql.append(CustomSQL(name="more_visits", target_table="visit_occurrence",
+                                     sql="INSERT INTO {cdm}.visit_occurrence SELECT * FROM {cdm}.visit_occurrence WHERE false"))
+    ran: list[str] = []
+    real = psycopg.Cursor.execute
+
+    def spy(cur, query, *a, **kw):
+        text = query if isinstance(query, str) else str(query)
+        if other in text and not text.lstrip().startswith("CREATE TEMP VIEW omop_agent_"):
+            ran.append(text[:120])
+        return real(cur, query, *a, **kw)
+
+    monkeypatch.setattr(psycopg.Cursor, "execute", spy)
+    result = run_etl(conn, schemas, spec, cfg)
+    assert any(s.error and "may use only the project's" in s.error for s in result.steps)
+    assert ran == []
+
+
+@pytest.mark.postgres
 @pytest.mark.parametrize("expression, refused", [
     ("nextval('{etl}.x_seq')::text", True),
     ("setval('{etl}.x_seq', 1)::text", True),
@@ -1560,16 +1591,22 @@ def test_the_database_refuses_reads_of_its_catalogs(staged, expression):
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("pattern", ["_CALLED", "_RELID"])
-def test_a_stored_query_the_check_cannot_read_refuses_everything(staged, monkeypatch, pattern):
+@pytest.mark.parametrize("pattern, regex", [
+    ("_CALLED", r"(?!x)x"),
+    ("_CALLED", r":(funcid|opfuncid|winfnoid|opno) (\d+)"),  # aggregates no longer found
+    ("_CALLED", r":(funcid|opfuncid|aggfnoid|winfnoid) (\d+)"),  # operators no longer found
+    ("_OPNOS", r"(?!x)x"),
+    ("_RELID", r"(?!x)x"),
+])
+def test_a_stored_query_the_check_cannot_read_refuses_everything(staged, monkeypatch, pattern, regex):
     """The node text is PostgreSQL's own and may change between versions: a canary query on every
-    check fails it closed when calls or reads can no longer be found."""
+    check fails it closed when any kind of call or read can no longer be found."""
     import re
 
     from omop_agent import pii_reads
 
     conn, schemas, cfg = staged
-    monkeypatch.setattr(pii_reads, pattern, re.compile(r"(?!x)x"))
+    monkeypatch.setattr(pii_reads, pattern, re.compile(regex))
     with pytest.raises(pii_reads.SQLScopeError, match="stores queries in a form the check does not read"):
         pii_reads.mapping_scope(conn, schemas, load_ref().mapping_for("person"), cfg)
 
@@ -1593,37 +1630,109 @@ def test_the_database_refuses_functions_that_read_beyond_their_arguments(staged,
         mapping_scope(conn, schemas, tm, cfg)
 
 
-# PostgreSQL's STABLE functions that take a name, an oid or a relation and read nothing but their
-# arguments (judged one by one): any other is either in pii_reads.CATALOG_READERS or new, and judged
-_STABLE_NAME_TAKERS_JUDGED = {
-    "_pg_index_position", "array_typanalyze", "bpcharrecv", "convert", "convert_from", "convert_to", "format_type",
-    "json_agg_strict_transfn", "json_agg_transfn", "json_object_agg_strict_transfn", "json_object_agg_transfn",
-    "json_object_agg_unique_strict_transfn", "json_object_agg_unique_transfn", "jsonb_agg_finalfn",
-    "jsonb_agg_strict_transfn", "jsonb_agg_transfn", "jsonb_object_agg_finalfn", "jsonb_object_agg_strict_transfn",
-    "jsonb_object_agg_transfn", "jsonb_object_agg_unique_strict_transfn", "jsonb_object_agg_unique_transfn",
-    "length", "multirange_typanalyze", "namerecv", "namesend", "oidvectortypes", "pg_char_to_encoding",
-    "pg_is_other_temp_schema", "range_typanalyze", "regclassout", "regnamespaceout", "regprocedureout",
-    "regprocout", "regroleout", "regtypeout", "textrecv", "ts_typanalyze", "varcharrecv",
+@pytest.mark.postgres
+@pytest.mark.parametrize(("expression", "refusal"), [
+    # a number turned into a schema's name, over rows that are not the source's
+    ("(SELECT min(g::oid::regnamespace::text) FROM generate_series(1, 3000) g)", "names of the database's own objects"),
+    ("i.individual_id::regclass::text", "names of the database's own objects"),
+    ("current_user::text", "names of the database's own objects"),
+    ("format_type(23, NULL)", "acts on or reads what is outside the row"),
+    ("to_regclass('pg_catalog.pg_class')::text", "acts on or reads what is outside the row"),
+    ("pg_partition_root('pg_catalog.pg_class')::text", "acts on or reads what is outside the row"),
+    ("inet_server_addr()::text", "acts on or reads what is outside the row"),
+    ("current_setting('data_directory')", "acts on or reads what is outside the row"),
+    ("(SELECT x.sex FROM {src}.individuals x LIMIT 1 FOR SHARE)", "locks the rows it reads"),
+])
+def test_the_database_refuses_sql_that_reads_the_catalogs_or_the_server_by_value(staged, expression, refusal):
+    """The values and functions that turn numbers and strings into what the catalogs, the server
+    or the session hold are refused, whatever the volatility of the function that reads them, and
+    so are row locks."""
+    from omop_agent.pii_reads import SQLScopeError, mapping_scope
+
+    conn, schemas, cfg = staged
+    tm = set_field(load_ref(), "person", "person_source_value", kind="expression",
+                   expression=expression).mapping_for("person")
+    with pytest.raises(SQLScopeError, match=refusal):
+        mapping_scope(conn, schemas, tm, cfg)
+
+
+_IO = "(_in|_recv|_send|sel|joinsel|_out|_validator|_support|_typanalyze)$"
+_REFUSED_BY_TYPE = """EXISTS (SELECT 1 FROM unnest(proargtypes::oid[] || prorettype) a JOIN pg_type t ON t.oid = a
+                             WHERE (t.oid < 16384 AND t.typname ~ %(handles)s) OR t.typname = 'internal')"""
+# PostgreSQL's STABLE functions that no rule refuses, judged one by one to read nothing but their
+# arguments and the session's settings for dates, numbers and text search (no table's rows, no
+# statistics, no other session): a new release's function fails the test below until it is judged
+_STABLE_JUDGED = {
+    "anytextcat", "array_to_json", "array_to_string", "bpcharsend", "concat", "concat_ws", "date", "date_add",
+    "date_cmp_timestamptz", "date_eq_timestamptz", "date_ge_timestamptz", "date_gt_timestamptz",
+    "date_le_timestamptz", "date_lt_timestamptz", "date_ne_timestamptz", "date_part", "date_subtract", "date_trunc",
+    "enum_first", "enum_last", "enum_range", "extract", "format", "generate_series", "in_range",
+    "interval_pl_timestamptz", "json_agg", "json_agg_strict", "json_build_array", "json_build_object",
+    "json_object_agg", "json_object_agg_strict", "json_object_agg_unique", "json_object_agg_unique_strict",
+    "json_populate_record", "json_populate_recordset", "json_to_record", "json_to_recordset", "json_to_tsvector",
+    "jsonb_agg", "jsonb_agg_strict", "jsonb_build_array", "jsonb_build_object", "jsonb_path_exists_tz",
+    "jsonb_path_match_tz", "jsonb_path_query_array_tz", "jsonb_path_query_first_tz", "jsonb_path_query_tz",
+    "jsonb_populate_record", "jsonb_populate_recordset", "jsonb_to_record", "jsonb_to_recordset",
+    "jsonb_to_tsvector", "make_timestamptz", "money", "now", "numeric", "overlaps", "pg_column_size",
+    "pg_split_walfile_name", "pg_timezone_abbrevs", "pg_timezone_names", "phraseto_tsquery", "plainto_tsquery",
+    "quote_literal", "quote_nullable", "row_to_json", "statement_timestamp", "textanycat", "textsend", "time",
+    "timestamp", "timestamp_cmp_timestamptz", "timestamp_eq_timestamptz", "timestamp_ge_timestamptz",
+    "timestamp_gt_timestamptz", "timestamp_le_timestamptz", "timestamp_lt_timestamptz", "timestamp_ne_timestamptz",
+    "timestamptz", "timestamptz_cmp_date", "timestamptz_cmp_timestamp", "timestamptz_eq_date",
+    "timestamptz_eq_timestamp", "timestamptz_ge_date", "timestamptz_ge_timestamp", "timestamptz_gt_date",
+    "timestamptz_gt_timestamp", "timestamptz_le_date", "timestamptz_le_timestamp", "timestamptz_lt_date",
+    "timestamptz_lt_timestamp", "timestamptz_mi_interval", "timestamptz_ne_date", "timestamptz_ne_timestamp",
+    "timestamptz_pl_interval", "timetz", "timezone", "to_char", "to_date", "to_json", "to_jsonb", "to_number",
+    "to_timestamp", "to_tsquery", "to_tsvector", "transaction_timestamp", "ts_debug", "ts_headline", "ts_match_tq",
+    "ts_match_tt", "ts_parse", "ts_token_type", "varcharsend", "websearch_to_tsquery", "xml", "xml_is_well_formed",
+}
+# PostgreSQL's IMMUTABLE functions whose names suggest the catalogs, the server or the session and
+# that no rule refuses, judged to compute only from their arguments
+_IMMUTABLE_CATALOG_NAMED_JUDGED = {
+    "enum_cmp", "enum_eq", "enum_ge", "enum_gt", "enum_larger", "enum_le", "enum_lt", "enum_ne", "enum_smaller",
+    "inet_merge", "inet_same_family", "pg_encoding_max_length", "pg_lsn", "pg_lsn_cmp", "pg_lsn_eq", "pg_lsn_ge",
+    "pg_lsn_gt", "pg_lsn_hash", "pg_lsn_hash_extended", "pg_lsn_larger", "pg_lsn_le", "pg_lsn_lt", "pg_lsn_mi",
+    "pg_lsn_mii", "pg_lsn_ne", "pg_lsn_pli", "pg_lsn_smaller", "pg_size_bytes", "pg_size_pretty", "pg_wal_lsn_diff",
+    "pg_walfile_name", "pg_walfile_name_offset", "ts_delete", "ts_filter", "ts_match_qv", "ts_match_vq", "ts_rank",
+    "ts_rank_cd", "ts_rewrite", "xid", "xid8_larger", "xid8_smaller", "xid8cmp", "xid8eq", "xid8ge", "xid8gt",
+    "xid8in", "xid8le", "xid8lt", "xid8ne", "xid8out", "xid8send", "xideq", "xideqint4", "xidin", "xidneq",
+    "xidneqint4", "xidout", "xidsend",
 }
 
 
 @pytest.mark.postgres
-def test_every_stable_function_that_takes_a_name_is_judged(staged):
-    """Generated from pg_proc: a STABLE function of PostgreSQL that takes a relation, an oid or a
-    name is either refused (CATALOG_READERS) or one judged to read only its arguments. A new
-    PostgreSQL release's function fails this test until it is judged."""
-    from omop_agent.pii_reads import CATALOG_READERS
+def test_every_stable_function_no_rule_refuses_is_judged(staged):
+    """Generated from pg_proc: every STABLE function of PostgreSQL is refused (by name, as one of
+    CATALOG_READERS, or by a catalog-handle type it takes or returns) or judged to read only its
+    arguments. A new PostgreSQL release's function fails this test until it is judged."""
+    from omop_agent.pii_reads import CATALOG_HANDLE_TYPES, CATALOG_READERS
 
     conn, _, _ = staged
-    rows = fetch_all(conn, """SELECT DISTINCT proname FROM pg_proc
-        WHERE oid < 16384 AND provolatile = 's' AND prokind IN ('f', 'w', 'a') AND proname !~ %s
-          AND proname !~ '(_in|_recv|_send|sel|joinsel|_out|_validator)$'
-          AND proargtypes::regtype[]::text ~ '(regclass|oid|name|refcursor|regproc|regtype|regnamespace|regrole|internal)'
-    """, (CATALOG_READERS,))
-    assert {r["proname"] for r in rows} - _STABLE_NAME_TAKERS_JUDGED == set()
+    rows = fetch_all(conn, f"""SELECT DISTINCT proname FROM pg_proc
+        WHERE oid < 16384 AND provolatile = 's' AND prokind IN ('f', 'w', 'a') AND proname !~ %(readers)s
+          AND proname !~ %(io)s AND NOT {_REFUSED_BY_TYPE}""",
+                     {"readers": CATALOG_READERS, "io": _IO, "handles": CATALOG_HANDLE_TYPES})
+    assert {r["proname"] for r in rows} - _STABLE_JUDGED == set()
     readers = fetch_all(conn, "SELECT DISTINCT proname FROM pg_proc WHERE oid < 16384 AND proname ~ %s",
                         (CATALOG_READERS,))
-    assert {"table_to_xml", "database_to_xml", "pg_stat_get_activity", "pg_get_viewdef"} <= {r["proname"] for r in readers}
+    assert {"table_to_xml", "database_to_xml", "pg_stat_get_activity", "pg_get_viewdef", "current_setting",
+            "inet_server_addr", "to_regclass", "format_type"} <= {r["proname"] for r in readers}
+
+
+@pytest.mark.postgres
+def test_every_immutable_function_named_for_the_catalogs_or_the_server_is_judged(staged):
+    """A second lens on the same rule, by name rather than volatility: an IMMUTABLE function of
+    PostgreSQL whose name suggests the catalogs, the server or the session (a mislabelled
+    volatility would hide it from the test above) is refused or judged."""
+    from omop_agent.pii_reads import CATALOG_HANDLE_TYPES, CATALOG_READERS
+
+    conn, _, _ = staged
+    rows = fetch_all(conn, f"""SELECT DISTINCT proname FROM pg_proc
+        WHERE oid < 16384 AND provolatile = 'i' AND prokind IN ('f', 'w', 'a') AND proname !~ %(readers)s
+          AND proname ~ '^(pg_|has_|current|session|acl|ts_|txid|xid|age|to_reg|inet_|enum_|obj|col_)'
+          AND proname !~ %(io)s AND NOT {_REFUSED_BY_TYPE}""",
+                     {"readers": CATALOG_READERS, "io": _IO, "handles": CATALOG_HANDLE_TYPES})
+    assert {r["proname"] for r in rows} - _IMMUTABLE_CATALOG_NAMED_JUDGED == set()
 
 
 @pytest.mark.postgres
@@ -1643,6 +1752,12 @@ def test_the_check_reads_the_sql_as_the_builds_role(staged):
         as_role = cfg.model_copy(update={"target": cfg.target.model_copy(update={"etl_role": role})})
         with pytest.raises(SQLScopeError, match="cannot read its SQL.*permission denied"):
             mapping_scope(conn, schemas, tm, as_role)
+        # the identifier check reads the values the same way
+        from omop_agent.pii_reads import IdentifierCheckError, source_reads
+
+        assert source_reads(conn, schemas, tm, ["i.sex"], cfg)
+        with pytest.raises(IdentifierCheckError, match="permission denied"):
+            source_reads(conn, schemas, tm, ["i.sex"], as_role)
     finally:
         conn.rollback()
         execute(conn, f"DROP ROLE {role}")
@@ -1686,6 +1801,33 @@ def test_the_check_runs_before_anything_plans_the_sql(staged, secret_elsewhere, 
         assert has(issues, "person", None, "may use only the project's"), issues
         assert _SENTINEL not in repr(issues)
     assert planned and not [sql for sql in planned if "table_to_xml" in sql]
+
+
+@pytest.mark.postgres
+def test_a_refused_mapping_does_not_hide_another_mapping_into_the_same_table(staged, other_project, no_static_guard):
+    """Only the refused mapping is left unplanned: another mapping into the same table is still
+    planned (EXPLAIN), and what planning finds in it is still reported."""
+    conn, schemas, _ = staged
+    spec = _person(where=f"i.individual_id IN (SELECT individual_id FROM {other_project})")
+    sibling = load_ref().mapping_for("person").model_copy(deep=True)
+    sibling.where = "1 / 0 = 1"  # a constant: planning folds it and fails
+    spec.table_mappings.append(sibling)
+    messages = [i.message for i in errors(validate_spec(spec, demo_profile(), conn, schemas))]
+    assert any("may use only the project's" in m for m in messages), messages
+    assert any("division by zero" in m for m in messages), messages
+
+
+@pytest.mark.postgres
+def test_a_comment_at_the_end_of_a_fragment_is_read_as_the_build_reads_it(staged):
+    """A dedup order or key ending in a ``--`` comment compiles for the build, which ends each
+    fragment with a new line; the check reads it the same way, so it does not refuse it."""
+    from omop_agent.pii_reads import key_scope, mapping_scope
+
+    conn, schemas, cfg = staged
+    spec = _person(dedup_order="i.individual_id -- the lowest key first")
+    mapping_scope(conn, schemas, spec.mapping_for("person"), cfg)
+    key = spec.person_key.model_copy(update={"expression": spec.person_key.expression + " -- the person's key"})
+    key_scope(conn, schemas, key, cfg)
 
 
 @pytest.mark.postgres

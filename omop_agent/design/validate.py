@@ -420,19 +420,21 @@ def _pii_loaded_db(
 def _scope_db(
     tables: list[TableMapping], keys: list[KeySpec], conn: psycopg.Connection, schemas: Schemas,
     cfg: ProjectConfig | None = None,
-) -> tuple[list[SpecIssue], list[KeySpec]]:
+) -> tuple[list[SpecIssue], list[TableMapping], list[KeySpec]]:
     """What the mappings' and keys' SQL reads and calls, as the database records it
     (``pii_reads.mapping_scope``): only the project's source, ETL and vocabulary schemas and the
     allowed functions. A mapping or key that cannot be checked is refused. Run before anything
     plans or executes the same SQL (an EXPLAIN evaluates some functions, and its errors can quote
-    what they read). Returns the issues and the keys refused."""
+    what they read). Returns the issues, the mappings refused and the keys refused."""
     out: list[SpecIssue] = []
+    refused_tables: list[TableMapping] = []
     refused: list[KeySpec] = []
     for tm in tables:
         try:
             mapping_scope(conn, schemas, tm, cfg)
         except SQLScopeError as e:
             _stop_on_lock_wait(e.__cause__)
+            refused_tables.append(tm)
             out.append(SpecIssue(severity="error", target_table=tm.target_table,
                                  message=str(e)))
     for key in keys:
@@ -442,7 +444,7 @@ def _scope_db(
             _stop_on_lock_wait(e.__cause__)
             refused.append(key)
             out.append(SpecIssue(severity="error", message=f"key {key.table}.{key.expression}: {e}"))
-    return out, refused
+    return out, refused_tables, refused
 
 
 # Kinds of field whose expression the build evaluates as written (keys of the id maps and lookups).
@@ -1374,7 +1376,7 @@ def validate_table_mapping(
     if conn is not None and schemas is not None:
         issues += _db_concepts(tm, conn, schemas)
         if not any(i.severity == "error" for i in issues):
-            scope, _ = _scope_db([tm], [], conn, schemas, cfg)
+            scope, _, _ = _scope_db([tm], [], conn, schemas, cfg)
             issues += scope
             if not scope:
                 issues += _explain_all(spec, [tm], [], conn, schemas, keys=False, cfg=cfg)
@@ -1416,10 +1418,9 @@ def validate_spec(
         ]
         # first: nothing plans or runs SQL that reads outside the project
         keys = [k for k in (spec.person_key, spec.visit_key) if k is not None and not _key_sql_problems(k)]
-        scope, refused_keys = _scope_db(clean, keys, conn, schemas, cfg)
+        scope, refused_tables, refused_keys = _scope_db(clean, keys, conn, schemas, cfg)
         issues += scope
-        refused = {i.target_table for i in scope if i.target_table}
-        clean = [tm for tm in clean if tm.target_table not in refused]
+        clean = [tm for tm in clean if not any(tm is r for r in refused_tables)]
         issues += _explain_all(spec, clean, customs, conn, schemas, cfg=cfg, refused_keys=refused_keys)
         issues += _pii_loaded_db(clean, profile, privacy, conn, schemas, issues, cfg)
     return issues

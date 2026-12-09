@@ -192,18 +192,24 @@ Decision (2026-12-09): all of a mapping's SQL, not only the values it loads, may
 project's own schemas and the allowed functions, and the database decides this too
 (`mapping_scope` and `key_scope` in `pii_reads.py`). The view holds every field, the joins with
 their conditions, the filter, the dedup order (in the window the compiler writes it in) and the
-person and visit keys. PostgreSQL records no dependency on its own objects, so the functions,
+person and visit keys. PostgreSQL records no dependency on its pinned objects (those initdb creates), so the functions,
 operators, aggregates and tables the stored query names are read from it as well (with a canary on
 every call, as for whole rows). Refused besides what the identifier check refuses: a table of the
 system catalogs, a volatile function (it acts on state outside the row) other than the few that
 only make random numbers or read the clock (`VOLATILE_ALLOWED`), the build's own volatile helpers
-(they keep the counts the checks read), and PostgreSQL's functions that read beyond their arguments
-(`CATALOG_READERS`: other tables' rows by name, other sessions, the catalogs, statistics,
-definitions and privileges). A test generated from `pg_proc` fails when a PostgreSQL release adds a
-function of those kinds that is not judged. Calls the stored query names without a function id
-(type input and output, array and row comparisons, XML and table-function nodes, domain
-constraints) run only PostgreSQL's own code on values the row already holds; they are judged here,
-not read. The check runs as `target.etl_role`, as the build's steps do, under the build's session
+(they keep the counts the checks read), PostgreSQL's functions that read beyond their arguments,
+whatever their volatility (`CATALOG_READERS`: other tables' rows by name, other sessions, the
+catalogs, statistics, definitions, privileges, the server's settings and addresses, and the
+session's user and transaction), a value of a type that names the database's own objects or holds
+catalog names (`CATALOG_HANDLE_TYPES`: the `reg*` types, `oid`, `name`, `aclitem`), read from the
+type of every node in the stored query, a function taking or returning one, and a row lock (`FOR
+UPDATE`, `FOR SHARE`). Two tests generated from `pg_proc` fail when a PostgreSQL release adds a
+function that no rule refuses and that is not judged: every STABLE function, and every IMMUTABLE
+one whose name suggests the catalogs, the server or the session. The rule for calls the stored
+query names without a function id (type input and output, array and row comparisons, XML and
+table-function nodes, domain constraints): each runs only PostgreSQL's own code on values the row
+already holds, and its result type is checked like any other node's, so one that would turn a
+value into a catalog name is refused by its type. The check runs as `target.etl_role`, as the build's steps do, under the build's session
 settings. It runs before anything plans or runs the same SQL, because an `EXPLAIN` evaluates some
 functions to estimate a filter and its errors, like the repair agent's dry-run counts, go back to a
 model: first in the design validator (a mapping or key it refuses, or whose SQL the database cannot

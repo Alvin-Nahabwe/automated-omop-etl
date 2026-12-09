@@ -391,8 +391,10 @@ design validator, the repair agent, the build and the coverage measure now ask P
 of a mapping's SQL uses (every field, join, filter and dedup order, and the person and visit keys),
 before anything plans or runs it (docs/architecture.md, "Keeping direct identifiers out of the
 CDM"). Refused: a table outside the project's source, ETL and vocabulary schemas, the system
-catalogs, a volatile function other than random numbers and the clock, and PostgreSQL's functions
-that read other tables, sessions or the catalogs. SQL the database cannot read is reported as "the
+catalogs, a volatile function other than random numbers and the clock, PostgreSQL's functions that
+read other tables, sessions, the catalogs, the server or the session's own state, values of the
+types that name the database's own objects (`regclass`, `oid`, `name` and the like) and functions
+that take or return them, and row locks. SQL the database cannot read is reported as "the
 database cannot read its SQL" instead of "EXPLAIN failed". A spec that built before and uses any of
 these is refused at its next validation, and its mapping is not built: fix it in the review, or
 let the designer revise it. The check runs as `target.etl_role` when one is set, so that role
