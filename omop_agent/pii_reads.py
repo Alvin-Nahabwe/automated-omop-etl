@@ -64,6 +64,37 @@ def _check_canary(conn: psycopg.Connection, tag: str) -> None:
         raise IdentifierCheckError("this PostgreSQL version stores queries in a form the check does not read")
 
 
+def _refuse_what_cannot_be_followed(conn: psycopg.Connection, schemas: Schemas, view: int) -> None:
+    """Raise unless everything the view depends on is something whose reads the check sees: a
+    table of the source, ETL or vocabulary schema (the schemas spec SQL reads; a view there could
+    rename what it reads, and staging makes tables only), and a function,
+    operator, type or other object of PostgreSQL itself, of an extension, or of those schemas
+    (the build's helper functions are in the ETL schema). A function the site created elsewhere
+    may read any table, and its reads are not in the view's dependencies."""
+    readable = [schemas.src, schemas.etl, schemas.vocab]
+    with conn.cursor(row_factory=tuple_row) as cur:
+        # pg_identify_object gives the schema name quoted where it needs quoting
+        cur.execute(
+            """SELECT DISTINCT o.type, o.identity FROM pg_depend d
+               JOIN pg_rewrite r ON r.oid = d.objid AND d.classid = 'pg_rewrite'::regclass
+               CROSS JOIN LATERAL pg_identify_object(d.refclassid, d.refobjid, 0) o
+               WHERE r.ev_class = %s AND NOT (d.refclassid = 'pg_class'::regclass AND d.refobjid = %s)
+                 AND NOT (o.schema IS NOT NULL AND o.schema IN (SELECT quote_ident(x) FROM unnest(%s::text[]) x)
+                          AND o.type NOT IN ('view', 'materialized view'))
+                 AND (d.refclassid = 'pg_class'::regclass OR NOT (
+                      o.schema IS NULL OR o.schema = 'pg_catalog'
+                      OR EXISTS (SELECT 1 FROM pg_depend e WHERE e.classid = d.refclassid AND e.objid = d.refobjid
+                                 AND e.deptype = 'e')))""",
+            [view, view, readable],
+        )
+        refused = cur.fetchall()
+    if refused:
+        kind, identity = refused[0]
+        raise IdentifierCheckError(f"it uses {kind} {identity}, whose reads the check cannot follow; only the "
+                                   "tables of the source, ETL and vocabulary schemas and the database's own functions "
+                                   "may be used")
+
+
 def source_reads(
     conn: psycopg.Connection, schemas: Schemas, tm: TableMapping, expressions: Sequence[str],
     cfg: ProjectConfig | None = None, timeout_ms: int = TIMEOUT_MS,
@@ -84,12 +115,13 @@ def source_reads(
     tag = uuid.uuid4().hex[:12]
     # schemas by their exact names (a ::regnamespace cast would fold a mixed-case name)
     checked = "(SELECT oid FROM pg_namespace WHERE nspname = ANY(%s))"
-    names = [schemas.src, schemas.etl]
+    names = [schemas.src, schemas.etl, schemas.vocab]
     try:
         with rollback_only(conn, timeout_ms):
             apply_session(conn, cfg)  # the SQL is read as the build reads it
             _check_canary(conn, tag)
             view = _create_view(conn, f"omop_agent_reads_{tag}", select)
+            _refuse_what_cannot_be_followed(conn, schemas, view)
             with conn.cursor(row_factory=tuple_row) as cur:
                 cur.execute(
                     f"""SELECT DISTINCT n.nspname, c.relname, a.attname FROM pg_depend d
@@ -114,7 +146,10 @@ def source_reads(
                     if types - {int(r[0]) for r in found}:
                         raise IdentifierCheckError(
                             "it reads a whole row of a subquery or CTE as a value; name the columns instead")
-                    reads |= {(n, t.lower(), col.lower()) for _, n, ours, t, col in found if ours and col}
+                    if not all(ours for _, _, ours, _, _ in found):
+                        raise IdentifierCheckError("it reads a whole row of a table outside the source, ETL and "
+                                                   "vocabulary schemas")
+                    reads |= {(n, t.lower(), col.lower()) for _, n, _, t, col in found if col}
     except psycopg.Error as e:
         raise IdentifierCheckError(short_error(e)) from e
     return reads
@@ -131,11 +166,11 @@ def identifier_reads(
 ) -> list[str]:
     """The direct identifiers that ``expressions`` read, sorted: ``table.column`` of the staging
     columns that ``is_identifier(table, column)`` flags, and ``schema.table.column`` of the copies
-    of source keys in the id maps (see :func:`source_reads`)."""
+    of source keys in the id maps, so labelled (see :func:`source_reads`)."""
     out = set()
     for schema, table, column in source_reads(conn, schemas, tm, expressions, cfg):
         if schema == schemas.src and is_identifier(table, column):
             out.add(f"{table}.{column}")
         elif schema == schemas.etl and (table, column) in KEY_COPIES:
-            out.add(f"{schema}.{table}.{column}")
+            out.add(f"{schema}.{table}.{column} (a copy of a source key, which may be one)")
     return sorted(out)

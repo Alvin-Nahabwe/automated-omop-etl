@@ -657,6 +657,41 @@ def test_copies_of_source_keys_are_identifier_reads(staged, expression):
     assert has(issues, "person", None, "_map"), issues
 
 
+
+@pytest.mark.postgres
+def test_reads_the_check_cannot_follow_are_refused(staged):
+    """Only the tables of the staging, ETL and vocabulary schemas are read by spec SQL: a read of a
+    table in another schema (written out or found through the search path), of a view, or a call
+    of a function the site created, is refused, since what it reads is not known."""
+    conn, schemas, _ = staged
+    other = schemas.src[:-3] + "Other"
+    table = schemas.src[:-3] + "pubcopy"
+    function = schemas.src[:-3] + "lookup"
+    execute(conn, f'CREATE SCHEMA "{other}"; CREATE TABLE "{other}".individuals AS SELECT * FROM {schemas.src}.individuals;'
+                  f"CREATE TABLE public.{table} AS SELECT * FROM {schemas.src}.individuals;"
+                  f"CREATE FUNCTION public.{function}(k text) RETURNS text LANGUAGE sql STABLE AS "
+                  f"'SELECT min(phone) FROM {schemas.src}.individuals WHERE individual_id = k';"
+                  f"CREATE VIEW {schemas.src}.contacts AS SELECT individual_id, phone AS tel FROM {schemas.src}.individuals")
+    conn.commit()
+    try:
+        for expression in [f'(SELECT MIN(phone) FROM "{other}".individuals)',
+                           f"(SELECT MIN(phone) FROM {table})",
+                           f"(SELECT MIN(left(t::text, 200)) FROM {table} t)",
+                           f"{function}(i.individual_id)",
+                           "(SELECT MIN(c.tel) FROM {src}.contacts c)"]:  # a view renames what it reads
+            spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
+            issues = validate_spec(spec, demo_profile(), conn, schemas)
+            assert has(issues, "person", None, "could not check which source columns"), (expression, issues)
+        # the build's own helper functions, and the vocabulary, may be used
+        for expression in ["{etl}.try_date(i.dob)::text",
+                           "(SELECT MIN(c.concept_name) FROM {vocab}.concept c WHERE c.concept_id = 8507)"]:
+            spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
+            assert errors(validate_spec(spec, demo_profile(), conn, schemas)) == [], expression
+    finally:
+        execute(conn, f'DROP SCHEMA "{other}" CASCADE; DROP TABLE public.{table}; DROP FUNCTION public.{function}(text);'
+                      f"DROP VIEW {schemas.src}.contacts")
+        conn.commit()
+
 @pytest.mark.postgres
 def test_identifier_check_reads_a_mixed_case_staging_schema(staged):
     """The staging schema is found by its exact name: with a lower-case schema of the same name

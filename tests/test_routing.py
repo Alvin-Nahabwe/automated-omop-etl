@@ -539,9 +539,14 @@ def test_reapplied_review_edits_use_the_current_spec(tmp_path, monkeypatch):
 
     monkeypatch.setattr(review, "import_review", fake_import)
     monkeypatch.setattr(mapper, "write_source_to_concept_map", lambda *a, **k: 0)
+    # the domains leave out the fields the database finds reading an identifier (tested in
+    # test_vocab.py); this fake connection cannot be asked, and no field here reads one
+    asked: list = []
+    monkeypatch.setattr(mapper, "_db_reads_pii", lambda conn, *a, **k: asked.append(conn) and None)
     p._conn = Conn()  # type: ignore[assignment]
     assert p.apply_reviewed_mappings() == 0
     assert seen[0]["SRC_LAB"].accepted == ["Measurement", "Observation"]
+    assert asked and all(c is p._conn for c in asked)  # the pipeline's own connection was asked
 
 
 # --------------------------------------------------------------------------------------

@@ -289,7 +289,8 @@ def test_collect_terms_skips_identifier_reads_found_by_the_database(staged, tmp_
     # the id maps' copies of source keys count as identifiers (a key may read one)
     spec.mapping_for("person").fields[-1].expression = "(SELECT MIN(m.source_value) FROM {etl}.person_map m)"
     assert pii_concept_fields(spec, None, cfg.privacy, conn, schemas) == [
-        f"person.race_source_concept_id reads {schemas.etl}.person_map.source_value"]
+        f"person.race_source_concept_id reads {schemas.etl}.person_map.source_value (a copy of a source key, "
+        "which may be one)"]
 
 @pytest.mark.postgres
 def test_collect_terms_skips_fields_that_read_identifiers(staged, tmp_path):
