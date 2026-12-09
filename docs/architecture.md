@@ -208,21 +208,23 @@ holds one through an array, a domain, a range or a composite's columns, and a va
 of PostgreSQL's own tables and views. The types are those of every node in the stored query and
 every type, OUT columns included, of the functions it calls. This refuses named text-search
 configurations and encoding names too; `to_tsvector(x)`, which uses the session's configuration,
-passes.
-Two tests generated from `pg_proc` fail when a PostgreSQL release adds a function that no rule
-refuses and that is not judged: every STABLE function, and every IMMUTABLE one whose name suggests
-the catalogs, the server or the session. The check runs as `target.etl_role`, as the build's steps
-do, under the build's session settings. It runs before anything plans or runs the same SQL, because
-an `EXPLAIN` evaluates some functions to estimate a filter and its errors, like the repair agent's
-dry-run counts, go back to a model: first in the design validator (a mapping or key it refuses, or
-whose SQL the database cannot read, is never `EXPLAIN`ed), in the repair agent's edit check right
-after the static checks, in the build before any table is emptied (a refused mapping's steps are
-not run), and before the coverage measure that runs the repaired spec. The SQL guard
-(`sqlguard.py`) still refuses by name first; the two checks overlap on purpose. What the design
-validator sends back to the designing model is redacted as the repair agent's errors are
-(`redact_error`): a database error can quote a value. Not done: a database role per project, which
-would stop by privilege what neither check names (`docs/deferred.md`, row 39), and reading the
-compiled statement instead of one built from the mapping (row 40).
+passes. Two tests generated from `pg_proc` fail when a PostgreSQL release adds a function that no
+rule refuses and that is not judged: every STABLE function, and every IMMUTABLE one whose name
+suggests the catalogs, the server or the session. The check runs as `target.etl_role`, as the
+build's steps do, under the build's session settings. It runs before anything plans or runs the
+same SQL, because an `EXPLAIN` evaluates some functions to estimate a filter and its errors, like
+the repair agent's dry-run counts, go back to a model: first in the design validator (a mapping or
+key it refuses, or whose SQL the database cannot read, is never `EXPLAIN`ed), in the repair agent's
+edit check right after the static checks, in the build before any table is emptied (a refused
+mapping's steps are not run), and before the coverage measure that runs the repaired spec. The SQL
+guard (`sqlguard.py`) still refuses by name first; the two checks overlap on purpose. The guard
+also refuses a fragment that leaves a comment, a string or a quoted name open at its end, because
+each fragment is checked on its own and runs joined with other text, in a different order in the
+checks than in the build. What the design validator sends back to the designing model is redacted
+as the repair agent's errors are (`redact_error`): a database error can quote a value. Not done: a
+database role per project, which would stop by privilege what neither check names
+(`docs/deferred.md`, row 39), and reading the compiled statement instead of one built from the
+mapping (row 40).
 
 ### Resuming a design that failed part-way
 

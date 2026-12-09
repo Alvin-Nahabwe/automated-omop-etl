@@ -1364,6 +1364,42 @@ def test_spec_sql_cannot_read_through_text_queries_or_the_catalog(sql, name):
     assert any(name in i for i in issues), issues
 
 
+@pytest.mark.parametrize("fragment", [
+    "x /* note",
+    "x /* outer /* inner */ still open",
+    "'Nakato",
+    "E'it\\'s",
+    '"first_name',
+])
+def test_a_fragment_must_be_complete_on_its_own(fragment):
+    """A comment, string or quoted name left open in one fragment would run on into the text that
+    follows it, which differs between the SQL the checks read and the SQL the build runs."""
+    from omop_agent.sqlguard import fragment_issues
+
+    assert any("not complete on its own" in x for x in fragment_issues(fragment)), fragment
+
+
+@pytest.mark.parametrize("fragment", [
+    "x /* note */ + 1",
+    "x /* outer /* inner */ closed */",
+    "'it''s' || \"a\"\"b\"",
+    "E'it\\'s'",
+    "x -- a note at the end",
+    "'/* not a comment'",
+    "x - -1",
+])
+def test_a_complete_fragment_is_not_refused_as_incomplete(fragment):
+    from omop_agent.sqlguard import fragment_issues
+
+    assert not any("not complete on its own" in x for x in fragment_issues(fragment)), fragment
+
+
+def test_a_comment_opened_in_one_field_and_closed_in_another_is_refused():
+    spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression="i.sex /* ")
+    spec = set_field(spec, "person", "gender_source_value", kind="expression", expression="*/ i.sex")
+    assert has(validate_spec(spec, None), "person", "person_source_value", "not complete on its own")
+
+
 def test_a_column_named_like_a_catalog_relation_is_fine():
     from omop_agent.sqlguard import fragment_issues
 
@@ -1657,6 +1693,7 @@ def test_the_database_refuses_functions_that_read_beyond_their_arguments(staged,
     # a catalog-handle type only among a function's OUT columns
     ("ts_debug(i.individual_id)::text", "names of the database's own objects"),
     ("age('1'::xid)::text", "names of the database's own objects"),
+    ("('1'::xid8)::text", "names of the database's own objects"),
     # a row type of PostgreSQL's own, a domain over name, an array of catalog rows
     ("(NULL::pg_catalog.pg_settings)::text", "names of the database's own objects"),
     ("(NULL::information_schema.sql_identifier IS NULL)::text", "names of the database's own objects"),

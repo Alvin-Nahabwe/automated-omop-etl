@@ -64,6 +64,50 @@ _QUOTED_NAME = re.compile(r'"((?:[^"]|"")*)"')
 _UNICODE_PREFIX = re.compile(r"(?:^|[^\w$])U&$", re.I)
 
 
+def _incomplete(sql: str) -> str | None:
+    """What ``sql`` leaves open at its end, lexed as PostgreSQL does (block comments nest; a
+    backslash escapes only inside E'...'), or None when it is complete. A fragment is checked on its
+    own and joined with other text to run, so an open comment, string or quoted name would carry
+    into that text. Dollar quotes are refused elsewhere."""
+    i, n = 0, len(sql)
+    while i < n:
+        two = sql[i:i + 2]
+        if two == "--":
+            end = sql.find("\n", i)
+            i = n if end < 0 else end + 1
+        elif two == "/*":
+            depth, i = 1, i + 2
+            while depth and i < n:
+                if sql.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif sql.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+            if depth:
+                return "a comment"
+        elif sql[i] in "'\"":
+            quote = sql[i]
+            escapes = quote == "'" and i > 0 and sql[i - 1] in "Ee" and (i < 2 or not re.match(r"[\w$]", sql[i - 2]))
+            i += 1
+            while True:
+                if i >= n:
+                    return "a string" if quote == "'" else "a quoted name"
+                if escapes and sql[i] == "\\":
+                    i += 2
+                elif sql[i] == quote:
+                    if sql[i + 1:i + 2] == quote:
+                        i += 2
+                    else:
+                        i += 1
+                        break
+                else:
+                    i += 1
+        else:
+            i += 1
+    return None
+
+
 def strip_literals(sql: str) -> str:
     return _STRIP.sub(" ", sql)
 
@@ -96,6 +140,8 @@ def fragment_issues(fragment: str | None) -> list[str]:
     issues = []
     if ";" in bare:
         issues.append("contains ';' (only a single expression is allowed)")
+    if (left_open := _incomplete(fragment)) is not None:
+        issues.append(f"is not complete on its own: it leaves {left_open} open")
     for pattern, text, template in (
         (_DENIED_FUNCTIONS, calls, "calls a function that is not allowed in ETL SQL: {}()"),
         (_INTERNAL_FUNCTIONS, calls, "calls an internal function of the build, which ETL SQL may not call: {}()"),
