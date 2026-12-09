@@ -207,7 +207,8 @@ prints role names or numbers transactions (the `reg*` types, `oid`, `name`, `acl
 holds one through an array, a domain, a range or a composite's columns, and a value of a row type
 of PostgreSQL's own tables and views. The types are those of every node in the stored query and
 every type, OUT columns included, of the functions it calls. This refuses named text-search
-configurations and encoding names too; the one-argument forms that use the session's settings pass.
+configurations and encoding names too; `to_tsvector(x)`, which uses the session's configuration,
+passes.
 Two tests generated from `pg_proc` fail when a PostgreSQL release adds a function that no rule
 refuses and that is not judged: every STABLE function, and every IMMUTABLE one whose name suggests
 the catalogs, the server or the session. The check runs as `target.etl_role`, as the build's steps

@@ -1676,15 +1676,18 @@ def test_the_database_refuses_sql_that_reads_the_catalogs_or_the_server_by_value
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("column_type", ["oid[]", "information_schema.sql_identifier"])
+@pytest.mark.parametrize("column_type", ["oid[]", "information_schema.sql_identifier", "{src}.handle_range",
+                                         "{src}.handle_multirange"])
 def test_a_whole_row_holding_a_catalog_name_type_is_refused(staged, column_type):
     """A source row read whole is a value of the table's row type, and printing it prints each
-    column: a column whose type is (or holds, through an array or a domain) a catalog-handle type
-    makes the row one too, though no node of the query has that type."""
+    column: a column whose type is (or holds, through an array, a domain, a range or a multirange)
+    a catalog-handle type makes the row one too, though no node of the query has that type."""
     from omop_agent.pii_reads import SQLScopeError, mapping_scope
 
     conn, schemas, cfg = staged
-    execute(conn, f"ALTER TABLE {schemas.src}.individuals ADD COLUMN extra {column_type}")
+    execute(conn, f"CREATE TYPE {schemas.src}.handle_range AS RANGE (subtype = oid, "
+                  f"multirange_type_name = {schemas.src}.handle_multirange)")
+    execute(conn, f"ALTER TABLE {schemas.src}.individuals ADD COLUMN extra {column_type.format(src=schemas.src)}")
     tm = set_field(load_ref(), "person", "person_source_value", kind="expression",
                    expression="row_to_json(i)::text").mapping_for("person")
     with pytest.raises(SQLScopeError, match="names of the database's own objects"):
