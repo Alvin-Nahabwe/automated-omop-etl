@@ -10,7 +10,7 @@ import pytest
 import yaml
 
 from omop_agent.config import PrivacyConfig, ProjectConfig
-from omop_agent.db import Schemas, execute, list_columns, list_tables, row_count, scalar
+from omop_agent.db import Schemas, execute, fetch_all, list_columns, list_tables, row_count, scalar
 from omop_agent.design.designer import DESIGN_SYSTEM, design_etl, reference_concepts_text
 from omop_agent.design.render import render_spec_md
 from omop_agent.design.validate import SpecIssue, sql_safety_issues, validate_spec, validate_table_mapping
@@ -598,6 +598,303 @@ def test_reference_spec_is_valid_against_db(staged):
     assert errors(validate_spec(load_ref(), profile, conn, schemas)) == []
     assert errors(validate_spec(load_ref(), None, conn, schemas)) == []  # columns from the staging schema
 
+
+
+# Forms of SQL that read a direct identifier without spelling ``alias.column``: the database's own
+# record of what a query reads (pg_depend, and the stored query for whole rows) catches them.
+_IDENTIFIER_READS = [
+    ("phone", ["individuals.phone"]),
+    ('i."phone"', ["individuals.phone"]),
+    ("(i).phone", ["individuals.phone"]),
+    ("left(to_jsonb(i)::text, 200)", ["individuals.first_name", "individuals.last_name", "individuals.phone"]),
+    ("left(i::text, 200)", ["individuals.first_name", "individuals.last_name", "individuals.phone"]),
+    ("left(row(i.*)::text, 200)", ["individuals.first_name", "individuals.last_name", "individuals.phone"]),
+    ("(SELECT MIN(z.p) FROM (SELECT phone AS p FROM {src}.individuals) z)", ["individuals.phone"]),
+    ("(SELECT MIN(z.f) FROM {src}.individuals AS z(a, b, c, d, e, f) WHERE z.a = i.individual_id)",
+     ["individuals.first_name"]),
+    ("(WITH w AS (SELECT phone FROM {src}.individuals) SELECT MIN(phone) FROM w)", ["individuals.phone"]),
+    ("(SELECT left(q::text, 200) FROM {src}.individuals q WHERE q.individual_id = i.individual_id)",
+     ["individuals.first_name", "individuals.last_name", "individuals.phone"]),
+]
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("expression, read", _IDENTIFIER_READS)
+def test_source_reads_find_every_spelling(staged, expression, read):
+    from omop_agent.pii_reads import identifier_reads
+
+    conn, schemas, _ = staged
+    tm = load_ref().mapping_for("person")
+    assert identifier_reads(conn, schemas, tm, [expression], lambda t, c: c in PII) == read
+
+
+# the validator's alias checks refuse the other two before the database is asked
+@pytest.mark.postgres
+@pytest.mark.parametrize("expression, read", [r for r in _IDENTIFIER_READS if " z" not in r[0]])
+def test_identifier_reads_are_found_by_the_database(staged, expression, read):
+    conn, schemas, _ = staged
+    spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
+    issues = validate_spec(spec, demo_profile(), conn, schemas)
+    assert has(issues, "person", None, f"loads direct identifier column(s) {', '.join(read)} into the CDM"), issues
+    tm = spec.mapping_for("person")
+    assert has(validate_table_mapping(tm, spec, demo_profile(), conn, schemas), "person", None, read[0]), read
+
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("expression", [
+    "(SELECT MIN(m.source_value) FROM {etl}.person_map m)",
+    "(SELECT MIN(m.person_source_value) FROM {etl}.visit_map m)",
+    "(SELECT MIN(left(m::text, 200)) FROM {etl}.person_map_retired m)",
+])
+def test_copies_of_source_keys_are_identifier_reads(staged, expression):
+    """A key may read an identifier, and the id maps keep a copy of each key: a loaded value may
+    not read those copies."""
+    conn, schemas, _ = staged
+    spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
+    issues = validate_spec(spec, demo_profile(), conn, schemas)
+    assert has(issues, "person", None, "loads direct identifier column(s)"), issues
+    assert has(issues, "person", None, "_map"), issues
+
+
+
+@pytest.mark.postgres
+def test_reads_the_check_cannot_follow_are_refused(staged):
+    """Only the tables of the staging, ETL and vocabulary schemas are read by spec SQL: a read of a
+    table in another schema (written out or found through the search path), of a view, or a call
+    of a function the site created, is refused, since what it reads is not known."""
+    conn, schemas, _ = staged
+    other = schemas.src[:-3] + "Other"
+    table = schemas.src[:-3] + "pubcopy"
+    function = schemas.src[:-3] + "lookup"
+    execute(conn, f'CREATE SCHEMA "{other}"; CREATE TABLE "{other}".individuals AS SELECT * FROM {schemas.src}.individuals;'
+                  f"CREATE TABLE public.{table} AS SELECT * FROM {schemas.src}.individuals;"
+                  f"CREATE FUNCTION public.{function}(k text) RETURNS text LANGUAGE sql STABLE AS "
+                  f"'SELECT min(phone) FROM {schemas.src}.individuals WHERE individual_id = k';"
+                  f"CREATE VIEW {schemas.src}.contacts AS SELECT individual_id, phone AS tel FROM {schemas.src}.individuals")
+    conn.commit()
+    try:
+        for expression in [f'(SELECT MIN(phone) FROM "{other}".individuals)',
+                           f"(SELECT MIN(phone) FROM {table})",
+                           f"(SELECT MIN(left(t::text, 200)) FROM {table} t)",
+                           f"{function}(i.individual_id)",
+                           "(SELECT MIN(c.tel) FROM {src}.contacts c)"]:  # a view renames what it reads
+            spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
+            issues = validate_spec(spec, demo_profile(), conn, schemas)
+            assert has(issues, "person", None, "could not check which source columns"), (expression, issues)
+        # the build's own helper functions, and the vocabulary, may be used
+        for expression in ["{etl}.try_date(i.dob)::text",
+                           "(SELECT MIN(c.concept_name) FROM {vocab}.concept c WHERE c.concept_id = 8507)"]:
+            spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
+            assert errors(validate_spec(spec, demo_profile(), conn, schemas)) == [], expression
+    finally:
+        execute(conn, f'DROP SCHEMA "{other}" CASCADE; DROP TABLE public.{table}; DROP FUNCTION public.{function}(text);'
+                      f"DROP VIEW {schemas.src}.contacts")
+        conn.commit()
+
+def fetch_all_rows(conn, sql: str, params: list[tuple]) -> list[tuple]:
+    """The first row of ``sql`` for each of ``params``."""
+    from psycopg.rows import tuple_row
+
+    with conn.cursor(row_factory=tuple_row) as cur:
+        return [cur.execute(sql, p).fetchone() for p in params]
+
+
+@pytest.mark.postgres
+def test_only_the_builds_helpers_and_pg_trgm_may_be_called(staged):
+    """A function in the staging, ETL or vocabulary schema that is not one of the build's own
+    helpers, or a function of an extension other than pg_trgm, may read any table, so a call of it
+    is refused; the helpers and pg_trgm's functions are still allowed."""
+    conn, schemas, _ = staged
+    body = (f"(k text) RETURNS text LANGUAGE sql STABLE AS "
+            f"'SELECT min(phone) FROM {schemas.src}.individuals WHERE individual_id = k'")
+    from omop_agent.cdm.ddl import _DEFINED_SIGNATURES, _functions_sql
+
+    # the allowed helpers are exactly the functions the build installed in the ETL schema
+    assert len(_DEFINED_SIGNATURES) == _functions_sql().count("CREATE OR REPLACE FUNCTION {etl}.")
+    allowed = {r[0] for r in fetch_all_rows(conn, "SELECT to_regprocedure(%s)::oid",
+                                            [(f"{schemas.etl}.{h}",) for h in _DEFINED_SIGNATURES])}
+    installed = {r["oid"] for r in fetch_all(conn, "SELECT p.oid FROM pg_proc p JOIN pg_namespace n ON "
+                                             "n.oid = p.pronamespace WHERE n.nspname = %s", (schemas.etl,))}
+    assert None not in allowed and allowed == installed
+    ext = schemas.src[:-3] + "ext"
+    catalog = schemas.src[:-3] + "lookup"  # made by a superuser in pg_catalog, so not PostgreSQL's own
+    overload = (f"(k text, n int) RETURNS date LANGUAGE sql STABLE AS "
+                f"'SELECT min(dob)::date FROM {schemas.src}.individuals WHERE phone = k'")
+    execute(conn, f"CREATE FUNCTION pg_catalog.{catalog}{body};"
+                  f"CREATE FUNCTION {schemas.src}.lookup{body}; CREATE FUNCTION {schemas.etl}.lookup{body};"
+                  f"CREATE FUNCTION {schemas.vocab}.lookup{body}; CREATE FUNCTION {schemas.etl}.try_date{overload};"
+                  f"CREATE SCHEMA {ext}; CREATE EXTENSION tablefunc SCHEMA {ext}")
+    conn.commit()
+    try:
+        for expression in ["{src}.lookup(i.individual_id)", "{etl}.lookup(i.individual_id)",
+                           "{vocab}.lookup(i.individual_id)",
+                           "{etl}.try_date(i.individual_id, 1)::text",  # a helper's name, not its signature
+                           f"{catalog}(i.individual_id)",
+                           f"(SELECT MIN(v) FROM {ext}.crosstab('SELECT individual_id, ''k'', phone FROM "
+                           f"{schemas.src}.individuals') AS ct(k text, v text))"]:
+            spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
+            issues = validate_spec(spec, demo_profile(), conn, schemas)
+            assert has(issues, "person", None, "could not check which source columns"), (expression, issues)
+        for expression in ["{etl}.try_date(i.dob)::text", "similarity(i.individual_id, 'x')::text"]:
+            spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
+            assert errors(validate_spec(spec, demo_profile(), conn, schemas)) == [], expression
+    finally:
+        execute(conn, f"DROP FUNCTION pg_catalog.{catalog}(text);"
+                      f"DROP FUNCTION {schemas.src}.lookup(text); DROP FUNCTION {schemas.etl}.lookup(text);"
+                      f"DROP FUNCTION {schemas.vocab}.lookup(text); DROP FUNCTION {schemas.etl}.try_date(text, int);"
+                      f"DROP SCHEMA {ext} CASCADE")
+        conn.commit()
+
+
+@pytest.mark.postgres
+def test_reads_of_a_staging_table_the_profile_does_not_describe_are_refused(staged):
+    """Which columns are identifiers is known only for the tables the profile describes, so a read
+    of another table in the staging schema is refused rather than passed."""
+    conn, schemas, _ = staged
+    execute(conn, f"CREATE TABLE {schemas.src}.extra AS SELECT individual_id, phone FROM {schemas.src}.individuals")
+    conn.commit()
+    try:
+        for expression in ["(SELECT MIN(x.phone) FROM {src}.extra x)", "(SELECT MIN(individual_id) FROM {src}.extra)"]:
+            spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
+            issues = validate_spec(spec, demo_profile(), conn, schemas)
+            assert has(issues, "person", None, "could not check which source columns"), (expression, issues)
+            assert has(issues, "person", None, "`omop-agent profile`"), issues
+    finally:
+        execute(conn, f"DROP TABLE {schemas.src}.extra")
+        conn.commit()
+
+
+@pytest.mark.postgres
+def test_the_identifier_check_runs_when_no_column_is_flagged(staged):
+    """With no column flagged as an identifier, what the check cannot follow is still refused: the
+    id maps' key copies are identifiers whatever the profile says, and an unknown function or table
+    may read anything."""
+    conn, schemas, _ = staged
+    profile = demo_profile()
+    profile = profile.model_copy(update={"tables": [t.model_copy(update={"columns": [
+        c.model_copy(update={"is_pii": False, "pii_reason": None}) for c in t.columns]}) for t in profile.tables]})
+    execute(conn, f"CREATE FUNCTION {schemas.src}.lookup(k text) RETURNS text LANGUAGE sql STABLE AS "
+                  f"'SELECT min(phone) FROM {schemas.src}.individuals WHERE individual_id = k'")
+    conn.commit()
+    try:
+        spec = set_field(load_ref(), "person", "person_source_value", kind="expression",
+                         expression="{src}.lookup(i.individual_id)")
+        assert has(validate_spec(spec, profile, conn, schemas), "person", None, "could not check which source columns")
+        spec = set_field(load_ref(), "person", "person_source_value", kind="expression",
+                         expression="(SELECT MIN(m.source_value) FROM {etl}.person_map m)")
+        assert has(validate_spec(spec, profile, conn, schemas), "person", None, "person_map.source_value")
+    finally:
+        execute(conn, f"DROP FUNCTION {schemas.src}.lookup(text)")
+        conn.commit()
+
+
+@pytest.mark.postgres
+def test_the_identifier_check_uses_the_current_helpers(staged):
+    """Helpers installed by an older release are replaced, inside the check's rolled-back
+    transaction, by the ones this release defines, as the build will install them: a spec that
+    calls a helper is not refused because the installed ones are out of date."""
+    from omop_agent.cdm.ddl import install_etl_functions
+
+    conn, schemas, _ = staged
+    etl = schemas.etl
+    execute(conn, f"DROP FUNCTION {etl}.try_date(text, text, text);"
+                  f"CREATE FUNCTION {etl}.try_date(x text, fmt text DEFAULT 'ISO') RETURNS date LANGUAGE sql "
+                  f"IMMUTABLE AS 'SELECT NULL::date';"
+                  f"CREATE OR REPLACE FUNCTION {etl}.omop_agent_functions_version() RETURNS text LANGUAGE sql "
+                  f"IMMUTABLE AS $$SELECT 'an older release'$$")
+    conn.commit()
+    try:
+        spec = set_field(load_ref(), "person", "person_source_value", kind="expression",
+                         expression="{etl}.try_date(i.dob)::text")
+        assert errors(validate_spec(spec, demo_profile(), conn, schemas)) == []
+    finally:
+        execute(conn, f"DROP FUNCTION IF EXISTS {etl}.try_date(text, text)")
+        install_etl_functions(conn, schemas)
+        conn.commit()
+
+
+@pytest.mark.postgres
+def test_identifier_check_reads_a_mixed_case_staging_schema(staged):
+    """The staging schema is found by its exact name: with a lower-case schema of the same name
+    beside it, the reads of the mixed-case one are still seen."""
+    import dataclasses
+
+    from omop_agent.pii_reads import identifier_reads
+
+    conn, schemas, _ = staged
+    mixed = schemas.src[:-3] + "Src"
+    execute(conn, f'CREATE SCHEMA "{mixed}"; CREATE TABLE "{mixed}".individuals AS '
+                  f"SELECT * FROM {schemas.src}.individuals LIMIT 0")
+    conn.commit()
+    try:
+        tm = load_ref().mapping_for("person")
+        mixed_schemas = dataclasses.replace(schemas, src=mixed)
+        assert identifier_reads(conn, mixed_schemas, tm, ["i.first_name"], lambda t, c: c in PII) == [
+            "individuals.first_name"]
+        assert identifier_reads(conn, mixed_schemas, tm, ["left(i::text, 200)"], lambda t, c: c in PII) == [
+            "individuals.first_name", "individuals.last_name", "individuals.phone"]
+    finally:
+        execute(conn, f'DROP SCHEMA "{mixed}" CASCADE')
+        conn.commit()
+
+
+@pytest.mark.postgres
+def test_identifier_check_reads_sql_as_the_build_does(staged):
+    """The check lexes the SQL under the build's session settings, whatever the server's are."""
+    conn, schemas, _ = staged
+    spec = set_field(load_ref(), "person", "person_source_value", kind="expression",
+                     expression="'\\' || left(i::text, 200) || ' -- '")
+    execute(conn, "SET standard_conforming_strings = off")
+    conn.commit()
+    try:
+        issues = validate_spec(spec, demo_profile(), conn, schemas)
+    finally:
+        execute(conn, "SET standard_conforming_strings = on")
+        conn.commit()
+    assert has(issues, "person", None, "individuals.first_name, individuals.last_name, individuals.phone"), issues
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("expression", [
+    "i.village",
+    "upper(trim(i.village))",
+    "i.individual_id || '-' || i.sex",
+    "(SELECT MIN(q.village) FROM {src}.individuals q WHERE q.individual_id = i.individual_id)",
+    "(SELECT count(*) FROM {src}.individuals q WHERE q.village = i.village)::text",
+])
+def test_reads_of_other_columns_pass_the_database_check(staged, expression):
+    conn, schemas, _ = staged
+    spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
+    assert errors(validate_spec(spec, demo_profile(), conn, schemas)) == []
+
+
+@pytest.mark.postgres
+def test_identifiers_that_only_select_rows_pass_the_database_check(staged):
+    """A filter, a join condition or a person key may read an identifier: their values are not loaded."""
+    conn, schemas, _ = staged
+    spec = _replace(load_ref(), "death", joins=[JoinSpec(table="individuals", alias="q", on="q.phone IS NOT NULL "
+                                                         "AND q.individual_id = x.individual_id")],
+                    where="q.first_name IS NOT NULL")
+    spec = set_field(spec, "person", "person_id", expression="COALESCE(i.individual_id, i.phone)")
+    assert errors(validate_spec(spec, demo_profile(), conn, schemas)) == []
+
+
+@pytest.mark.postgres
+def test_identifier_check_fails_closed(staged, monkeypatch):
+    """When the stored query cannot be read for whole-row reads (the canary is not found), every
+    mapping is refused rather than passed."""
+    import re
+
+    from omop_agent import pii_reads
+
+    conn, schemas, _ = staged
+    monkeypatch.setattr(pii_reads, "_WHOLE_ROW", re.compile(r"(?!x)x"))
+    issues = validate_spec(load_ref(), demo_profile(), conn, schemas)
+    assert has(issues, "person", None, "could not check which source columns"), issues
+    # with no column flagged the check still runs (the id maps' key copies are identifiers), so it
+    # still refuses when it cannot run
+    issues = validate_spec(load_ref(), profile_from_db(conn, schemas), conn, schemas)
+    assert has(issues, "person", None, "could not check which source columns"), issues
 
 @pytest.mark.postgres
 @pytest.mark.parametrize("use_profile", [True, False])

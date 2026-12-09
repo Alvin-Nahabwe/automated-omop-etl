@@ -151,3 +151,16 @@ def real_sql_error() -> Exception:
         conn.rollback()
         conn.close()
     raise AssertionError("the statement did not fail")
+
+
+def complete_profile(profile, conn, schemas, cfg):
+    """``profile`` with every other staged table added as ``profile_staging`` describes it, with no
+    column flagged as an identifier: a real profile describes every staged table, and the identifier
+    check refuses reads of a table the profile does not describe."""
+    from omop_agent.profiling.profiler import profile_staging
+
+    have = {t.name for t in profile.tables}
+    extra = [t.model_copy(update={"columns": [c.model_copy(update={"is_pii": False, "pii_reason": None})
+                                              for c in t.columns]})
+             for t in profile_staging(conn, schemas, cfg).tables if t.name not in have]
+    return profile.model_copy(update={"tables": [*profile.tables, *extra]})

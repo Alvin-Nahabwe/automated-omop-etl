@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from conftest import complete_profile
 from omop_agent.config import ProjectConfig
 from omop_agent.db import execute, qi, scalar
 from omop_agent.llm.base import NullLLM
@@ -766,7 +767,8 @@ def _profile() -> SourceProfile:
 @pytest.fixture
 def repair_env(staged):
     conn, schemas, cfg = staged
-    state = RepairState(spec=load_ref(), conn=conn, schemas=schemas, cfg=cfg, profile=_profile(), iteration=1,
+    state = RepairState(spec=load_ref(), conn=conn, schemas=schemas, cfg=cfg,
+                        profile=complete_profile(_profile(), conn, schemas, cfg), iteration=1,
                         actions=[], trigger="isRequired.visit_occurrence.visit_end_date")
     tools = {t.name: t for t in build_repair_tools(state)}
     assert set(tools) == {"get_table_mapping", "get_cdm_table", "get_source_profile", "count_records",
@@ -1110,6 +1112,41 @@ def test_identifier_keyed_mappings_stay_editable(repair_env):
     state.cfg = state.cfg.model_copy(update={"privacy": state.cfg.privacy.model_copy(
         update={"not_pii_columns": ["individuals.phone"]})})
     assert "individuals.phone" not in _pii_tokens(state, loading)
+
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("expression", [
+    "left(to_jsonb(i)::text, 200)",
+    "(SELECT MIN(z.f) FROM src.individuals AS z(a, b, c, d, e, f) WHERE z.a = i.individual_id)",
+])
+def test_repair_refuses_identifier_reads_found_by_the_database(repair_env, expression):
+    state, tools = repair_env
+    expression = expression.replace("src.", state.schemas.src + ".")
+    out = tools["update_field_mapping"].invoke({"target_table": "person", "target_field": "person_source_value",
+                                                "kind": "expression", "expression": expression, "rationale": "x"})
+    assert out.startswith("REJECTED:") and "individuals.first_name" in out and "never be loaded" in out, out
+
+@pytest.mark.postgres
+def test_repair_refuses_reads_the_identifier_check_cannot_judge(repair_env):
+    """The repair agent's edit check passes the profile's tables to the identifier check: a read of
+    a staging table the profile does not describe, or a call of a function the site made, is
+    refused."""
+    state, tools = repair_env
+    src = state.schemas.src
+    execute(state.conn, f"CREATE TABLE {src}.extra AS SELECT individual_id, phone FROM {src}.individuals;"
+                        f"CREATE FUNCTION {src}.lookup(k text) RETURNS text LANGUAGE sql STABLE AS "
+                        f"'SELECT min(phone) FROM {src}.individuals WHERE individual_id = k'")
+    state.conn.commit()
+    try:
+        for expression in [f"(SELECT MIN(x.individual_id) FROM {src}.extra x)", f"{src}.lookup(i.individual_id)"]:
+            out = tools["update_field_mapping"].invoke({"target_table": "person", "target_field": "person_source_value",
+                                                        "kind": "expression", "expression": expression,
+                                                        "rationale": "x"})
+            assert out.startswith("REJECTED:") and "could not check which source columns" in out, (expression, out)
+    finally:
+        execute(state.conn, f"DROP TABLE {src}.extra; DROP FUNCTION {src}.lookup(text)")
+        state.conn.commit()
 
 
 @pytest.mark.postgres

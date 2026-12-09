@@ -69,6 +69,7 @@ from ..models import (
     TableLoadResult,
     TableMapping,
 )
+from ..pii_reads import IdentifierCheckError, identifier_reads
 from ..privacy import name_rule, pii_columns, pii_references, profile_prompt_text
 from ..profiling.profiler import KEY_MAX_LISTED_DISTINCT, _is_key_column
 from ..sqlguard import fragment_issues, strip_literals
@@ -845,6 +846,17 @@ def _pii_tokens(state: RepairState, tm: TableMapping) -> list[str]:
     return hits
 
 
+def _identifier_test(state: RepairState):
+    """``(table, column) -> bool``: a direct identifier, as ``_pii_tokens`` judges one."""
+    pii = pii_columns(state.profile, state.cfg.privacy)
+    cleared = {e.strip().lower() for e in state.cfg.privacy.not_pii_columns}
+
+    def is_identifier(table: str, column: str) -> bool:
+        return f"{table}.{column}" not in cleared and (column in pii.get(table, set()) or _pii_pattern(column, state))
+
+    return is_identifier
+
+
 _ID_MAP_KEYS = {
     ("person", "person_id"): "person id map (kind person_id)",
     ("visit_occurrence", "visit_occurrence_id"): "visit id map (kind visit_id)",
@@ -896,6 +908,27 @@ def mapping_issues(state: RepairState, tm: TableMapping) -> list[str]:
         if name == "person_id" and fm.kind != "person_id":
             issues.append(f"{target}.person_id must use kind person_id (the person id map), not {fm.kind}")
     return issues
+
+
+def loaded_identifier_issue(state: RepairState, tm: TableMapping) -> str | None:
+    """Why ``tm`` may not be applied because of the direct identifiers its values read, as the
+    database records the columns they read (``pii_reads``): it also finds the spellings
+    ``mapping_issues`` cannot see in the text (a whole row, a column alias list). Run once the
+    mapping EXPLAINs cleanly; a mapping that cannot be checked is refused."""
+    from ..design.validate import loaded_expressions
+
+    exprs = loaded_expressions(tm)
+    try:
+        pii = identifier_reads(state.conn, state.schemas, tm, exprs, _identifier_test(state), state.cfg,
+                               profiled=[t.name for t in state.profile.tables] if state.profile else None)
+    except IdentifierCheckError as e:
+        why = redact_error(str(e), "\n".join(exprs), state.known_identifiers())
+        return (f"could not check which source columns its values read ({why}); a mapping that may load a direct "
+                "identifier cannot be applied until the check can run")
+    if pii:
+        return (f"loads direct-identifier (PII) column(s) {', '.join(pii)} into a CDM field; direct identifiers must "
+                "never be loaded into the CDM (a person_id or visit_id key, a filter or a join may read them)")
+    return None
 
 
 def validate_mapping(
@@ -1274,6 +1307,9 @@ def _apply(
             "person to decide."
         )
     error = validate_mapping(new_tm, new_spec, state.conn, state.schemas, state.cfg, old=old_tm)
+    if error:
+        return f"REJECTED: {error}"
+    error = loaded_identifier_issue(state, new_tm)
     if error:
         return f"REJECTED: {error}"
     state.spec = new_spec

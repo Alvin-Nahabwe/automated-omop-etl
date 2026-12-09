@@ -147,6 +147,48 @@ truncated to `n` characters. The `cdm_source` row is generated from `cdm_source`
 `CDM v5.4`), or 0 if that vocabulary isn't loaded. Placeholders `{cdm}`, `{vocab}`, `{src}`,
 `{etl}`, `{results}` in expressions and custom SQL resolve to the configured schemas.
 
+### Keeping direct identifiers out of the CDM
+
+A mapping may read a direct identifier to choose rows (a filter, a join condition, a person or
+visit key resolved through the id maps), but no value it loads into a CDM field may read one
+(`loading_view` in `design/validate.py`). Which columns are identifiers comes from the reviewed
+profile and `privacy.pii_columns`; the mapper and the repair agent also apply the identifier name
+rules.
+
+Decision (2026-12-09): the database decides what a loaded value reads. The SQL text is still
+scanned for `alias.column` references first (`privacy.pii_references`), but SQL has other ways
+to name a column, and a text scan did not converge in review. `pii_reads.py` puts the loaded
+expressions in a temporary view over the mapping's tables, with the join conditions and the filter
+left out, and reads the view's dependencies (`pg_depend`): PostgreSQL records each column the
+stored query reads, however it was spelled. A read of a whole row is recorded there only for some
+queries, so whole-row references are read from the stored query itself (`pg_rewrite`), and a
+whole row of a table counts as a read of every column it has. Reads are counted in the staging
+schema and in the ETL schema, where the id maps keep a copy of every source key: since a key may
+read an identifier, a loaded value may not read those copies. Whatever the check cannot see
+through is refused: a table outside the source, ETL and vocabulary schemas (the schemas spec SQL
+reads), a view, a staging table the profile does not describe (which of its columns are identifiers
+is not known), and any function other than PostgreSQL's own (created by `initdb`), those of the
+extensions in `pii_reads.EXTENSIONS` (`pg_trgm`) and the build's helpers in the ETL schema
+(the signatures `etl/functions.sql` defines, `_DEFINED_SIGNATURES` in `cdm/ddl.py`): any other
+function, whoever made it and wherever it lives, may read tables its caller's stored query does not
+show. The check trusts the roles that own those helpers and extensions, as the build does. Like the
+validator's `EXPLAIN`, it first installs the helpers this release defines inside its rolled-back
+transaction, so helpers left by an older release do not decide what is allowed. It runs whatever the
+profile flags: the id maps' key copies are identifiers in every project. The SQL is read under the build's session settings (`etl/session.py`), so a server
+default cannot change how it is lexed. The view is created as one prepared
+statement inside a transaction that is always rolled back: nothing is executed or kept, and no
+record is read. The check fails closed: when the view cannot be created, when a whole row of a
+subquery or CTE is read as a value, or when a canary (a known whole-row read, checked on every
+call) is not found in the stored query (a PostgreSQL release that stores queries differently), the
+mapping is refused, not passed. It runs in the design validator once a mapping `EXPLAIN`s cleanly
+(an error of the design gate), in the repair agent's edit check after its `EXPLAIN`, and in the
+mapper for each `concept_map` field and the unit values sent with measurement codes (a field that
+fails is skipped and audited as `vocab_pii_fields_skipped`). It relies on the SQL guard
+(`sqlguard.py`) to refuse the functions that run SQL given to them as text, whose reads no stored
+query shows, and the system catalogs, whose reads are not recorded as dependencies. The connection needs the right to create temporary objects (PostgreSQL grants it to
+every role by default). Considered and rejected: a stricter text scan, and an allow-list of
+expression forms (it would refuse much of what designs need).
+
 ### Resuming a design that failed part-way
 
 Decision (2026-12-08). On a CPU-served open-weight model one design call takes 8-28 minutes and a

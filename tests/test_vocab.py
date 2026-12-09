@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from conftest import complete_profile
 from omop_agent.db import execute, fetch_all
 from omop_agent.llm import LLMClient, NullLLM, ReplayLLM
 from omop_agent.llm.replay import save_recording
@@ -38,6 +39,7 @@ from omop_agent.vocab.mapper import (
     normalize,
     pii_concept_fields,
     search_candidates,
+    source_vocabulary_domains,
     text_score,
     write_source_to_concept_map,
 )
@@ -261,6 +263,64 @@ def test_collect_terms(staged):
     assert {t.source_code for t in va} >= {"Malaria", "Pneumonia"} and all(t.target_domain is None for t in va)
 
 
+
+@pytest.mark.postgres
+def test_collect_terms_skips_identifier_reads_found_by_the_database(staged, tmp_path):
+    """A field that reads a name without spelling alias.column (here through a column alias list)
+    is still skipped: the database's record of what the query reads decides."""
+    conn, schemas, cfg = staged
+    spec = load_spec()
+    spec.mapping_for("person").fields.append(
+        FieldMapping(target_field="race_source_concept_id", kind="concept_map",
+                     expression="(SELECT MIN(z.f) FROM {src}.individuals AS z(a, b, c, d, e, f) WHERE z.a = i.individual_id)",
+                     vocabulary="SRC_NAME", target_domain="Race"))
+    ws = Workspace(tmp_path / "work")
+    terms = collect_terms(conn, schemas, spec, None, cfg.privacy, ws)
+    assert "SRC_NAME" not in {t.source_vocabulary_id for t in terms}
+    with (Path(cfg.source.path) / "individuals.csv").open() as fh:
+        names = {r["first_name"] for r in csv.DictReader(fh)}
+    assert not names & {t.source_code for t in terms}
+    skipped = next(e for e in ws.read_audit() if e["event"] == "vocab_pii_fields_skipped")["fields"]
+    assert skipped == ["person.race_source_concept_id reads individuals.first_name"]
+    # the pipeline logs the same list; the SQL text alone does not show this one
+    assert pii_concept_fields(spec, None, cfg.privacy, conn, schemas) == skipped
+    assert pii_concept_fields(spec, None, cfg.privacy) == []
+    # the domains the review is checked against leave the skipped vocabulary out too
+    assert "SRC_NAME" not in source_vocabulary_domains(spec, None, cfg.privacy, conn, schemas)
+    # the id maps' copies of source keys count as identifiers (a key may read one)
+    spec.mapping_for("person").fields[-1].expression = "(SELECT MIN(m.source_value) FROM {etl}.person_map m)"
+    assert pii_concept_fields(spec, None, cfg.privacy, conn, schemas) == [
+        f"person.race_source_concept_id reads {schemas.etl}.person_map.source_value (a copy of a source key, "
+        "which may be one)"]
+
+@pytest.mark.postgres
+def test_mapper_skips_fields_the_identifier_check_cannot_judge(staged):
+    """The mapper passes the profile's tables to the identifier check: a concept_map field that
+    reads a staging table the profile does not describe is skipped, as one that cannot be checked."""
+    from omop_agent.profiling.profiler import profile_staging
+
+    conn, schemas, cfg = staged
+    profile = profile_staging(conn, schemas, cfg)
+    execute(conn, f"CREATE TABLE {schemas.src}.extra AS SELECT individual_id, phone FROM {schemas.src}.individuals")
+    conn.commit()
+    try:
+        spec = load_spec()
+        spec.mapping_for("person").fields.append(
+            FieldMapping(target_field="race_source_concept_id", kind="concept_map",
+                         expression="(SELECT MIN(x.individual_id) FROM {src}.extra x)",
+                         vocabulary="SRC_EXTRA", target_domain="Race"))
+        skipped = pii_concept_fields(spec, profile, cfg.privacy, conn, schemas)
+        assert [s for s in skipped if s.startswith("person.race_source_concept_id")] == [
+            "person.race_source_concept_id could not be checked for direct identifiers (it reads staging table "
+            "extra, which the source profile does not describe, so which of its columns are identifiers is not "
+            "known (profile the source again: `omop-agent profile`))"], skipped
+        assert "SRC_EXTRA" not in {t.source_vocabulary_id for t in collect_terms(conn, schemas, spec, profile,
+                                                                                 cfg.privacy)}
+    finally:
+        execute(conn, f"DROP TABLE {schemas.src}.extra")
+        conn.commit()
+
+
 @pytest.mark.postgres
 def test_collect_terms_skips_fields_that_read_identifiers(staged, tmp_path):
     conn, schemas, cfg = staged
@@ -309,6 +369,7 @@ def test_collect_terms_skips_fields_that_read_identifiers(staged, tmp_path):
             )
         ],
     )
+    profile = complete_profile(profile, conn, schemas, cfg)
     vocabs = {t.source_vocabulary_id for t in collect_terms(conn, schemas, spec, profile, privacy)}
     assert vocabs == {"SRC_DRUG", "SRC_LAB", "SRC_RESULT"}
     assert pii_concept_fields(spec, profile, privacy)[2:] == [
@@ -842,6 +903,25 @@ def test_lab_terms_carry_their_units(staged):
     drugs = [t for t in collect_terms(conn, schemas, load_spec()) if t.source_vocabulary_id == "SRC_DRUG"]
     assert all(t.units == [] for t in drugs)  # only measurement/observation concepts get units
 
+
+
+@pytest.mark.postgres
+def test_units_that_read_identifiers_are_not_sent(staged):
+    """Units go to the LLM with the codes: a unit field that reads a direct identifier (here a
+    village listed in privacy.pii_columns, read through a column alias list) gives no units."""
+    conn, schemas, cfg = staged
+    spec = load_spec()
+    for fm in spec.mapping_for("measurement").fields:
+        if fm.target_field == "unit_source_value":
+            fm.kind = "expression"
+            fm.expression = "(SELECT MIN(z.d) FROM {src}.individuals AS z(a, b, c, d) WHERE z.a = r.individual_id)"
+    privacy = cfg.privacy.model_copy(update={"pii_columns": ["individuals.village"], "min_cell_count": 1})
+    labs = [t for t in collect_terms(conn, schemas, spec, privacy=privacy) if t.source_vocabulary_id == "SRC_LAB"]
+    assert labs and all(t.units == [] for t in labs)
+    # the same field without the identifier listed does give units (the test can fail)
+    labs = [t for t in collect_terms(conn, schemas, spec, privacy=privacy.model_copy(update={"pii_columns": []}))
+            if t.source_vocabulary_id == "SRC_LAB"]
+    assert any(t.units for t in labs)
 
 @pytest.mark.postgres
 def test_low_confidence_choice_with_search_phrases_is_retried(staged, tmp_path):

@@ -148,6 +148,25 @@ FUNCTIONS_VERSION = hashlib.sha256(_functions_sql().encode()).hexdigest()[:16]
 _DEFINED_FUNCTIONS = sorted(set(re.findall(r"CREATE OR REPLACE FUNCTION \{etl\}\.(\w+)\s*\(", _functions_sql())))
 
 
+def _signature(name: str, params: str) -> str:
+    """``name(type, ...)`` of a ``CREATE FUNCTION`` parameter list, as ``to_regprocedure`` reads
+    it: the input parameters' types, without their names, defaults or OUT parameters."""
+    types = []
+    for param in filter(None, (p.strip() for p in params.split(","))):
+        words = re.split(r"\s+(?:DEFAULT\b|=)", param, maxsplit=1, flags=re.I)[0].split()
+        if words[0].upper() == "OUT":
+            continue
+        if words[0].upper() in ("IN", "INOUT", "VARIADIC"):
+            words = words[1:]
+        types.append(" ".join(words[1:]))
+    return f"{name}({', '.join(types)})"
+
+
+# The signatures of the functions etl/functions.sql defines, schema left out (``try_date(text, text, text)``).
+_DEFINED_SIGNATURES = sorted({_signature(n, a) for n, a in re.findall(
+    r"CREATE OR REPLACE FUNCTION \{etl\}\.(\w+)\s*\(([^()]*)\)", _functions_sql())})
+
+
 def installed_functions_version(conn: psycopg.Connection, schemas: Schemas) -> str | None:
     """The version of the helper functions installed in the ETL schema (None: not installed)."""
     probe = f"{qi(schemas.etl)}.omop_agent_functions_version()"

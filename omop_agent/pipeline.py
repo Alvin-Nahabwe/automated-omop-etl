@@ -423,13 +423,13 @@ class Pipeline:
             for issue in ev.issues:
                 self.log(f"  vocabulary: {issue}")
             profile = self.load_profile() if self.ws.profile_json.exists() else None
-            for f in pii_concept_fields(spec, profile, self.cfg.privacy):
+            for f in pii_concept_fields(spec, profile, self.cfg.privacy, self.conn, self.schemas, self.cfg):
                 self.log(f"  skipped {f}: direct identifiers are never mapped or loaded")
             terms = collect_terms(self.conn, self.schemas, spec, profile, self.cfg.privacy, self.ws, cfg=self.cfg)
             prior: dict[tuple[str, str], MappingDecision] = {}
             if not remap and self.ws.decisions_json.exists():
                 # the domains the spec accepts now, before the reviewer's edits are checked against them
-                domains = source_vocabulary_domains(spec, profile, self.cfg.privacy)
+                domains = source_vocabulary_domains(spec, profile, self.cfg.privacy, self.conn, self.schemas, self.cfg)
                 prior = {(d.source_vocabulary_id, d.source_code): d
                          for d in import_review(self.ws, self.conn, self.schemas, domains=domains)}
             by_key = {(t.source_vocabulary_id, t.source_code): t for t in terms}
@@ -475,7 +475,7 @@ class Pipeline:
         domains = None
         if self.ws.spec_yaml.exists():
             profile = self.load_profile() if self.ws.profile_json.exists() else None
-            domains = source_vocabulary_domains(self.load_spec(), profile, self.cfg.privacy)
+            domains = source_vocabulary_domains(self.load_spec(), profile, self.cfg.privacy, self.conn, self.schemas, self.cfg)
         decisions = import_review(self.ws, self.conn, self.schemas, domains=domains)
         n = write_source_to_concept_map(
             self.conn, self.schemas, decisions, include_unchecked=self.cfg.mapping.use_unchecked_in_etl
