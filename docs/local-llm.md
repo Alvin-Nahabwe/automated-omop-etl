@@ -65,9 +65,13 @@ itself was not pulled or run here.
   require a key, give llama-server the key in its environment (`LLAMA_API_KEY`) or in a file only
   its user can read (`--api-key-file`), not with `--api-key` on the command line, where any user of
   the machine can read it in the process list; set `OMOP_AGENT_LLM_API_KEY` for omop-agent.
-  omop-agent sends the key only over https, or over http to the same machine (`127.0.0.1`,
-  `localhost`); with a key and an `http://` address on another machine it refuses to call the
-  server unless the project sets `llm.allow_http_key: true`.
+  omop-agent sends the key, or a user, password or query string written in `llm.base_url`, only
+  over https, or over http to the same machine (`127.0.0.1`, `localhost`); with any other address
+  it refuses to call the server unless the project sets `llm.allow_http_key: true`. For https to a
+  server whose certificate your own certificate authority signed, set `llm.ca_file` to that CA's
+  PEM file (a CA certificate with the usual extensions: Python checks them strictly). The bundle's
+  `llm` service is reached over http inside the compose network, so a key for it needs
+  `llm.allow_http_key: true`.
 * On a two-socket server, `numactl --interleave=all llama-server ...` (or llama.cpp's `--numa`
   options) is usually 20-30 % faster. [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp), a
   CPU-optimised fork with the same command line, is often faster still.

@@ -28,6 +28,7 @@ import logging
 import math
 import os
 import re
+import ssl
 import time
 from pathlib import Path
 from typing import Any
@@ -103,21 +104,34 @@ def safe_url(url: str | None) -> str:
     return f"{parts.scheme or 'http'}://{name}" + (f":{port}" if port else "")
 
 
-def _plain_http_elsewhere(url: str) -> bool:
-    """``url`` is plain http to a host other than this machine (loopback), or cannot be read."""
+def _in_clear(url: str) -> bool:
+    """A credential sent to ``url`` could be read on the way: true unless it is https to a host, or
+    http to this machine (loopback). An address that cannot be read counts as in clear."""
     try:
         parts = urlparse(url)
         host = parts.hostname
     except ValueError:
         return True
-    if parts.scheme.lower() != "http":
-        return False
     if not host:
+        return True
+    scheme = parts.scheme.lower()
+    if scheme == "https":
+        return False
+    if scheme != "http":
         return True
     if host == "localhost":
         return False
     try:
         return not ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return True
+
+
+def _url_credentials(url: str) -> bool:
+    """``url`` carries a credential itself: a user or password, or a query string."""
+    try:
+        parts = urlparse(url)
+        return bool(parts.username or parts.password or parts.query)
     except ValueError:
         return True
 
@@ -210,11 +224,14 @@ class OpenAICompatibleLLM(LLMClient):
         api_key = next((os.environ[v] for v in cfg.api_key_env if os.environ.get(v)), None)
         # a server may echo the Authorization header in an error body
         self._secrets = sorted({*url_secrets(self.base_url), *([api_key] if api_key else [])}, key=len, reverse=True)
-        # the key is never sent in clear text to another machine (llm.allow_http_key)
+        # a key, or credentials in the URL, are never sent in clear text to another machine
+        # (llm.allow_http_key)
         self._refused = (
-            f"llm.base_url {self.server} is plain http to another machine, so the API key would cross the "
-            "network unencrypted: use https, or set llm.allow_http_key: true if that network is yours"
-            if api_key and not cfg.allow_http_key and _plain_http_elsewhere(self.base_url) else None
+            f"llm.base_url {self.server} is not https to another machine, so the API key or the credentials "
+            "in the address would cross the network unencrypted: use https (llm.ca_file names a private CA), "
+            "or set llm.allow_http_key: true if that network is yours"
+            if (api_key or _url_credentials(self.base_url)) and not cfg.allow_http_key and _in_clear(self.base_url)
+            else None
         )
         headers = {"Authorization": f"Bearer {api_key}"} if api_key and not self._refused else {}
         self.client = client or httpx.Client(
@@ -222,6 +239,8 @@ class OpenAICompatibleLLM(LLMClient):
             timeout=httpx.Timeout(cfg.timeout_seconds, connect=30.0),
             # A local server must not be reached through the outbound proxy.
             trust_env=not endpoint_is_private(self.base_url),
+            # trust_env off ignores SSL_CERT_FILE: a private CA is named in the config instead
+            verify=ssl.create_default_context(cafile=str(cfg.ca_file)) if cfg.ca_file else True,
         )
         self.record_dir: Path | None = cfg.record_dir
         self._sleep = time.sleep
@@ -382,6 +401,8 @@ class OpenAICompatibleLLM(LLMClient):
 
     def schema_accepted(self, output: type[pydantic.BaseModel]) -> tuple[bool, str]:
         """Whether the server can constrain an answer to this schema (asks for one token)."""
+        if self._refused:
+            return False, self._refused
         fmt = self._response_format(output)
         if fmt is None or fmt["type"] != "json_schema":
             return True, f"not checked (llm.structured_output: {self.cfg.structured_output})"
