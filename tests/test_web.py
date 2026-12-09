@@ -960,3 +960,25 @@ def test_an_account_attacked_from_elsewhere_still_signs_in_from_its_owners_brows
     for _ in range(5):
         assert login(owner, "olive", "not the password").status_code == 401
     assert login(owner, "olive").status_code == 429
+
+
+def test_a_device_cookie_stops_exempting_a_browser_once_the_password_changes(site):
+    """A browser keeps its exemption from the account lock across sign-outs, but not past a password
+    change: a cookie copied from a lost or shared browser must not outlive the owner changing the
+    password that browser knew."""
+    client, _, users, _ = site
+
+    def browser(ip: str) -> TestClient:
+        return TestClient(client.app, client=(ip, 50000))
+
+    lost, kept = browser("10.0.0.9"), browser("10.0.0.8")
+    assert login(lost, "olive").status_code == 303
+    password = "a different long password"
+    users.set_password("olive", password)
+    assert login(kept, "olive", password).status_code == 303
+    kept.post("/logout", data={"csrf_token": _csrf(kept, "/")}, follow_redirects=False)
+
+    for i in range(20):  # someone guessing olive's password from 20 addresses
+        assert login(browser(f"203.0.113.{i}"), "olive", "not the password").status_code == 401
+    assert login(lost, "olive", password).status_code == 429  # signed in only before the change
+    assert login(kept, "olive", password).status_code == 303  # signed in since, then signed out

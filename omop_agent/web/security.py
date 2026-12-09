@@ -8,8 +8,12 @@ import threading
 import time
 from collections import defaultdict, deque
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..fsutil import atomic_write_text
+
+if TYPE_CHECKING:
+    from .users import User
 
 # Pages and assets are served only from this app; nothing is loaded from elsewhere.
 APP_CSP = (
@@ -63,11 +67,14 @@ DEVICE_MAX_AGE_S = 180 * 24 * 3600
 _DEVICE_SALT = "omop-agent device cookie"
 
 
-def _account_tag(secret_key: str, user: str) -> str:
-    return hmac.new(secret_key.encode(), f"device:{user}".encode(), "sha256").hexdigest()[:32]
+def _account_tag(secret_key: str, user: User) -> str:
+    # The password hash (salted afresh at every change) is part of the tag, so changing the
+    # password ends every device cookie issued before. A sign-out keeps them: it is not a change
+    # of credentials, and the exemption must survive the owner signing out.
+    return hmac.new(secret_key.encode(), f"device:{user.name}:{user.password}".encode(), "sha256").hexdigest()[:32]
 
 
-def device_cookie(secret_key: str, user: str) -> str:
+def device_cookie(secret_key: str, user: User) -> str:
     """A new device cookie value for ``user`` (a fresh id at every sign-in)."""
     from itsdangerous import URLSafeTimedSerializer
 
@@ -75,11 +82,12 @@ def device_cookie(secret_key: str, user: str) -> str:
     return URLSafeTimedSerializer(secret_key, salt=_DEVICE_SALT).dumps(data)
 
 
-def device_id(secret_key: str, value: str | None, user: str) -> str | None:
-    """The id of a device cookie issued for ``user`` and not older than DEVICE_MAX_AGE_S, else None."""
+def device_id(secret_key: str, value: str | None, user: User | None) -> str | None:
+    """The id of a device cookie issued for ``user`` since its password last changed, and not older
+    than DEVICE_MAX_AGE_S; else None."""
     from itsdangerous import BadData, URLSafeTimedSerializer
 
-    if not value:
+    if not value or user is None:
         return None
     try:
         data = URLSafeTimedSerializer(secret_key, salt=_DEVICE_SALT).loads(value, max_age=DEVICE_MAX_AGE_S)

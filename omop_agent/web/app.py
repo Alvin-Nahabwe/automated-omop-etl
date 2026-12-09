@@ -306,7 +306,7 @@ def create_app(
         name = typed if USERNAME.match(typed) else ""  # anything else is never logged or echoed
         password = form.get("password", "")
         ip = request.client.host if request.client else "?"
-        device = device_id(signing_key, request.cookies.get(DEVICE_COOKIE), name) if name else None
+        device = device_id(signing_key, request.cookies.get(DEVICE_COOKIE), users.get(name)) if name else None
         keys = throttle.keys(name or "?", ip, device)
         nxt = safe_next(form.get("next"))
         if throttle.blocked(*keys):
@@ -330,7 +330,7 @@ def create_app(
         access_log("login", user=user.name, ip=ip)
         response = redirect(nxt)
         response.set_cookie(
-            DEVICE_COOKIE, device_cookie(signing_key, user.name), max_age=DEVICE_MAX_AGE_S, path="/login",
+            DEVICE_COOKIE, device_cookie(signing_key, user), max_age=DEVICE_MAX_AGE_S, path="/login",
             httponly=True, samesite="strict", secure=secure_cookies,
         )
         return response

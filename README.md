@@ -414,9 +414,10 @@ affected while no key is set; with `OMOP_AGENT_LLM_API_KEY` set for it, each pro
 
 **Sign-in remembers the browsers an account has used.** A successful sign-in sets a second
 cookie, `omop_agent_device`, sent only to `/login`. Repeated failed sign-ins for an account from
-other places no longer lock its owner out of a browser that has signed in to it before; they
-still lock every other browser for 15 minutes. Changing the web app's secret key makes every
-browser a new one again.
+other places no longer lock its owner out of the browser the account last signed in from; they
+still lock every other browser for 15 minutes. A browser keeps this across sign-outs until the
+account's password changes. Changing the web app's secret key makes every browser a new one
+again.
 
 **The mapping memory records each project's privacy settings.** The first run of the new version
 adds two columns to the memory file (`mapping.memory_path`) and makes it readable by its owner
