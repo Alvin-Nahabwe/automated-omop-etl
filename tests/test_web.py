@@ -218,6 +218,25 @@ def test_unknown_and_malformed_projects_are_not_found(site):
     assert client.get("/p/.hidden").status_code == 404
 
 
+def test_an_audit_value_that_is_not_text_does_not_break_its_readers(site):
+    """A lone surrogate (half of a \\uXXXX pair a model wrote, decoded by json.loads) in an audit
+    field is written as U+FFFD: the activity page and every later report still render, rather
+    than failing on each read of the append-only log."""
+    from omop_agent.report.inspection import build_report
+
+    client, ws, *_ = site
+    ws.audit("repair", iteration=1, summary="could not fix it \ud800 sorry", key="k\udcff")
+    [event] = [e for e in ws.read_audit() if e["event"] == "repair"]
+    assert event["summary"] == "could not fix it \ufffd sorry" and event["key"] == "k\ufffd"
+    login(client, "vera")
+    page = client.get("/p/demo/audit")
+    assert page.status_code == 200 and "could not fix it \ufffd sorry" in page.text
+    cfg = load_config(ws.root.parent / "omop_agent.yaml")
+    for _ in range(2):  # the line stays in the log: the next report must render too
+        md, html = build_report(cfg, ws)
+        assert html.read_text(encoding="utf-8")
+
+
 def test_roles(site):
     client, ws, *_ = site
     login(client, "vera")
@@ -407,6 +426,127 @@ def test_a_passed_run_says_what_failed_without_failing_it(site, monkeypatch):
     assert job.status == "passed" and job.message.startswith("The CDM passed the data-quality gate.")
     assert ("11_route_prepare failed without failing the build: no records were moved to the table of their "
             "concept's domain") in job.message
+
+
+@pytest.mark.postgres
+def test_a_run_stopped_by_a_lock_wait_says_so(site, monkeypatch):
+    """N1 R1: a lock_timeout from the role or the server ends the run with the server's hint, not
+    with the exception's class name."""
+    from datetime import datetime, timezone
+
+    import psycopg
+
+    from omop_agent.pipeline import Pipeline
+    from omop_agent.web import projects, worker
+    from omop_agent.web.jobs import Job
+
+    _, ws, *_ = site
+    cfg_path = ws.root.parent / "omop_agent.yaml"
+
+    from conftest import SQL_LITERAL, real_lock_wait
+
+    error = real_lock_wait()
+
+    def wait(self, **kw):
+        raise error
+
+    monkeypatch.setattr(Pipeline, "run_all", wait)
+    monkeypatch.setattr(projects, "schema_conflicts_for", lambda *a: [])
+    store = JobStore(ws)
+    job = Job(id="20261208T064045-700b39", kind="continue", by="olive", config_path=str(cfg_path),
+              created_at=datetime.now(timezone.utc))
+    worker._run(job, load_config(cfg_path), ws, store)
+    assert job.status == "failed" and "lock_timeout" in job.message, job.message
+    assert "not a problem of the ETL spec" in job.message and not job.message.startswith("LockNotAvailable")
+    assert "canceling statement due to lock timeout" in job.message
+    assert SQL_LITERAL not in job.message and "LINE" not in job.message  # viewers see job messages
+
+
+@pytest.mark.postgres
+def test_a_run_stopped_by_a_database_error_keeps_the_sql_out(site, monkeypatch):
+    """Any database error that ends a run is shown to the project's viewers without the statement
+    excerpt it carries (LINE/QUERY/CONTEXT), which can hold the literals of the SQL."""
+    from datetime import datetime, timezone
+
+    from omop_agent.pipeline import Pipeline
+    from omop_agent.web import projects, worker
+    from omop_agent.web.jobs import Job
+    from conftest import SQL_LITERAL, real_sql_error
+
+    _, ws, *_ = site
+    cfg_path = ws.root.parent / "omop_agent.yaml"
+    error = real_sql_error()
+
+    def fail(self, **kw):
+        raise error
+
+    monkeypatch.setattr(Pipeline, "run_all", fail)
+    monkeypatch.setattr(projects, "schema_conflicts_for", lambda *a: [])
+    store = JobStore(ws)
+    job = Job(id="20261208T064046-700b3a", kind="continue", by="olive", config_path=str(cfg_path),
+              created_at=datetime.now(timezone.utc))
+    worker._run(job, load_config(cfg_path), ws, store)
+    assert job.status == "failed" and "no_such_column" in job.message, job.message
+    assert SQL_LITERAL not in job.message and "LINE" not in job.message
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("chained", [False, True])
+def test_a_failed_run_keeps_the_sql_out_of_the_job_log(site, monkeypatch, capsys, chained):
+    """The worker's stdout and stderr are the job log, which every viewer of the project reads on the
+    run page: the traceback printed there keeps its frames but replaces each database error's str()
+    (which carries the statement excerpt with the SQL's literals) with short_error, also for a
+    database error that is only the cause or context of the exception that ended the run."""
+    from datetime import datetime, timezone
+
+    from omop_agent.pipeline import Pipeline
+    from omop_agent.web import projects, worker
+    from omop_agent.web.jobs import Job
+    from conftest import SQL_LITERAL, real_sql_error
+
+    _, ws, *_ = site
+    cfg_path = ws.root.parent / "omop_agent.yaml"
+    error = real_sql_error()
+    assert SQL_LITERAL in str(error)
+
+    def fail_in_run_all(self, **kw):
+        if not chained:
+            raise error
+        try:
+            raise error
+        except Exception:
+            raise RuntimeError("the build failed")  # noqa: B904 - an implicit context, as in real code
+
+    monkeypatch.setattr(Pipeline, "run_all", fail_in_run_all)
+    monkeypatch.setattr(projects, "schema_conflicts_for", lambda *a: [])
+    job = Job(id="20261208T064046-700b3b", kind="continue", by="olive", config_path=str(cfg_path),
+              created_at=datetime.now(timezone.utc))
+    capsys.readouterr()
+    worker._run(job, load_config(cfg_path), ws, JobStore(ws))
+    log = "".join(capsys.readouterr())
+    assert SQL_LITERAL not in log and "LINE 1" not in log, log
+    assert "fail_in_run_all" in log and "no_such_column" in log, log  # still enough to find the cause
+    if chained:
+        assert "RuntimeError: the build failed" in log, log
+
+
+def test_a_yaml_error_in_the_configuration_does_not_quote_its_lines(tmp_path):
+    """A YAML syntax error quotes the offending line, which can hold the database password; the
+    message names the line and column instead. It is shown to every account on the home and project
+    pages, in a run's message and in the command line's output."""
+    d = _write_project(tmp_path / "projects", db_url="postgresql://etl:pw-SECRET-123@db.example:5432/omop")
+    cfg = d / "omop_agent.yaml"
+    cfg.write_text(cfg.read_text().replace('omop"\n', 'omop" x: [\n'))
+    with pytest.raises(ValueError) as exc:
+        load_config(cfg)
+    assert "pw-SECRET" not in str(exc.value) and "line 5" in str(exc.value), str(exc.value)
+    assert exc.value.__cause__ is None and exc.value.__suppress_context__  # not printed in a traceback
+    UserStore(tmp_path / "data").add("vera", PASSWORDS["vera"], "viewer")
+    client = TestClient(create_app(tmp_path / "projects", tmp_path / "data", secret_key="x" * 40))
+    login(client, "vera")
+    for path in ("/", "/p/demo"):
+        r = client.get(path)
+        assert r.status_code == 200 and "pw-SECRET" not in r.text and "line 5" in r.text, (path, r.text)
 
 
 def test_report_is_served_with_a_strict_policy(site):
@@ -748,7 +888,8 @@ def test_privacy_review_page(site):
     login(client, "rita")
     assert "Not needed" in client.get("/p/demo/privacy").text  # this project's provider is none
     cfg_path = ws.root.parent / "omop_agent.yaml"
-    cfg_path.write_text(cfg_path.read_text().replace("llm: {provider: none}", "llm: {provider: anthropic}"))
+    cfg_path.write_text(cfg_path.read_text().replace(
+        "llm: {provider: none}", "llm: {provider: openai_compatible, base_url: 'https://llm.example.org/v1', on_premises: false}"))
     ws.save_json(ws.profile_json, SourceProfile(source_type="csv", generated_at=utcnow(), min_cell_count=5, tables=[
         TableProfile(name="va", n_rows=100, columns=[
             ColumnProfile(name="deceased_name", inferred_type="string", n_rows=100, n_null=0, n_distinct=80,
@@ -758,7 +899,7 @@ def test_privacy_review_page(site):
         ])]))
     page = client.get("/p/demo/privacy").text
     assert "deceased_name" in page and "a person&#39;s name" in page and "Malaria" in page
-    assert "Check what is sent to Claude" in client.get("/p/demo").text
+    assert "Check what is sent to the model" in client.get("/p/demo").text
     digest = re.search(r'name="expected_digest" value="([^"]+)"', page).group(1)
     client.post("/p/demo/privacy/approve", data={"csrf_token": _csrf(client, "/p/demo/privacy"),
                                                   "expected_digest": digest, "note": "checked the VA columns"})
@@ -767,3 +908,17 @@ def test_privacy_review_page(site):
     client.cookies.clear()
     login(client, "vera")
     assert "Approve the privacy review" not in client.get("/p/demo/privacy").text
+    assert "on_premises" not in page  # declared off premises: nothing to declare
+    assert "https://llm.example.org" in page  # where the data goes
+    # a local model server not declared on premises: the review applies, and the page says how to declare
+    text = cfg_path.read_text()
+    cfg_path.write_text(text.replace("llm: {provider: openai_compatible, base_url: 'https://llm.example.org/v1', on_premises: false}",
+                                     "llm: {provider: openai_compatible, base_url: 'http://llm:8080/v1'}"))
+    page = client.get("/p/demo/privacy").text
+    assert "on_premises: true" in page and "deceased_name" in page
+    assert "http://llm:8080" in page  # where the data goes
+    cfg_path.write_text(text.replace(
+        "llm: {provider: openai_compatible, base_url: 'https://llm.example.org/v1', on_premises: false}",
+        "llm: {provider: openai_compatible, base_url: 'http://llm:8080/v1', on_premises: true}"))
+    page = client.get("/p/demo/privacy").text
+    assert "Not needed" in page and "declared on premises" in page

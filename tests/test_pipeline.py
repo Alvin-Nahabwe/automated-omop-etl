@@ -27,6 +27,11 @@ def _drop(prefix: str) -> None:
     conn.close()
 
 
+def _flags(ws) -> dict:
+    """The steps pending_run.json asks for (without the digest recorded beside a pending redesign)."""
+    return {k: v for k, v in json.loads(ws.pending_json.read_text()).items() if k != "redesign_over_spec"}
+
+
 @pytest.fixture
 def demo_project(tmp_path):
     import uuid
@@ -128,6 +133,207 @@ def test_rerun_keeps_edited_spec_and_redesign_backs_it_up(demo_project):
 
 
 @pytest.mark.postgres
+def test_a_failed_design_resumes_and_a_redesign_starts_over(demo_project, monkeypatch):
+    """The model server dies during the design: a plain rerun resumes from the answers already
+    obtained; --redesign (even one that stops before the design stage) discards them."""
+    from omop_agent.llm import LLMError, ReplayLLM
+
+    class Flaky(ReplayLLM):
+        def __init__(self, replay_dir, ws, fail_on=()):
+            super().__init__(replay_dir, ws)
+            self.fail_on, self.asked = set(fail_on), []
+
+        def answer_identity(self):
+            return {"provider": "flaky", "model": "test"}
+
+        def structured(self, *, stage, key, system, prompt, output):
+            if stage == "design":
+                self.asked.append(key)
+            if key in self.fail_on:
+                self.fail_on.discard(key)
+                raise LLMError(f"{stage}/{key}: RemoteProtocolError: Server disconnected without sending a response")
+            return super().structured(stage=stage, key=key, system=system, prompt=prompt, output=output)
+
+    cfg = load_config(demo_project)
+    Pipeline(cfg, log=lambda m: None).run_all()
+    answers = cfg.workdir / "llm_answers" / "design"
+
+    lines: list[str] = []
+    p = Pipeline(cfg, log=lines.append)
+    p.llm = Flaky(cfg.llm.replay_dir, p.ws, fail_on={"table:measurement"})
+    with pytest.raises(LLMError):
+        p.run_all(redesign=True)
+    assert p.llm.asked[-1] == "table:measurement" and len(list(answers.glob("*.json"))) == len(p.llm.asked) - 1
+    assert any("`omop-agent run` or `omop-agent design` resumes from them; `omop-agent run --redesign` starts"
+               in line for line in lines)
+
+    p = Pipeline(cfg, log=lambda m: None)
+    p.llm = Flaky(cfg.llm.replay_dir, p.ws)
+    assert p.run_all().passed  # continues the redesign that failed
+    assert p.llm.asked[0] == "table:measurement" and "plan" not in p.llm.asked
+    assert not list(answers.glob("*.json")) and not p.ws.pending_json.exists()
+
+    # answers left by an unfinished draft, then a redesign that stops at the privacy review
+    p = Pipeline(cfg, log=lambda m: None)
+    p.llm = Flaky(cfg.llm.replay_dir, p.ws, fail_on={"table:death"})
+    with pytest.raises(LLMError):
+        p.run_all(redesign=True)
+    assert list(answers.glob("*.json"))
+    import omop_agent.privacy_review as privacy_review
+
+    monkeypatch.setattr(privacy_review, "sends_to_llm", lambda c: True)  # as if the model were not declared on premises
+    with pytest.raises(PipelineStopped) as stopped:
+        Pipeline(cfg, approver=lambda stage, msg, paths: stage != "privacy", log=lambda m: None).run_all(redesign=True)
+    assert stopped.value.stage == "privacy" and not list(answers.glob("*.json"))
+    monkeypatch.setattr(privacy_review, "sends_to_llm", lambda c: False)
+    Pipeline(cfg, log=lambda m: None).run_all()  # finish that redesign
+
+    # `omop-agent design` over the existing spec fails part-way: a plain `omop-agent run` resumes the
+    # draft instead of building the old spec
+    designs = sum(e["event"] == "design_complete" for e in p.ws.read_audit())
+    p = Pipeline(cfg, log=lambda m: None)
+    p.llm = Flaky(cfg.llm.replay_dir, p.ws, fail_on={"table:drug_exposure"})
+    with pytest.raises(LLMError):
+        p.design()
+    import hashlib
+
+    assert json.loads(p.ws.pending_json.read_text()) == {
+        "redesign": True, "redesign_over_spec": hashlib.sha256(p.ws.spec_yaml.read_bytes()).hexdigest()}
+    p = Pipeline(cfg, log=lambda m: None)
+    p.llm = Flaky(cfg.llm.replay_dir, p.ws)
+    assert p.run_all().passed
+    assert p.llm.asked[0] == "table:drug_exposure" and "plan" not in p.llm.asked
+    assert sum(e["event"] == "design_complete" for e in p.ws.read_audit()) == designs + 1
+
+
+@pytest.mark.postgres
+def test_a_spec_written_by_hand_after_a_failed_draft_is_used(demo_project, tmp_path):
+    """The design fails (no model) and says to write etl_spec.yaml by hand; the user does. The next
+    run uses that spec instead of trying (and failing, or overwriting it) to finish the draft."""
+    import shutil
+
+    from omop_agent.llm import NullLLM
+
+    cfg = load_config(demo_project)
+    Pipeline(cfg, log=lambda m: None).run_all()
+    spec = cfg.workdir / "etl_spec.yaml"
+    hand = tmp_path / "hand.yaml"
+    shutil.copy(spec, hand)
+    spec.unlink()
+    p = Pipeline(cfg, log=lambda m: None)
+    p.llm = NullLLM()
+    with pytest.raises(RuntimeError, match="write etl_spec.yaml by hand"):
+        p.run_all()
+    assert json.loads(p.ws.pending_json.read_text()) == {"redesign": True, "redesign_over_spec": "absent"}
+    shutil.copy(hand, spec)  # the user follows the advice
+    lines: list[str] = []
+    p = Pipeline(cfg, log=lines.append)
+    p.llm = NullLLM()
+    assert p.run_all().passed
+    assert any("etl_spec.yaml was written or changed since" in line for line in lines)
+    assert [e["event"] for e in p.ws.read_audit() if e["event"] == "redesign_dropped"] == ["redesign_dropped"]
+    assert not p.ws.pending_json.exists()
+
+
+@pytest.mark.postgres
+def test_a_design_asked_for_again_over_an_edited_spec_is_continued(demo_project):
+    """`omop-agent design` fails; the person edits etl_spec.yaml and asks `omop-agent design` again,
+    which fails too. That second, explicit request is over the edited spec, so the next plain run
+    continues the redesign instead of taking the edit as a spec written since it was asked for."""
+    import hashlib
+
+    from omop_agent.llm import NullLLM
+
+    cfg = load_config(demo_project)
+    Pipeline(cfg, log=lambda m: None).run_all()
+    spec = cfg.workdir / "etl_spec.yaml"
+    p = Pipeline(cfg, log=lambda m: None)
+    p.llm = NullLLM()
+    with pytest.raises(RuntimeError, match="needs an LLM"):
+        p.design()
+    spec.write_text(spec.read_text() + "\n# edited by the person\n")
+    p = Pipeline(cfg, log=lambda m: None)
+    p.llm = NullLLM()
+    with pytest.raises(RuntimeError, match="needs an LLM"):
+        p.design()  # asked for again, over the edited spec
+    edited = hashlib.sha256(spec.read_bytes()).hexdigest()
+    assert json.loads(p.ws.pending_json.read_text())["redesign_over_spec"] == edited
+    lines: list[str] = []
+    p = Pipeline(cfg, log=lines.append)
+    p.llm = NullLLM()
+    with pytest.raises(RuntimeError, match="needs an LLM"):
+        p.run_all()  # continues the redesign (and fails again without a model)
+    assert not any("written or changed since" in line for line in lines), lines
+    assert not [e for e in p.ws.read_audit() if e["event"] == "redesign_dropped"]
+    assert _flags(p.ws)["redesign"] is True
+
+
+@pytest.mark.postgres
+def test_a_failed_redesign_over_an_unchanged_spec_is_still_continued(demo_project):
+    from omop_agent.llm import NullLLM
+
+    cfg = load_config(demo_project)
+    Pipeline(cfg, log=lambda m: None).run_all()
+    designs = lambda ws: sum(e["event"] == "design_complete" for e in ws.read_audit())  # noqa: E731
+    p = Pipeline(cfg, log=lambda m: None)
+    p.llm = NullLLM()
+    with pytest.raises(RuntimeError, match="needs an LLM"):
+        p.run_all(redesign=True)
+    n = designs(p.ws)
+    p = Pipeline(cfg, log=lambda m: None)
+    p.llm = NullLLM()
+    with pytest.raises(RuntimeError, match="needs an LLM"):  # still asked for: not the old spec
+        p.run_all()
+    p = Pipeline(cfg, log=lambda m: None)
+    assert p.run_all().passed
+    assert designs(p.ws) == n + 1 and not p.ws.pending_json.exists()
+
+
+@pytest.mark.postgres
+def test_a_hand_spec_after_a_redesign_that_could_not_discard_still_discards(demo_project, monkeypatch):
+    """The user's spec is used, and the old answers are still removed before anything could reuse them."""
+    from omop_agent.llm.resume import AnswerJournal
+
+    cfg = load_config(demo_project)
+    Pipeline(cfg, log=lambda m: None).run_all()
+    answers = cfg.workdir / "llm_answers" / "design"
+    answers.mkdir(parents=True)
+    (answers / "old.json").write_text("{}")
+    monkeypatch.setattr(AnswerJournal, "clear", lambda self: False)
+    with pytest.raises(RuntimeError, match="cannot be removed"):
+        Pipeline(cfg, log=lambda m: None).run_all(redesign=True)
+    spec = cfg.workdir / "etl_spec.yaml"
+    spec.write_text(spec.read_text() + "\n# edited by hand\n")
+    monkeypatch.undo()
+    p = Pipeline(cfg, log=lambda m: None)
+    designs = sum(e["event"] == "design_complete" for e in p.ws.read_audit())
+    assert p.run_all().passed
+    assert sum(e["event"] == "design_complete" for e in p.ws.read_audit()) == designs  # not redrafted
+    assert p.ws.read_audit()[-1]["event"] == "pipeline_end"
+    assert [e for e in p.ws.read_audit() if e["event"] == "design_reused"][-1]
+    assert not list(answers.glob("*.json")) and not p.ws.pending_json.exists()
+
+
+@pytest.mark.postgres
+def test_a_redesign_whose_old_answers_cannot_be_removed_stops_and_is_remembered(demo_project, monkeypatch):
+    from omop_agent.llm.resume import AnswerJournal
+
+    cfg = load_config(demo_project)
+    Pipeline(cfg, log=lambda m: None).run_all()
+    monkeypatch.setattr(AnswerJournal, "clear", lambda self: False)
+    with pytest.raises(RuntimeError, match="run again with --redesign"):
+        Pipeline(cfg, log=lambda m: None).run_all(redesign=True)
+    ws = Pipeline(cfg, log=lambda m: None).ws
+    assert _flags(ws) == {"redesign": True, "discard_answers": True}
+    with pytest.raises(RuntimeError, match="cannot be removed"):  # a plain run does not reuse them either
+        Pipeline(cfg, log=lambda m: None).run_all()
+    monkeypatch.undo()
+    assert Pipeline(cfg, log=lambda m: None).run_all().passed
+    assert not ws.pending_json.exists()
+    assert sum(e["event"] == "design_complete" for e in ws.read_audit()) == 2
+
+
+@pytest.mark.postgres
 def test_review_gate_stops(demo_project):
     cfg = load_config(demo_project)
     p = Pipeline(cfg, approver=lambda stage, msg, paths: stage != "design", log=lambda m: None)
@@ -136,6 +342,30 @@ def test_review_gate_stops(demo_project):
     assert p.ws.stage_status("design") == "awaiting_review"
     assert any(e["event"] == "review_gate" and e["stage"] == "design" and e["outcome"] == "stopped"
                for e in p.ws.read_audit())
+
+
+@pytest.mark.postgres
+def test_memory_text_reaches_the_model_only_when_on_premises_is_declared(demo_project, monkeypatch):
+    """Other projects' remembered source text goes into prompts only for a model the operator
+    declared on premises (``llm.on_premises: true``); a local-looking address is not enough."""
+    import omop_agent.vocab.mapper as mapper
+    from omop_agent.config import LLMConfig
+
+    cfg = load_config(demo_project)
+    Pipeline(cfg, log=lambda m: None).run_all()  # replay: builds the vocabulary and the spec
+    seen: list[bool] = []
+
+    def fake_map_terms(*args, memory_text, **kw):
+        seen.append(memory_text)
+        return []
+
+    monkeypatch.setattr(mapper, "map_terms", fake_map_terms)
+    for on_premises, expected in ((None, False), (False, False), (True, True)):
+        llm = LLMConfig(provider="openai_compatible", base_url="http://127.0.0.1:8080/v1", on_premises=on_premises)
+        p = Pipeline(cfg.model_copy(update={"llm": llm}), log=lambda m: None)  # auto_approve, as `run --yes`
+        p.map_vocabulary(remap=True)
+        p.close()
+        assert seen[-1] is expected, on_premises
 
 
 @pytest.mark.postgres
@@ -151,7 +381,7 @@ def test_start_over_survives_a_privacy_stop(demo_project, monkeypatch):
     spec_path.write_text(spec_path.read_text() + "\n# reviewer note\n")
     annotated_at = (cfg.workdir / "annotations.json").stat().st_mtime_ns
 
-    monkeypatch.setattr(privacy_review, "sends_to_llm", lambda c: True)  # as if the project used Claude
+    monkeypatch.setattr(privacy_review, "sends_to_llm", lambda c: True)  # as if the model were not declared on premises
     p = Pipeline(cfg, log=lambda m: None)
     ws, approver = p.ws, recorded_approver(p.ws)
 
@@ -161,7 +391,7 @@ def test_start_over_survives_a_privacy_stop(demo_project, monkeypatch):
         return e.value.stage
 
     assert run(fresh=True) == "privacy"
-    assert json.loads(ws.pending_json.read_text()) == {"annotate": True, "redesign": True, "remap": True}
+    assert _flags(ws) == {"annotate": True, "redesign": True, "remap": True}
     record_approval(ws, "privacy", "rita")
     assert run() == "design"
     assert (cfg.workdir / "annotations.json").stat().st_mtime_ns != annotated_at  # interpreted again
@@ -185,8 +415,14 @@ def test_cli_init(tmp_path, monkeypatch):
     cfg = load_config(tmp_path / "omop_agent.yaml")
     assert cfg.name == "APHRC: Nairobi HDSS" and cfg.source.type == "csv"
     assert cfg.target.url == "postgresql://postgres:@localhost:5432/omop"
-    assert cfg.llm.model == "claude-opus-5-5" and cfg.privacy.min_cell_count == 5
+    assert cfg.llm.model == "gpt-oss-120b" and cfg.llm.base_url == "http://127.0.0.1:8080/v1" and cfg.privacy.min_cell_count == 5
+    assert cfg.llm.reasoning_effort == "medium"   # explicit: on a CPU, high costs much more time
     assert (cfg.etl.timezone, cfg.etl.partial_dates, cfg.source.na_values) == (None, "widest", None)
+    assert cfg.mapping.memory_path == Path.home() / ".omop-agent" / "mapping_memory.sqlite"
+    monkeypatch.setenv("OMOP_AGENT_MAPPING_MEMORY", str(tmp_path / "shared.sqlite"))
+    assert load_config(tmp_path / "omop_agent.yaml").mapping.memory_path == tmp_path / "shared.sqlite"
+    monkeypatch.setenv("OMOP_AGENT_MAPPING_MEMORY", "")
+    assert load_config(tmp_path / "omop_agent.yaml").mapping.memory_path is None
     # the commented settings work once uncommented
     text = (tmp_path / "omop_agent.yaml").read_text()
     assert "# timezone: Africa/Nairobi" in text and "# source_release_date: 2024-06-30" in text
@@ -196,6 +432,25 @@ def test_cli_init(tmp_path, monkeypatch):
     cfg = load_config(tmp_path / "on.yaml")
     assert cfg.etl.timezone == "Africa/Nairobi" and cfg.source.na_values == ["NA", "NULL", "\\N", "."]
     assert str(cfg.cdm_source.source_release_date) == "2024-06-30"
+    # A new project's prompts count as leaving the server until the operator declares otherwise,
+    # wherever the model server's URL points; uncommenting the line is that declaration.
+    from omop_agent.privacy_review import sends_to_llm
+
+    for url in ("http://127.0.0.1:8080/v1", "http://llm:8080/v1", "http://10.0.0.5:8080/v1", "https://llm.example.org/v1"):
+        monkeypatch.setenv("OMOP_AGENT_LLM_URL", url)
+        assert sends_to_llm(load_config(tmp_path / "omop_agent.yaml")), url
+        assert load_config(tmp_path / "omop_agent.yaml").llm.on_premises is None
+    assert "# on_premises: true" in text
+    (tmp_path / "declared.yaml").write_text(text.replace("# on_premises: true", "on_premises: true"))
+    assert not sends_to_llm(load_config(tmp_path / "declared.yaml"))
+    # `status` says how to declare it, and doubts a declaration for a public host (warning only)
+    out = CliRunner().invoke(app, ["status", "--config", str(tmp_path / "omop_agent.yaml")])
+    assert out.exit_code == 0 and "on_premises: true" in out.output, out.output
+    out = CliRunner().invoke(app, ["status", "--config", str(tmp_path / "declared.yaml")])
+    assert out.exit_code == 0 and "llm.example.org" in out.output and "public address" in out.output, out.output
+    assert "declared on premises" in out.output, out.output  # the gate row names the reason
+    out = CliRunner().invoke(app, ["approve", "privacy", "--by", "rita", "--config", str(tmp_path / "declared.yaml")])
+    assert out.exit_code == 0 and "llm.on_premises: true" in out.output, out.output
     bad = CliRunner().invoke(app, ["init", str(tmp_path / "x"), "--source-type", "excel"])
     assert bad.exit_code != 0
 

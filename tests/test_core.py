@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
 
 import pytest
 from pydantic import BaseModel
 
 from omop_agent.config import LLMConfig, expand_env, load_config
-from omop_agent.llm import AgentTool, LLMError, LLMUnavailable, NullLLM, ReplayLLM, make_llm
-from omop_agent.llm.anthropic_client import FALLBACK_BETA, AnthropicLLM
+from omop_agent.llm import AgentTool, LLMUnavailable, NullLLM, ReplayLLM, make_llm
 from omop_agent.llm.replay import recording_path, save_recording
 from omop_agent.privacy import detect_pii, llm_view, profile_prompt_text
 from omop_agent.config import PrivacyConfig
@@ -37,7 +35,39 @@ def test_load_config_resolves_paths(tmp_path, monkeypatch):
     assert cfg.target.url == "postgresql://x@y/z"
     assert cfg.source.path == (tmp_path / "data").resolve()
     assert cfg.workdir == (tmp_path / "work").resolve()
-    assert cfg.llm.model == "claude-opus-5-5"
+    assert (cfg.llm.provider, cfg.llm.model) == ("openai_compatible", "gpt-oss-120b")
+
+
+@pytest.mark.parametrize("llm_yaml, says", [
+    ("{provider: anthropic}", "llm.provider 'anthropic' is no longer supported"),
+    ("{provider: anthropic, model: some-model, effort: high}", "llm.provider 'anthropic' is no longer supported"),
+    ("{effort: high}", "llm.effort applied only to the removed anthropic provider"),
+    ("{provider: openai_compatible, use_fallbacks: false}", "llm.use_fallbacks applied only to the removed anthropic provider"),
+], ids=["provider", "provider-with-settings", "effort", "use_fallbacks"])
+def test_the_removed_hosted_provider_is_refused_with_directions(tmp_path, llm_yaml, says):
+    """A project written for the removed provider stops at load with what to change; it is not
+    quietly run on the default provider, whose privacy rules differ."""
+    (tmp_path / "omop_agent.yaml").write_text(
+        "name: t\nsource: {type: csv, path: ./data}\ntarget: {url: 'postgresql://x@y/z'}\n"
+        f"llm: {llm_yaml}\n"
+    )
+    with pytest.raises(Exception) as err:
+        load_config(tmp_path / "omop_agent.yaml")
+    assert says in str(err.value)
+    if "provider 'anthropic'" in says:
+        assert "openai_compatible" in str(err.value) and "docs/local-llm.md" in str(err.value)
+    with pytest.raises(Exception, match="no longer supported"):
+        LLMConfig.model_validate({"provider": "anthropic"})
+    with pytest.raises(ValueError, match="unknown llm.provider 'anthropic'"):
+        make_llm(LLMConfig.model_construct(provider="anthropic"))  # built without validation
+
+
+def test_the_demo_takes_only_the_remaining_providers(tmp_path):
+    from omop_agent.demo import create_demo_project
+
+    with pytest.raises(ValueError, match="unknown provider 'anthropic'"):
+        create_demo_project(tmp_path / "d", "postgresql://unused", provider="anthropic")
+    assert not (tmp_path / "d").exists()  # refused before anything is written
 
 
 def test_config_etl_settings_and_release_date(tmp_path, monkeypatch):
@@ -123,63 +153,6 @@ def test_null_llm():
         llm.structured(stage="s", key="k", system="", prompt="", output=Answer)
 
 
-class _FakeStream:
-    def __init__(self, msg):
-        self.msg = msg
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
-
-    def get_final_message(self):
-        return self.msg
-
-
-def _fake_client(msg, calls):
-    def stream(**kwargs):
-        calls.append(kwargs)
-        return _FakeStream(msg)
-
-    return SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(stream=stream)))
-
-
-def test_anthropic_structured_request_shape(tmp_path):
-    msg = SimpleNamespace(
-        stop_reason="end_turn", parsed_output=Answer(value=7), stop_details=None,
-        usage=SimpleNamespace(input_tokens=10, output_tokens=5, cache_read_input_tokens=0, cache_creation_input_tokens=0),
-    )
-    calls: list[dict] = []
-    cfg = LLMConfig(record_dir=tmp_path / "rec")
-    llm = AnthropicLLM(cfg, Workspace(tmp_path / "w"), client=_fake_client(msg, calls))  # type: ignore[arg-type]
-    out = llm.structured(stage="design", key="plan", system="sys", prompt="hello", output=Answer)
-    assert out.value == 7
-    kw = calls[0]
-    assert kw["model"] == "claude-opus-5-5"
-    assert kw["thinking"] == {"type": "adaptive"}
-    assert kw["output_config"] == {"effort": "high"}
-    assert kw["output_format"] is Answer
-    assert kw["fallbacks"] == "default" and kw["betas"] == [FALLBACK_BETA]
-    assert kw["system"][0]["cache_control"] == {"type": "ephemeral"}
-    # the live answer was recorded for replay
-    assert ReplayLLM(tmp_path / "rec").structured(stage="design", key="plan", system="", prompt="", output=Answer).value == 7
-
-
-def test_anthropic_refusal_raises(tmp_path):
-    msg = SimpleNamespace(stop_reason="refusal", parsed_output=None, stop_details=SimpleNamespace(category="bio"), usage=None)
-    llm = AnthropicLLM(LLMConfig(use_fallbacks=False), None, client=_fake_client(msg, []))  # type: ignore[arg-type]
-    with pytest.raises(LLMError, match="declined"):
-        llm.structured(stage="s", key="k", system="", prompt="", output=Answer)
-
-
-def test_api_key_env_fallback(monkeypatch):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    monkeypatch.setenv("CLAUDE_API_KEY", "sk-ant-test")
-    llm = AnthropicLLM(LLMConfig())
-    assert llm.client.api_key == "sk-ant-test"
-
-
 def _col(name, values=None, **kw):
     return ColumnProfile(
         name=name, inferred_type="string", n_rows=100, n_null=0, n_distinct=len(values or []), unique=False,
@@ -228,64 +201,28 @@ def test_privacy_dates_are_not_phones_and_code_ranges_hide_rare_values():
     assert [v.value for v in view.top_values] == ["1", "2"]
 
 
-class _Stream(_FakeStream):
-    def __init__(self, exc):
-        self.exc = exc
+def test_test_helpers_are_imported_by_module_name():
+    """CI runs the pytest script, which puts tests/ on sys.path but not the repository root, so
+    `from tests.conftest import ...` collects only under `python -m pytest`. It slipped in twice
+    (fixed in c09a2b4, then again on the open-weight branch); this keeps it out."""
+    import ast
+    from pathlib import Path
 
-    def get_final_message(self):
-        raise self.exc
+    def names(node: ast.AST) -> list[str]:
+        if isinstance(node, ast.Import):
+            return [a.name for a in node.names]
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            return [node.module]
+        if isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant):
+            func = node.func
+            called = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            if called in ("__import__", "import_module") and isinstance(node.args[0].value, str):
+                return [node.args[0].value]
+        return []
 
-
-def test_structured_validation_error_becomes_llm_error(tmp_path):
-    try:
-        Answer.model_validate({"value": "not-a-number"})
-    except Exception as e:  # a real pydantic.ValidationError
-        exc = e
-    client = SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(stream=lambda **kw: _Stream(exc))))
-    ws = Workspace(tmp_path / "w")
-    llm = AnthropicLLM(LLMConfig(), ws, client=client)  # type: ignore[arg-type]
-    with pytest.raises(LLMError, match="did not validate"):
-        llm.structured(stage="s", key="k", system="", prompt="p", output=Answer)
-    assert ws.read_audit()[-1]["error"]  # the failed call is still logged
-
-
-def test_missing_credentials_become_llm_unavailable():
-    exc = TypeError('"Could not resolve authentication method. Expected either api_key or auth_token to be set."')
-    client = SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(stream=lambda **kw: _Stream(exc))))
-    llm = AnthropicLLM(LLMConfig(), None, client=client)  # type: ignore[arg-type]
-    with pytest.raises(LLMUnavailable, match="ANTHROPIC_API_KEY"):
-        llm.structured(stage="s", key="k", system="", prompt="p", output=Answer)
-
-
-def _msg(stop_reason, text="", usage=10):
-    content = [SimpleNamespace(type="text", text=text)] if text else []
-    return SimpleNamespace(
-        stop_reason=stop_reason, content=content, stop_details=None,
-        usage=SimpleNamespace(input_tokens=usage, output_tokens=1, cache_read_input_tokens=0, cache_creation_input_tokens=0),
-    )
-
-
-def test_agent_sums_usage_reports_limit_and_explains_bad_tool_input(tmp_path):
-    seen: dict = {}
-
-    def tool_runner(**kwargs):
-        seen.update(kwargs)
-        tool = kwargs["tools"][0]
-        # the model sends an invalid argument; the tool must answer with details, not raise
-        seen["bad"] = tool.call({"value": "oops"})
-        seen["good"] = tool.call({"value": 4})
-        return iter([_msg("tool_use"), _msg("tool_use"), _msg("tool_use", "still working")])
-
-    client = SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(tool_runner=tool_runner)))
-    ws = Workspace(tmp_path / "w")
-    llm = AnthropicLLM(LLMConfig(agent_max_tokens=20000), ws, client=client)  # type: ignore[arg-type]
-    tool = AgentTool("double", "double a value", Answer, lambda a: str(a.value * 2))
-    res = llm.run_agent(stage="repair", key="iteration:1", system="s", prompt="p", tools=[tool], max_iterations=3)
-    assert seen["max_tokens"] == 20000
-    assert seen["bad"].startswith("REJECTED: invalid arguments") and "value" in seen["bad"]
-    assert seen["good"] == "8"
-    assert "iteration limit of 3 reached" in res.final_text
-    record = json.loads(sorted((ws.root / "llm_calls").glob("*.json"))[0].read_text())
-    assert record["usage"]["input_tokens"] == 30  # summed over the three turns
-    assert len(record["transcript"]) == 3 and len(record["tool_calls"]) == 2
-    assert any(e["event"] == "agent_iteration_limit" for e in ws.read_audit())
+    here = Path(__file__).parent
+    bad = [f"{p.relative_to(here)}:{node.lineno}"
+           for p in sorted(here.rglob("*.py"))
+           for node in ast.walk(ast.parse(p.read_text(), filename=str(p)))
+           for name in names(node) if name == "tests" or name.startswith("tests.")]
+    assert bad == [], bad

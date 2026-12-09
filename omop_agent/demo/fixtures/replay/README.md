@@ -1,6 +1,6 @@
 # Recorded LLM answers for the offline demo
 
-The files here are **hand-written**, not captured from a live Claude run. They let
+The files here are **hand-written**, not captured from a live model run. They let
 `omop-agent demo` and CI run the whole pipeline deterministically with no API key. They are
 written for the default demo dataset (`n_people=1500`, `seed=42`) and the synthetic fixture
 vocabulary.
@@ -24,5 +24,5 @@ The two design bugs are there so the demo exercises the repair loop:
 2. ICD-10 codes are looked up without normalising codes written without the dot (`J189`), so
    about 13% of conditions get concept 0. This fails DQD's `standardConceptRecordCompleteness`.
 
-To record real answers instead, run a project with `llm.provider: anthropic` and
+To record real answers instead, run a project with `llm.provider: openai_compatible` and
 `llm.record_dir: ./recordings`, then point `llm.replay_dir` at that folder.

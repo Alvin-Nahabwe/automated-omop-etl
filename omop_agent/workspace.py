@@ -9,6 +9,7 @@ edited by a human, re-run, and traced afterwards::
       profile.json/.md      stage 1  - source scan (aggregates only)
       annotations.json      stage 1b - LLM interpretation of the scan
       etl_spec.yaml/.md     stage 2  - ETL design (human-editable)
+      llm_answers/design/   stage 2  - answers of a design that has not finished (lets a rerun resume)
       mappings/*.csv        stage 3  - vocabulary mapping review files
       sql/*.sql             stage 4  - generated ETL SQL
       etl_run.json          stage 4  - load results
@@ -21,6 +22,7 @@ edited by a human, re-run, and traced afterwards::
 from __future__ import annotations
 
 import json
+import re
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -38,6 +40,23 @@ STAGES = ["profile", "annotate", "design", "vocab_map", "build", "quality", "rep
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def without_lone_surrogates(value: Any) -> Any:
+    """``value`` (a string, or lists and dicts of them) with each lone surrogate replaced by U+FFFD.
+
+    A lone surrogate is half of a ``\\uXXXX`` pair: ``json.loads`` decodes one from text a model
+    wrote, but no reader can encode it as UTF-8, so a page or report that shows it fails."""
+    if isinstance(value, str):
+        return _LONE_SURROGATE.sub("\ufffd", value)
+    if isinstance(value, list):
+        return [without_lone_surrogates(v) for v in value]
+    if isinstance(value, dict):
+        return {without_lone_surrogates(k): without_lone_surrogates(v) for k, v in value.items()}
+    return value
 
 
 class Workspace:
@@ -80,6 +99,13 @@ class Workspace:
     @property
     def llm_calls_dir(self) -> Path:
         return self.root / "llm_calls"
+
+    @property
+    def llm_answers_dir(self) -> Path:
+        """Per stage, the model's answers to a stage that has not finished, so a rerun resumes from
+        them (omop_agent/llm/resume.py); a stage's folder is emptied when the stage finishes or the
+        user asks for a new draft."""
+        return self.root / "llm_answers"
 
     @property
     def sql_dir(self) -> Path:
@@ -171,8 +197,11 @@ class Workspace:
     # ---- audit trail -------------------------------------------------------------------
     def audit(self, event: str, **fields: Any) -> None:
         record = {"ts": utcnow().isoformat(), "event": event, **fields}
-        line = json.dumps(record, default=str, ensure_ascii=False)
-        with self._lock, self.audit_log.open("a") as fh:
+        # a lone surrogate (from a prompt or a model's answer) is written as U+FFFD: an escaped one
+        # would read back as a surrogate and fail the activity page and every later report, since
+        # the log is append-only. Text the locale cannot encode is written as its \uXXXX escape.
+        line = _LONE_SURROGATE.sub("\ufffd", json.dumps(record, default=str, ensure_ascii=False))
+        with self._lock, self.audit_log.open("a", errors="backslashreplace") as fh:
             fh.write(line + "\n")
 
     def read_audit(self) -> list[dict[str, Any]]:

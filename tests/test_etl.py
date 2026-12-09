@@ -22,7 +22,7 @@ from omop_agent.etl.compiler import (
     step_label,
     target_tables,
 )
-from omop_agent.etl.runner import _analyzed_after, _run_step, _server_hint, run_etl
+from omop_agent.etl.runner import _analyzed_after, _run_step, server_hint, run_etl
 from omop_agent.report.inspection import _link_stats
 from omop_agent.etl.session import session_sql
 from omop_agent.models import CustomSQL, ETLSpec, FieldMapping, JoinSpec, TableLoadResult, TableMapping
@@ -1804,11 +1804,50 @@ def test_server_limits_are_not_spec_errors():
     """Errors of the database server's limits get a hint naming the setting or resource; others none."""
     import psycopg
 
-    assert "disk space" in _server_hint(psycopg.errors.DiskFull("could not write to file"))
-    assert "memory" in _server_hint(psycopg.errors.OutOfMemory("out of memory"))
-    assert "lock_timeout" in _server_hint(psycopg.errors.LockNotAvailable("canceling statement due to lock timeout"))
-    assert "statement_timeout" in _server_hint(
+    assert "disk space" in server_hint(psycopg.errors.DiskFull("could not write to file"))
+    assert "memory" in server_hint(psycopg.errors.OutOfMemory("out of memory"))
+    assert "lock_timeout" in server_hint(psycopg.errors.LockNotAvailable("canceling statement due to lock timeout"))
+    assert "statement_timeout" in server_hint(
         psycopg.errors.QueryCanceled("canceling statement due to statement timeout"))
-    assert "administrator" in _server_hint(psycopg.errors.QueryCanceled("canceling statement due to user request"))
-    assert _server_hint(psycopg.errors.DivisionByZero("division by zero")) is None
-    assert _server_hint(psycopg.errors.UndefinedColumn("column x does not exist")) is None
+    assert "administrator" in server_hint(psycopg.errors.QueryCanceled("canceling statement due to user request"))
+    assert server_hint(psycopg.errors.DivisionByZero("division by zero")) is None
+    assert server_hint(psycopg.errors.UndefinedColumn("column x does not exist")) is None
+
+
+@pytest.mark.postgres
+def test_an_ordinary_step_error_keeps_short_errors_length(pg):
+    """Only a server-limit message is cut at 1000 characters; any other database error keeps what
+    short_error gives (up to 2000), so a long message keeps its end."""
+    step = CompiledStep("01_long", None, "derived", "SELECT ('x' || repeat('a', 1500))::date")
+    conn, _ = pg
+    res = _run_step(conn, step, None)
+    assert res.error and "invalid input syntax for type date" in res.error
+    assert 1000 < len(res.error) <= 2000, len(res.error)
+
+
+def test_an_error_raised_from_none_is_traced_alone():
+    """error_trace follows Python: `raise ... from None` hides the exception it was raised during."""
+    from omop_agent.db import error_trace
+
+    try:
+        try:
+            raise KeyError("hidden")
+        except KeyError:
+            raise ValueError("shown") from None
+    except ValueError as e:
+        trace = error_trace(e)
+    assert trace.count("Traceback (most recent call last):") == 1 and "hidden" not in trace, trace
+    assert "ValueError: shown" in trace
+
+
+@pytest.mark.postgres
+def test_a_server_error_message_keeps_the_sql_out():
+    """The message shown for a server limit (a lock wait here) gives the server's message and the
+    hint, not the statement excerpt (LINE/QUERY/CONTEXT) the error carries, which can hold the
+    literals of the SQL that was waiting."""
+    from omop_agent.etl.runner import server_error
+    from conftest import SQL_LITERAL, real_lock_wait
+
+    message = server_error(real_lock_wait())  # type: ignore[arg-type]
+    assert message and "lock timeout" in message and "lock_timeout" in message  # message and hint
+    assert SQL_LITERAL not in message and "LINE" not in message

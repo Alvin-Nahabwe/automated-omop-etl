@@ -11,7 +11,7 @@ import os
 import re
 from datetime import date
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
@@ -107,22 +107,113 @@ class VocabularyConfig(_Base):
     athena_dir: Path | None = Field(None, description="Unzipped Athena download (CONCEPT.csv, ...).")
 
 
+LOCAL_DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"  # llama.cpp's llama-server
+LOCAL_DEFAULT_MODEL = "gpt-oss-120b"
+LLM_PROVIDER_DEFAULTS: dict[str, dict[str, Any]] = {
+    "openai_compatible": {
+        "model": LOCAL_DEFAULT_MODEL,
+        "base_url": LOCAL_DEFAULT_BASE_URL,
+        "max_tokens": 16384,
+        "api_key_env": ["OMOP_AGENT_LLM_API_KEY"],
+    },
+}
+# Settings of the hosted-API provider that was removed (2026-12-09): a project that still names
+# them is told what to change instead of getting a generic "extra field" error.
+REMOVED_LLM_SETTINGS = ("effort", "use_fallbacks")
+
+
 class LLMConfig(_Base):
-    provider: Literal["anthropic", "replay", "none"] = "anthropic"
-    model: str = "claude-opus-5-5"
-    effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
-    max_tokens: int = 64000
-    use_fallbacks: bool = Field(True, description="Opt into server-side refusal fallbacks.")
+    provider: Literal["openai_compatible", "replay", "none"] = Field(
+        "openai_compatible",
+        description="openai_compatible: a self-hosted open-weight model behind an OpenAI-compatible "
+        "server (llama.cpp llama-server, Ollama, vLLM). replay: recorded answers. none: no model "
+        "(deterministic fallbacks only).",
+    )
+    model: str = Field(
+        "",
+        description="The served model's name. Default: gpt-oss-120b.",
+    )
+    reasoning_effort: Literal["low", "medium", "high"] | None = Field(
+        None,
+        description="openai_compatible: sent as reasoning_effort (gpt-oss and other reasoning models "
+        "read it). Unset: the server's default.",
+    )
+    temperature: float | None = Field(None, description="openai_compatible: sampling temperature (unset: the server's).")
+    max_tokens: int = Field(0, description="Longest answer. Default: 16384.")
     replay_dir: Path | None = Field(None, description="Recorded responses used when provider=replay.")
     record_dir: Path | None = Field(None, description="If set, every live response is saved here for replay.")
     max_agent_iterations: int = 25
     agent_max_tokens: int = Field(16000, description="max_tokens per turn of the repair agent (non-streaming).")
-    base_url: str | None = Field(None, description="Override the API endpoint (default: the SDK's).")
-    api_key_env: list[str] = Field(
-        default_factory=lambda: ["ANTHROPIC_API_KEY", "CLAUDE_API_KEY"],
-        description="Environment variables checked, in order, for the API key. If none is set the "
-        "SDK's own resolution applies (ANTHROPIC_AUTH_TOKEN, `ant auth login` profile).",
+    base_url: str | None = Field(
+        None,
+        description="The API endpoint. openai_compatible default: http://127.0.0.1:8080/v1 (llama-server); "
+        "Ollama serves http://127.0.0.1:11434/v1.",
     )
+    api_key_env: list[str] = Field(
+        default_factory=list,
+        description="Environment variables checked, in order, for the model server's API key. Default: "
+        "OMOP_AGENT_LLM_API_KEY (a local server usually needs none).",
+    )
+    timeout_seconds: float = Field(
+        3600, description="openai_compatible: how long one request may take (CPU inference is slow)."
+    )
+    http_retries: int = Field(
+        3,
+        ge=0,
+        le=10,
+        description="How many times one request is sent again after a short, transient failure. "
+        "openai_compatible: the connection was refused, or it dropped or the server answered 429, 502, "
+        "503 (e.g. 'Loading model') or 504 within 30 s of sending; waits 5, 10, 20 ... seconds in between "
+        "(or the server's Retry-After, at most 60), about 35 s in all by default. Never after 400, 401, "
+        "403, 500, a read timeout or a failure after 30 s of work. Once a call found the server "
+        "unreachable, later calls try once each until it answers.",
+    )
+    structured_retries: int = Field(
+        2,
+        description="openai_compatible: how many times an answer that does not validate is sent back "
+        "to the model with the validation errors before the call fails.",
+    )
+    structured_output: Literal["json_schema", "json_object", "prompt"] = Field(
+        "json_schema",
+        description="openai_compatible: how answers are held to their schema. json_schema: the server "
+        "constrains decoding to the schema (llama.cpp, Ollama, vLLM, SGLang). json_object: any JSON, "
+        "schema in the prompt. prompt: the schema in the prompt only.",
+    )
+    on_premises: bool | None = Field(
+        None,
+        description="openai_compatible: true if the model itself runs on infrastructure you control, so "
+        "prompts never leave it and no privacy review is required. Unset or false: the review applies, "
+        "whatever base_url points at (a local address can forward to a remote model).",
+    )
+    extra_body: dict[str, Any] = Field(
+        default_factory=dict,
+        description="openai_compatible: extra fields added to every request (e.g. chat_template_kwargs, top_k).",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _removed_provider(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            if data.get("provider") == "anthropic":
+                raise ValueError(
+                    "llm.provider 'anthropic' is no longer supported: omop-agent runs on a model you host. "
+                    "Set llm.provider: openai_compatible and llm.base_url to your model server "
+                    "(docs/local-llm.md), and remove llm.effort and llm.use_fallbacks if present."
+                )
+            for name in REMOVED_LLM_SETTINGS:
+                if name in data:
+                    raise ValueError(
+                        f"llm.{name} applied only to the removed anthropic provider: delete it "
+                        "(a reasoning model reads llm.reasoning_effort: low, medium or high)."
+                    )
+        return data
+
+    @model_validator(mode="after")
+    def _provider_defaults(self) -> "LLMConfig":
+        for name, value in LLM_PROVIDER_DEFAULTS.get(self.provider, {}).items():
+            if not getattr(self, name):
+                setattr(self, name, value)
+        return self
 
 
 class PrivacyConfig(_Base):
@@ -151,6 +242,22 @@ class MappingConfig(_Base):
     use_unchecked_in_etl: bool = Field(
         True, description="Load UNCHECKED (not yet human-reviewed) mappings into the ETL; they are flagged in the report."
     )
+    memory_path: Path | None = Field(
+        None,
+        description="SQLite file of the mappings people approved, shared by the projects on a server "
+        "(vocab/memory.py): reused for the same terms and shown to the model for similar ones. Unset: no memory.",
+    )
+    memory_auto_approve: bool = Field(
+        False,
+        description="Approve a concept reused from the mapping memory without a reviewer (default false: it is "
+        "UNCHECKED, loaded into the ETL while mapping.use_unchecked_in_etl is on, and flagged for review). "
+        "Reuse is only within the same source vocabulary.",
+    )
+
+    @field_validator("memory_path", mode="before")
+    @classmethod
+    def _empty_path(cls, v: object) -> object:
+        return None if isinstance(v, str) and not v.strip() else v
 
 
 class QualityConfig(_Base):
@@ -286,7 +393,12 @@ def _resolve(base: Path, p: Path | None) -> Path | None:
 
 def load_config(path: str | Path) -> ProjectConfig:
     path = Path(path).resolve()
-    raw = yaml.safe_load(path.read_text()) or {}
+    try:
+        raw = yaml.safe_load(path.read_text()) or {}
+    except yaml.YAMLError as e:  # its message quotes the line, which can hold the database password
+        mark = getattr(e, "problem_mark", None)
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
+        raise ValueError(f"{path.name} is not valid YAML ({type(e).__name__}{where})") from None
     cfg = ProjectConfig.model_validate(_expand_tree(raw))
     base = path.parent
     cfg.config_path = path
@@ -295,4 +407,5 @@ def load_config(path: str | Path) -> ProjectConfig:
     cfg.vocabulary.athena_dir = _resolve(base, cfg.vocabulary.athena_dir)
     cfg.llm.replay_dir = _resolve(base, cfg.llm.replay_dir)
     cfg.llm.record_dir = _resolve(base, cfg.llm.record_dir)
+    cfg.mapping.memory_path = _resolve(base, cfg.mapping.memory_path)
     return cfg

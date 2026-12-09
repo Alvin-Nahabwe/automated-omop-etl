@@ -105,3 +105,49 @@ def staged(pg, tmp_path, demo_data_dir):
     create_etl_tables(conn, schemas)
     conn.commit()
     yield conn, schemas, cfg
+
+
+SQL_LITERAL = "Nakato Sarah"  # a literal of the SQL that was stopped: must not reach a message
+
+
+def real_lock_wait() -> Exception:
+    """A LockNotAvailable raised by the test database, whose ``str()`` carries the statement
+    excerpt (LINE 1: ... 'Nakato Sarah' ...), as a real lock wait in a build does."""
+    import psycopg
+
+    schema = f"t{uuid.uuid4().hex[:8]}lock"
+    admin = connect(DB_URL, autocommit=True)  # type: ignore[arg-type]
+    execute(admin, f"CREATE SCHEMA {schema}; CREATE TABLE {schema}.t (name text)")
+    holder, waiter = connect(DB_URL), connect(DB_URL)  # type: ignore[arg-type]
+    try:
+        execute(holder, f"LOCK TABLE {schema}.t IN ACCESS EXCLUSIVE MODE")
+        execute(waiter, "SET lock_timeout = 200")
+        try:
+            execute(waiter, f"SELECT * FROM {schema}.t WHERE name = '{SQL_LITERAL}'")
+        except psycopg.errors.LockNotAvailable as e:
+            assert SQL_LITERAL in str(e), str(e)  # the raw error does carry the excerpt
+            return e
+        raise AssertionError("the lock wait did not time out")
+    finally:
+        for c in (holder, waiter):
+            c.rollback()
+            c.close()
+        execute(admin, f"DROP SCHEMA {schema} CASCADE")
+        admin.close()
+
+
+def real_sql_error() -> Exception:
+    """A database error that is not one of the server's limits (an undefined column), raised by the
+    test database, whose ``str()`` carries the statement excerpt with SQL_LITERAL."""
+    import psycopg
+
+    conn = connect(DB_URL)  # type: ignore[arg-type]
+    try:
+        execute(conn, f"SELECT '{SQL_LITERAL}' AS n, no_such_column FROM (SELECT 1 AS x) s")
+    except psycopg.Error as e:
+        assert SQL_LITERAL in str(e), str(e)
+        return e
+    finally:
+        conn.rollback()
+        conn.close()
+    raise AssertionError("the statement did not fail")

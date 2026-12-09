@@ -1,7 +1,7 @@
 """The review web app (FastAPI, server-rendered pages, no JavaScript needed).
 
 Screens: projects; a project's stages, review gates and runs; the ETL design with an approve
-button and a diff against the approved version; the code mappings, with Claude's reasoning,
+button and a diff against the approved version; the code mappings, with the model's reasoning,
 the candidates and a vocabulary search, and approve / flag / reject per term; run logs; the
 inspection report; the audit trail.
 
@@ -85,9 +85,10 @@ MAPPING_FILTERS = {
 PAGE_SIZE = 100
 SEARCH_MIN_SCORE = 0.1  # weaker lexical matches are noise in the reviewer's list
 NOTE_MAX = 1000
+FLASH_MAX = 1500  # characters of a refusal shown after a redirect (flash messages live in the session cookie)
 PASSWORD_MAX = 1024
 # Audit fields too large or too raw to show in the browser.
-AUDIT_HIDDEN = {"system", "prompt", "response", "transcript", "tool_calls", "sql"}
+AUDIT_HIDDEN = {"system", "prompt", "response", "transcript", "tool_calls", "sql", "traceback"}
 
 
 class LoginRequired(Exception):
@@ -398,7 +399,7 @@ def create_app(
     # ---- privacy review ----------------------------------------------------------------
     @app.get("/p/{pid}/privacy")
     def privacy_page(request: Request, pid: str):
-        from ..privacy_review import build_review, refresh, sends_to_llm
+        from ..privacy_review import build_review, declare_hint, not_needed_reason, refresh, sends_to_llm
 
         user = need(request)
         proj = configured(project_or_404(pid))
@@ -413,6 +414,8 @@ def create_app(
         return render(
             request, "privacy.html.j2", user=user, project=proj, tab="privacy", sends=sends, review=review,
             problem=problem, gate=gate_state(ws, "privacy"),
+            undeclared=declare_hint(proj.cfg) is not None,  # type: ignore[arg-type]
+            not_needed=None if sends else not_needed_reason(proj.cfg),  # type: ignore[arg-type]
         )
 
     @app.post("/p/{pid}/privacy/approve")
@@ -465,10 +468,28 @@ def create_app(
     def _approve_gate(request: Request, pid: str, stage: str, form: dict, back: str):
         user = need(request, "reviewer")
         proj = configured(project_or_404(pid))
+        expected, note = form.get("expected_digest", ""), form.get("note", "")[:NOTE_MAX]
         try:  # approve only what the reviewer saw
-            record_approval(
-                proj.ws, stage, user.name, form.get("note", "")[:NOTE_MAX], expected_digest=form.get("expected_digest", "")
-            )
+            if stage == "design" and proj.ws.spec_yaml.exists():  # and only a design without errors
+                from ..design.gate import approve_design
+
+                try:
+                    if JobStore(proj.ws).active() is not None:  # queued, not holding the run lock yet
+                        raise RunInProgress("a run of this project is in progress")
+                    check, approval = approve_design(proj.cfg, proj.ws, user.name, note, expected_digest=expected,  # type: ignore[arg-type]
+                                                     holder=f"design approval by {user.name}", connect_timeout=5)
+                except RunInProgress:
+                    flash(request, "error", "A pipeline run is in progress. The ETL design can be approved when it "
+                                            "has finished.")
+                    return redirect(back)
+                if approval is None:  # the message goes in the session cookie: kept well under its size limit
+                    text = check.message("edit etl_spec.yaml on the server, or start a run that redrafts it "
+                                         "(\"Redraft the ETL design\").")
+                    flash(request, "error", "The ETL design cannot be approved. " + (
+                        text if len(text) <= FLASH_MAX else text[:FLASH_MAX] + " … (more on the design page after a run)"))
+                    return redirect(back)
+            else:
+                record_approval(proj.ws, stage, user.name, note, expected_digest=expected)
         except ApprovalConflict:
             flash(request, "error", f"The {GATE_PHRASES[stage]} changed after you opened the page. Review it again.")
             return redirect(back)

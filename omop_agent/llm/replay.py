@@ -8,7 +8,7 @@ Recordings live at ``<replay_dir>/<stage>/<key>.json``::
 For agent recordings the tool calls are re-executed against the live tools, so their side
 effects (for example a repair to the ETL spec) really happen during the replay.
 
-Set ``llm.record_dir`` while running against Claude to capture recordings of a live run.
+Set ``llm.record_dir`` while running against the model to capture recordings of a live run.
 """
 
 from __future__ import annotations
@@ -85,7 +85,7 @@ class ReplayLLM(LLMClient):
             else:
                 try:
                     result = tool.invoke(call.get("input", {}))
-                except Exception as e:  # mirror AnthropicLLM: errors go back to the model as text
+                except Exception as e:  # as in a live run: errors go back to the model as text
                     result = f"ERROR: {type(e).__name__}: {e}"
             calls.append({"name": call["name"], "input": call.get("input", {}), "result": result})
         text = data.get("final_text", "")

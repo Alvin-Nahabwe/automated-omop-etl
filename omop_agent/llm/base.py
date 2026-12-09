@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import time
 from abc import ABC, abstractmethod
@@ -24,6 +25,12 @@ from typing import Any, Callable, TypeVar
 from pydantic import BaseModel
 
 from ..workspace import Workspace
+
+# httpx logs every request at INFO with the full URL, and llm.base_url can carry a user, password
+# or query token. The openai_compatible client sends through httpx, whose request lines stay off
+# whatever level the root logger is given. Our own retry and breaker lines (WARNING) name the
+# server without them.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -70,6 +77,12 @@ class LLMClient(ABC):
     @property
     def available(self) -> bool:
         return True
+
+    def answer_identity(self) -> dict[str, Any] | None:
+        """What, besides the request itself, decides this client's answers: provider, model, endpoint
+        and sampling settings (never a credential). None: answers are not kept for a resumed stage
+        (omop_agent/llm/resume.py), as for recorded answers and no model."""
+        return None
 
     @abstractmethod
     def structured(self, *, stage: str, key: str, system: str, prompt: str, output: type[T]) -> T: ...
@@ -123,7 +136,9 @@ class LLMClient(ABC):
         }
         n = len(list(calls_dir.glob("*.json"))) + 1
         path = calls_dir / f"{n:04d}_{safe_key(stage)}_{safe_key(key)}.json"
-        path.write_text(json.dumps(record, indent=2, default=str, ensure_ascii=False))
+        # a lone surrogate (text that cannot be UTF-8) is written as its \uXXXX escape, which JSON
+        # reads back as the same string: the record never fails in place of the call's own error
+        path.write_text(json.dumps(record, indent=2, default=str, ensure_ascii=False), errors="backslashreplace")
         self.workspace.audit(
             "llm_call",
             stage=stage,
@@ -131,7 +146,7 @@ class LLMClient(ABC):
             provider=self.provider,
             model=self.model,
             kind=kind,
-            prompt_sha256=hashlib.sha256((system + "\n" + prompt).encode()).hexdigest(),
+            prompt_sha256=hashlib.sha256((system + "\n" + prompt).encode("utf-8", "surrogatepass")).hexdigest(),
             prompt_chars=len(system) + len(prompt),
             seconds=round(time.time() - started, 2),
             usage=usage or {},

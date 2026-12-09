@@ -382,7 +382,7 @@ def _relative(v: Any, root: Path) -> Any:
 
 def _timeline(stages: dict[str, dict[str, Any]], audit: list[dict[str, Any]], root: Path) -> dict[str, Any]:
     known = PIPELINE_STAGES + [s for s in STAGES if s not in PIPELINE_STAGES]
-    if "privacy" in stages:  # only projects that send data to Claude have this review step
+    if "privacy" in stages:  # only projects whose prompts leave your servers have this review step
         known.insert(known.index("profile") + 1, "privacy")
     extra = sorted((s for s in stages if s not in known), key=lambda s: str(stages[s].get("at", "")))
     rows = []
@@ -428,7 +428,7 @@ def _reviews(
     artifacts nobody approved, or that changed after approval (for example by automatic repairs),
     and unreviewed mappings that were loaded."""
     from ..approvals import GATES, gate_state
-    from ..privacy_review import refresh, sends_to_llm
+    from ..privacy_review import not_needed_reason, refresh, sends_to_llm
 
     sends = sends_to_llm(cfg)
     if sends:
@@ -442,7 +442,7 @@ def _reviews(
     caveats: list[str] = []
     for stage, label in GATES.items():
         if stage == "privacy" and not sends:
-            rows.append({"gate": label, "state": "not needed", "by": "", "at": "", "note": "no data is sent to Claude",
+            rows.append({"gate": label, "state": "not needed", "by": "", "at": "", "note": not_needed_reason(cfg),
                          "last_pass": ""})
             continue
         g = gate_state(ws, stage)
@@ -458,7 +458,7 @@ def _reviews(
         if not g.ready or g.current:
             continue
         if stage == "privacy":
-            caveats.append("data was sent to Claude without an approved privacy review of the current profile")
+            caveats.append("data was sent to the model without an approved privacy review of the current profile")
         elif stage == "design":
             why = f": {len(applied)} automatic repair(s) changed it after review" if g.approval and applied else ""
             caveats.append(f"the ETL design this CDM was built from is {g.label}{why}")
@@ -1026,11 +1026,11 @@ def _llm_section(cfg: ProjectConfig, ws: Workspace, audit: list[dict[str, Any]])
     stages: dict[str, dict[str, Any]] = {}
     errors = []
     models: list[str] = []
+    # The model server reports OpenAI's names; audits written by the removed hosted provider
+    # used input_tokens and output_tokens, and still count.
     fields = [
-        ("input_tokens", "input_tokens"),
-        ("output_tokens", "output_tokens"),
-        ("cache_read", "cache_read_input_tokens"),
-        ("cache_write", "cache_creation_input_tokens"),
+        ("input_tokens", ("prompt_tokens", "input_tokens")),
+        ("output_tokens", ("completion_tokens", "output_tokens")),
     ]
     for e in audit:
         if e.get("event") != "llm_call":
@@ -1041,8 +1041,8 @@ def _llm_section(cfg: ProjectConfig, ws: Workspace, audit: list[dict[str, Any]])
         )
         usage = e.get("usage") if isinstance(e.get("usage"), dict) else {}
         row["calls"] += 1
-        for f, src in fields:
-            row[f] += _int(usage.get(src)) or 0
+        for f, names in fields:
+            row[f] += next((n for n in (_int(usage.get(k)) for k in names) if n is not None), 0)
         try:
             row["seconds"] += float(e.get("seconds") or 0)
         except (TypeError, ValueError):

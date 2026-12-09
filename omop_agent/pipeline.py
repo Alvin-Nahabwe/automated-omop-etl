@@ -15,15 +15,16 @@ re-run on its own (``omop-agent <stage>``) after a human edits an artifact.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Any, Callable
 
 import psycopg
 
 from .cdm.ddl import create_cdm_tables, create_etl_tables
 from .config import ProjectConfig
-from .db import Schemas, connect
+from .db import Schemas, connect, short_error
 from .fsutil import atomic_write_text
 from .llm import LLMClient, make_llm
 from .models import DQReport, ETLRunResult, ETLSpec, MappingDecision, SourceAnnotations, SourceProfile, TableLoadResult
@@ -66,6 +67,9 @@ class Pipeline:
     llm: LLMClient = field(init=False)
     _conn: psycopg.Connection | None = field(default=None, init=False)
     _privacy_checked: bool = field(default=False, init=False)
+    # the digest of the spec the design gate checked, while it asks its approver: an approver that
+    # records an approval records it of that spec only (cli.py, the terminal prompt)
+    checked_design_digest: str | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         self.ws = Workspace(self.cfg.workdir)
@@ -91,7 +95,7 @@ class Pipeline:
         outcome = "stopped" if not ok else {"skip": "skipped", "stage": "not_checked"}.get(mode, "approved")
         self.ws.audit("review_gate", stage=stage, outcome=outcome, mode=mode, artifacts=paths)
         if outcome == "skipped" and stage == "privacy":
-            self.log("  ! privacy review skipped (--yes): data goes to Claude without a recorded review")
+            self.log("  ! privacy review skipped (--yes): data goes to the model without a recorded review")
         if not ok:
             self.ws.mark(stage, "awaiting_review")
             if mode == "recorded":
@@ -105,23 +109,41 @@ class Pipeline:
             raise PipelineStopped(f"Stopped for review at '{stage}'. Edit {', '.join(paths)} and re-run.", stage)
 
     def _privacy_gate(self) -> None:
-        """Before any step that sends source data to Claude: the privacy review must be approved."""
-        from .privacy_review import REVIEW_MD, refresh, sends_to_llm
+        """Before any step that sends source data to the model: the privacy review must be approved."""
+        from .privacy_review import (
+            REVIEW_MD, declare_hint, destination, not_needed_reason, on_premises_warnings, refresh, sends_to_llm,
+        )
 
         if self._privacy_checked:
             return
+        if self.cfg.llm.provider not in ("replay", "none") and not self.ws.profile_json.exists():
+            # also when the review is not needed: the profile finds the columns that identify
+            # people, which the repair agent's tools keep from any model (quality/repair.py)
+            raise RuntimeError(
+                "Profile the source first (`omop-agent profile`): it finds the columns that identify "
+                "people, which are kept from the model wherever it runs."
+            )
+        for warning in on_premises_warnings(self.cfg):
+            self.log(f"  ! {warning}")
         if not sends_to_llm(self.cfg):
+            # what lifted the gate, kept with the run: an operator's declaration is not a review
+            reason = not_needed_reason(self.cfg)
+            self.ws.audit("privacy_review_not_needed", reason=reason, destination=destination(self.cfg))
             if self.ws.stage_status("privacy") == "awaiting_review":
-                self.ws.mark("privacy", "done", note="nothing is sent to Claude")
+                self.ws.mark("privacy", "done", note=reason)
+            self._privacy_checked = True  # the config does not change within a run: decided once
             return
+        hint = declare_hint(self.cfg)
+        if hint:
+            self.log(f"  {hint}")
         if not self.ws.profile_json.exists() or refresh(self.cfg, self.ws) is None:
             raise RuntimeError(
                 "Profile the source first (`omop-agent profile`): the privacy review is built from the "
-                "profile and must be approved before anything is sent to Claude."
+                "profile and must be approved before anything is sent to the model."
             )
         self._gate(
             "privacy",
-            "Check what will be sent to Claude: the withheld columns and the profile exactly as Claude will see it.",
+            "Check what will be sent to the model: the withheld columns and the profile exactly as the model will see it.",
             [str(self.ws.root / REVIEW_MD)],
         )
         if self.ws.stage_status("privacy") != "done":
@@ -130,17 +152,32 @@ class Pipeline:
 
     # A run that stops at a review gate is continued by a plain run, so what the operator asked
     # for (start over, redraft, map again) is kept here until the step has been done.
-    def _pending(self) -> dict[str, bool]:
+    def _pending_raw(self) -> dict[str, Any]:
         try:
             raw = json.loads(self.ws.pending_json.read_text()) if self.ws.pending_json.exists() else {}
         except ValueError:
             raw = {}
-        return {k: bool(v) for k, v in raw.items() if k in PENDING_STEPS and v}
+        return raw if isinstance(raw, dict) else {}
 
-    def _save_pending(self, flags: dict[str, bool]) -> None:
-        flags = {k: True for k, v in flags.items() if v}
-        if flags:
-            atomic_write_text(self.ws.pending_json, json.dumps(flags, indent=2) + "\n")
+    def _pending(self) -> dict[str, bool]:
+        return {k: bool(v) for k, v in self._pending_raw().items() if k in PENDING_STEPS and v}
+
+    def _spec_digest(self) -> str:
+        """sha256 of etl_spec.yaml as it is on disk, or "absent"."""
+        p = self.ws.spec_yaml
+        return hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else "absent"
+
+    def _save_pending(self, flags: dict[str, bool], spec: str | None = None) -> None:
+        """Save the steps still asked for. With a pending redesign, also the digest of the spec it was
+        asked over (``spec``, or the one already recorded), so a spec written or edited by hand
+        afterwards is recognised (``run_all``)."""
+        out: dict[str, Any] = {k: True for k, v in flags.items() if v}
+        if out.get("redesign"):
+            recorded = spec or self._pending_raw().get(REDESIGN_SPEC_KEY)
+            if isinstance(recorded, str):
+                out[REDESIGN_SPEC_KEY] = recorded
+        if out:
+            atomic_write_text(self.ws.pending_json, json.dumps(out, indent=2) + "\n")
         elif self.ws.pending_json.exists():
             self.ws.pending_json.unlink()
 
@@ -155,8 +192,11 @@ class Pipeline:
         try:
             result = fn()
         except Exception as e:
-            self.ws.mark(stage, "failed", error=str(e)[:500])
-            self.ws.audit("stage_failed", stage=stage, error=str(e)[:2000])
+            # a database error's str() carries the statement excerpt (LINE/QUERY/CONTEXT), with the
+            # literals of the SQL that failed; viewers see the stage state and the audit log
+            error = short_error(e)  # a database error without its statement excerpt (the SQL's literals)
+            self.ws.mark(stage, "failed", error=error[:500])
+            self.ws.audit("stage_failed", stage=stage, error=error[:2000])
             raise
         self.ws.mark(stage, "done")
         return result
@@ -164,7 +204,7 @@ class Pipeline:
     # ---- artifacts ---------------------------------------------------------------------
     def load_profile(self) -> SourceProfile:
         """The profile with the current privacy decisions applied (privacy.pii_columns /
-        not_pii_columns, and columns Claude labelled as identifiers or free text)."""
+        not_pii_columns, and columns the model labelled as identifiers or free text)."""
         from .privacy import apply_overrides
 
         profile = self.ws.load_json(self.ws.profile_json, SourceProfile)
@@ -243,17 +283,22 @@ class Pipeline:
     def design(self, redraft: bool = True) -> ETLSpec:
         """Draft the ETL spec, or (``redraft=False``) keep the existing, possibly hand-edited one.
 
-        Redrafting over an existing spec first backs it up as ``etl_spec.<n>.yaml``.
+        Redrafting over an existing spec first backs it up as ``etl_spec.<n>.yaml``. The draft is
+        recorded as asked for (``pending_run.json``) until it is saved, so a later ``run`` continues
+        one that failed rather than building the old spec. A draft that failed part-way kept the
+        model's answers (``work/llm_answers/design``) and the next draft resumes from them;
+        ``run_all`` discards them when a new draft is asked for.
         """
         from .design.designer import design_etl
-        from .design.render import render_spec_md
+        from .llm.resume import AnswerJournal
 
-        if not redraft and self.ws.spec_yaml.exists():
-            spec = self.load_spec()  # validates the (possibly hand-edited) YAML
-            self.ws.spec_md.write_text(render_spec_md(spec))
+        reused = not redraft and self.ws.spec_yaml.exists()
+        if reused:
             self.log(f"▶ design: using the existing {self.ws.spec_yaml.name} (pass --redesign to redraft)")
-            self.ws.audit("design_reused", tables=[m.target_table for m in spec.table_mappings])
         else:
+            # recorded over the spec as it is now, on every request: a later plain run continues
+            # this draft unless etl_spec.yaml changes after it (run_all)
+            self._save_pending({**self._pending(), "redesign": True}, spec=self._spec_digest())
             self._privacy_gate()
 
             def run() -> ETLSpec:
@@ -264,24 +309,87 @@ class Pipeline:
                     backup.write_text(self.ws.spec_yaml.read_text())
                     self.log(f"  previous spec saved as {backup.name}")
                     self.ws.audit("spec_backup", path=backup.name)
-                spec = design_etl(
-                    self.load_profile(), self.load_annotations(), self.cfg, self.llm, self.conn, self.schemas, self.ws
-                )
+                try:
+                    spec = design_etl(
+                        self.load_profile(), self.load_annotations(), self.cfg, self.llm, self.conn, self.schemas,
+                        self.ws,
+                    )
+                except Exception:
+                    kept = len(AnswerJournal(self.ws, "design"))
+                    if kept:
+                        self.log(
+                            f"  {kept} model answer(s) of this draft are kept in llm_answers/design: `omop-agent run` "
+                            "or `omop-agent design` resumes from them; `omop-agent run --redesign` starts the "
+                            "draft over"
+                        )
+                    raise
                 self.log(f"  designed {len(spec.table_mappings)} table mappings -> {self.ws.spec_yaml.name}")
                 return spec
 
-            spec = self._run_stage("design", run)  # type: ignore[assignment]
+            self._run_stage("design", run)
             self._done_pending("redesign")
-        self._gate(
-            "design",
-            "Review the ETL design (etl_spec.md). Edit etl_spec.yaml to change it.",
-            [str(self.ws.spec_md), str(self.ws.spec_yaml)],
-        )
+        spec = self._reviewed_design(reused)
         self.ws.mark("design", "done")
         return spec
 
-    def map_vocabulary(self, remap: bool = False) -> list[MappingDecision]:
-        """Evaluate the vocabulary and map source codes.
+    def _reviewed_design(self, reused: bool) -> ETLSpec:
+        """The design gate: check the spec, ask the approver, and check again if the spec changed
+        while the approver was asked (a hand edit during the terminal prompt), until what was
+        checked is what was approved. Raises SpecInvalid when the spec has errors or keeps changing."""
+        from .design.gate import current_digest
+
+        for _ in range(DESIGN_REVIEW_ROUNDS):
+            check = self._design_check()
+            if reused:
+                self.ws.audit("design_reused", tables=[m.target_table for m in check.spec.table_mappings])  # type: ignore[union-attr]
+                reused = False
+            self.checked_design_digest = check.digest
+            try:
+                self._gate(
+                    "design",
+                    "Review the ETL design (etl_spec.md). Edit etl_spec.yaml to change it.",
+                    [str(self.ws.spec_md), str(self.ws.spec_yaml)],
+                )
+            finally:
+                self.checked_design_digest = None
+            if current_digest(self.ws) == check.digest:
+                return check.spec  # type: ignore[return-value]
+            self.log(f"  {self.ws.spec_yaml.name} changed during the review: checking it again")
+            self.ws.audit("design_changed_during_review")
+        self.ws.mark("design", "failed", error=f"{self.ws.spec_yaml.name} changed during review; run again")
+        raise SpecInvalid(f"{self.ws.spec_yaml.name} changed during review; run again once it is no longer being edited.")
+
+    def _design_check(self):
+        """Check etl_spec.yaml as it is now (design.gate.check_design): a spec with validator
+        errors, or one that could not be checked, passes no approver. Raises SpecInvalid (the
+        design stage is left 'failed'); returns the DesignCheck otherwise."""
+        from .design.gate import check_design
+        from .design.render import render_spec_md
+
+        check = check_design(self.cfg, self.ws, self.schemas, lambda: self.conn)
+        atomic_write_text(self.ws.root / "design_issues.json",  # what the web app's design page lists
+                          json.dumps([i.model_dump(mode="json") for i in check.issues], indent=2, ensure_ascii=False) + "\n")
+        if check.spec is not None:
+            self.ws.spec_md.write_text(render_spec_md(check.spec))
+        for i in check.issues:
+            if i.severity != "error" and i not in check.blocking:
+                self.log(f"  spec warning: {i.message}")
+        if check.ok:
+            return check
+        message = check.message(
+            f"edit {self.ws.spec_yaml.name} in the project's work directory to fix what is listed below and run "
+            "again, or run again with --redesign to redraft it (in the web app: \"Redraft the ETL design\")."
+        )
+        # the stage state is shown on the project page and in the report (the shareable one too):
+        # the count and what to do, not the validator's text, which the design page lists
+        self.ws.mark("design", "failed", error=f"{len(check.blocking)} problem(s) in {self.ws.spec_yaml.name} "
+                                                 "(see the design page or design_issues.json); fix it or redraft it")
+        self.ws.audit("design_blocked", errors=[str(i) for i in check.blocking])
+        raise SpecInvalid(message)
+
+    def map_vocabulary(self, remap: bool = False, spec: ETLSpec | None = None) -> list[MappingDecision]:
+        """Evaluate the vocabulary and map source codes. ``spec`` is the spec the design gate
+        checked in this run (``run_all``); without it, the spec on disk is checked first.
 
         Decisions from an earlier run, including a reviewer's CSV edits, are kept for terms that
         are still present; only new terms are mapped. ``remap=True`` maps everything again.
@@ -295,12 +403,16 @@ class Pipeline:
             source_vocabulary_domains,
             write_source_to_concept_map,
         )
+        from .privacy_review import sends_to_llm
         from .vocab.review import export_review, import_review
 
         self._privacy_gate()
+        # the mapping reads source codes through the spec's SQL: a spec with errors (`omop-agent map`
+        # skips the design gate) stops here, and what is mapped is the spec that was checked
+        if spec is None:
+            spec = self._design_check().spec
 
         def run() -> list[MappingDecision]:
-            spec = self.load_spec()
             # the mapping's WHERE is read with the ETL helper functions (try_*): install this
             # version's, as the vocabulary load does (a project mapped again after an upgrade)
             create_etl_tables(self.conn, self.schemas, self.cfg.target.etl_role)
@@ -327,13 +439,16 @@ class Pipeline:
             new_terms = [t for t in terms if (t.source_vocabulary_id, t.source_code) not in prior]
             if kept:
                 self.log(f"  kept {len(kept)} earlier/reviewed decisions; mapping {len(new_terms)} new terms")
-            decisions = kept + (map_terms(self.conn, self.schemas, new_terms, self.llm, self.cfg, self.ws) if new_terms else [])
+            memory = self.mapping_memory()
+            decisions = kept + (map_terms(self.conn, self.schemas, new_terms, self.llm, self.cfg, self.ws, memory=memory,
+                                          memory_text=not sends_to_llm(self.cfg)) if new_terms else [])
             decisions.sort(key=lambda d: (d.source_vocabulary_id, -d.frequency, d.source_code))
             export_review(self.ws, decisions)
             n = write_source_to_concept_map(
                 self.conn, self.schemas, decisions, include_unchecked=self.cfg.mapping.use_unchecked_in_etl
             )
             self.conn.commit()
+            self.remember_mappings(decisions)
             for row in mapping_summary(decisions):
                 self.log(
                     f"  {row['source_vocabulary_id']}: {row['terms']} terms, {row['approved']} approved, "
@@ -367,6 +482,30 @@ class Pipeline:
         )
         self.conn.commit()
         self.ws.audit("mappings_reimported", rows=n)
+        self.remember_mappings(decisions)
+        return n
+
+    def mapping_memory(self):
+        """The shared mapping memory (``mapping.memory_path``), or None."""
+        from .vocab.memory import MappingMemory
+
+        path = self.cfg.mapping.memory_path
+        return MappingMemory(path) if path is not None else None
+
+    def remember_mappings(self, decisions: list[MappingDecision]) -> int | None:
+        """Replace this project's entries in the mapping memory with its human-approved decisions.
+        A memory that cannot be written is logged, never fatal."""
+        memory = self.mapping_memory()
+        if memory is None:
+            return None
+        project = str(self.ws.root)
+        try:
+            n = memory.record(project, self.cfg.name, decisions, self.cfg.privacy.min_cell_count)
+        except Exception as e:  # noqa: BLE001 - a shared file another process holds, a read-only disk, ...
+            self.log(f"  ! mapping memory {memory.path} not updated: {e}")
+            self.ws.audit("mapping_memory_failed", path=str(memory.path), error=str(e))
+            return None
+        self.ws.audit("mapping_memory_recorded", path=str(memory.path), mappings=n)
         return n
 
     def validated_spec(self) -> ETLSpec:
@@ -605,17 +744,45 @@ class Pipeline:
         """Run every stage. Existing artifacts are reused unless ``fresh`` is set: the staged
         source and profile, the annotations, the (possibly hand-edited) ETL spec unless
         ``redesign``, and earlier or reviewed mapping decisions unless ``remap``."""
+        from .privacy_review import destination
+
         self.ws.audit(
             "pipeline_start", project=self.cfg.name, llm=self.cfg.llm.provider, model=self.cfg.llm.model,
+            on_premises=self.cfg.llm.on_premises, destination=destination(self.cfg),
             fresh=fresh, redesign=redesign, remap=remap,
         )
         try:
             asked = {"profile": fresh, "annotate": fresh, "redesign": fresh or redesign, "remap": fresh or remap}
             earlier = self._pending()
+            if earlier.get("redesign") and not asked["redesign"]:
+                # The spec was written or edited since the redesign was asked for (e.g. by hand after
+                # a draft failed for want of a model): use it rather than redraft over it.
+                over = self._pending_raw().get(REDESIGN_SPEC_KEY)
+                if isinstance(over, str) and over != self._spec_digest():
+                    del earlier["redesign"]
+                    self.log(
+                        f"  {self.ws.spec_yaml.name} was written or changed since the redesign was asked for: "
+                        "using it (pass --redesign to redraft)"
+                    )
+                    self.ws.audit("redesign_dropped", reason="spec changed since the redesign was asked for")
             if earlier:
                 self.log(f"  continuing an earlier request: {', '.join(sorted(earlier))}")
             todo = {k: v or earlier.get(k, False) for k, v in asked.items()}
-            self._save_pending(todo)
+            # A new draft was asked for: answers kept from an unfinished earlier draft must not be
+            # reused, even if this run stops (e.g. at the privacy review) before the design stage. The
+            # request is saved first, so a run that cannot discard them is remembered and tries again.
+            todo["discard_answers"] = asked["redesign"] or earlier.get("discard_answers", False)
+            self._save_pending(todo, spec=self._spec_digest() if asked["redesign"] else None)
+            if todo["discard_answers"]:
+                from .llm.resume import AnswerJournal
+
+                journal = AnswerJournal(self.ws, "design")
+                if not journal.clear():
+                    raise RuntimeError(
+                        f"A new design was asked for, but the answers kept from an earlier draft in {journal.root} "
+                        "cannot be removed. Remove that folder and run again with --redesign."
+                    )
+                self._done_pending("discard_answers")
             if todo["profile"] or not self.ws.profile_json.exists():
                 self.stage_and_profile()
             else:
@@ -624,8 +791,8 @@ class Pipeline:
             if todo["annotate"] or not self.ws.annotations_json.exists():
                 self.annotate()
             self.load_vocabulary()
-            self.design(redraft=todo["redesign"] or not self.ws.spec_yaml.exists())
-            self.map_vocabulary(remap=todo["remap"])
+            spec = self.design(redraft=todo["redesign"] or not self.ws.spec_yaml.exists())
+            self.map_vocabulary(remap=todo["remap"], spec=spec)  # the spec the design gate checked
             report = self.build_check_repair()
             self.report()
             self.ws.audit("pipeline_end", passed=report.passed)
@@ -634,7 +801,11 @@ class Pipeline:
             self.close()
 
 
-PENDING_STEPS = ("profile", "annotate", "redesign", "remap")
+PENDING_STEPS = ("profile", "annotate", "redesign", "remap", "discard_answers")
+# How often the design gate checks a spec that changed while its approver was asked, before it stops.
+DESIGN_REVIEW_ROUNDS = 3
+# in pending_run.json beside a pending redesign: the digest of etl_spec.yaml (or "absent") when it was asked for
+REDESIGN_SPEC_KEY = "redesign_over_spec"
 
 SPEC_HEADER = "# ETL specification (restored by the repair loop). Edit and re-run `omop-agent build`."
 

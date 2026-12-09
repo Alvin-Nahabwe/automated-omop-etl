@@ -454,13 +454,13 @@ _{{ cdm_note|md }}_
 
 ## 11. LLM usage
 
-Configured: {{ project.llm|md }}. {{ llm.totals.calls }} call(s), {{ llm.totals.input_tokens|num }} input tokens (+{{ llm.totals.cache_read|num }} read from cache, {{ llm.totals.cache_write|num }} written to cache), {{ llm.totals.output_tokens|num }} output tokens, {{ llm.totals.errors }} error(s).
+Configured: {{ project.llm|md }}. {{ llm.totals.calls }} call(s), {{ llm.totals.input_tokens|num }} input tokens, {{ llm.totals.output_tokens|num }} output tokens, {{ llm.totals.errors }} error(s).
 {% if llm.stages %}
 
-| Stage | Calls | Input tokens | Cache read | Cache write | Output tokens | Errors | Time |
-|---|--:|--:|--:|--:|--:|--:|--:|
+| Stage | Calls | Input tokens | Output tokens | Errors | Time |
+|---|--:|--:|--:|--:|--:|
 {% for s in llm.stages %}
-| {{ s.stage|md }} | {{ s.calls }} | {{ s.input_tokens|num }} | {{ s.cache_read|num }} | {{ s.cache_write|num }} | {{ s.output_tokens|num }} | {{ s.errors }} | {{ s.seconds|secs }} |
+| {{ s.stage|md }} | {{ s.calls }} | {{ s.input_tokens|num }} | {{ s.output_tokens|num }} | {{ s.errors }} | {{ s.seconds|secs }} |
 {% endfor %}
 {% endif %}
 {% if llm.errors %}

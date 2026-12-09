@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import traceback
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Iterator, Sequence
@@ -171,6 +172,25 @@ def readonly_query(
         with conn.cursor() as cur:
             cur.execute(sql)  # type: ignore[arg-type]
             return list(cur.fetchmany(limit)) if cur.description else []
+
+
+def error_trace(e: BaseException) -> str:
+    """The traceback of ``e`` and the exceptions it was raised from or during, as Python prints it,
+    with each exception's line given by short_error: a database error's str() carries the statement
+    excerpt (LINE/QUERY/CONTEXT) with the SQL's literals, and a web run's output is read by every
+    signed-in account (web/worker.py). So each line is cut at 2000 characters, whatever the
+    exception, and notes are dropped. An ExceptionGroup is shown by its own line only, without its
+    sub-exceptions (nothing in omop_agent raises one)."""
+    chain: list[BaseException] = []
+    while e is not None and all(e is not x for x in chain):
+        chain.append(e)
+        e = e.__cause__ if e.__cause__ is not None else (None if e.__suppress_context__ else e.__context__)
+    blocks = [
+        "Traceback (most recent call last):\n" + "".join(traceback.format_tb(x.__traceback__))
+        + f"{type(x).__name__}: {short_error(x)}\n"
+        for x in reversed(chain)
+    ]
+    return "\nThe above exception led to the following one:\n\n".join(blocks)
 
 
 def short_error(e: BaseException) -> str:

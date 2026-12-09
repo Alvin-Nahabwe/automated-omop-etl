@@ -7,8 +7,10 @@
 #   docker compose run --rm app users add YOUR-NAME --role operator
 #
 # Then open http://127.0.0.1:8000 on the server (or through your HTTPS reverse proxy).
-# Full instructions: docs/deploy.md. Patient data never leaves this server; only aggregates
-# go to the Claude API, and only when a project's llm.provider is "anthropic".
+# Full instructions: docs/deploy.md. Patient data never leaves this server. The LLM runs here too
+# (the optional "llm" service, a llama.cpp server: docker compose --profile llm up -d). A project
+# declares that its model runs here with llm.on_premises: true in its omop_agent.yaml; until it
+# does, it stops for the privacy review (the address http://llm:8080/v1 is not taken as proof).
 name: omop-agent
 
 services:
@@ -51,7 +53,12 @@ services:
     user: "${OMOP_AGENT_UID:-10001}:${OMOP_AGENT_GID:-10001}"
     environment:
       OMOP_AGENT_DB_URL: postgresql://omop:${OMOP_DB_PASSWORD}@db:5432/omop
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      # Projects created with `init` use these for llm.base_url and llm.model.
+      OMOP_AGENT_LLM_URL: ${OMOP_AGENT_LLM_URL:-http://llm:8080/v1}
+      OMOP_AGENT_LLM_MODEL: ${LLM_MODEL_NAME:-gpt-oss-120b}
+      OMOP_AGENT_LLM_API_KEY: ${OMOP_AGENT_LLM_API_KEY:-}
+      # Projects created with `init` share this memory of reviewed mappings.
+      OMOP_AGENT_MAPPING_MEMORY: /srv/data/mapping_memory.sqlite
       ATHENA_DOWNLOAD_URL: ${ATHENA_DOWNLOAD_URL:-}
       OMOP_AGENT_WEB_SECRET: ${OMOP_AGENT_WEB_SECRET:-}
       OMOP_AGENT_SECURE_COOKIES: ${OMOP_AGENT_SECURE_COOKIES:-false}
@@ -67,6 +74,44 @@ services:
       - ./source:/srv/source:ro   # source CSV exports (read-only)
     ports:
       - "${OMOP_AGENT_BIND:-127.0.0.1}:${OMOP_AGENT_PORT:-8000}:8000"
+
+  # The self-hosted open-weight model (llama.cpp's llama-server, CPU). Off unless started with
+  #   docker compose --profile llm up -d
+  # Put the GGUF weights in models/ (see docs/local-llm.md). Reachable only from the app
+  # container (no port is published), at http://llm:8080/v1.
+  llm:
+    # Pinned by digest to llama.cpp release b13043, the release whose source build was checked
+    # with omop-agent (docs/local-llm.md), so every install runs the same server. To use another
+    # release or a mirror, set LLAMA_CPP_IMAGE in .env (docs/deploy.md, "Updating").
+    image: ${LLAMA_CPP_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-b13043@sha256:fd349ea1bebb5b2eb1e31987260d955261d6c9f2d72bf7768d7922e76f0dcb1a}
+    profiles: ["llm"]
+    restart: unless-stopped
+    volumes:
+      - ./models:/models:ro
+    environment:
+      # llama-server's extra prompt cache in RAM (MiB). Its default, 8192, comes on top of the
+      # model and can run the server out of memory; 0 turns it off (docs/local-llm.md).
+      LLAMA_ARG_CACHE_RAM: "${LLM_CACHE_RAM:-0}"
+    command:
+      - -m
+      - /models/${LLM_MODEL_FILE:-gpt-oss-120b-MXFP4.gguf}
+      - --alias
+      - ${LLM_MODEL_NAME:-gpt-oss-120b}
+      - --jinja
+      - -c
+      - "${LLM_CONTEXT:-32768}"
+      - -np
+      - "1"
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15m  # loading 60+ GB of weights from disk takes a while
+      retries: 5
 
 volumes:
   pgdata:

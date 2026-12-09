@@ -1,16 +1,18 @@
-"""The privacy review: what this project will send to Claude, for a person to approve first.
+"""The privacy review: what this project will send to the model, for a person to approve first.
 
 Identifier detection is heuristic, so before the first live call a reviewer checks the profile as
-Claude will see it and the columns that are withheld, and approves it (the ``privacy`` review
+the model will see it and the columns that are withheld, and approves it (the ``privacy`` review
 gate, in the web app or with ``omop-agent approve privacy``). The review is written to
 ``<workdir>/privacy_review.json`` (what the approval's digest covers) and ``privacy_review.md``.
 It is rebuilt from the current profile and privacy settings whenever it is shown or checked, so a
-re-staged source or a changed setting needs a fresh approval. Columns that Claude later labels as
+re-staged source or a changed setting needs a fresh approval. Columns that the model later labels as
 identifiers or free text are withheld from then on; they are listed, but they only remove data
 from what was approved, so they don't need a new approval (``also_withheld`` is left out of the
 digest).
 
-Projects that do not call Claude (``llm.provider`` ``none`` or ``replay``) need no privacy review.
+Every project that calls a model needs the review, unless its operator declared the model server
+on premises (``openai_compatible`` with ``llm.on_premises: true``). ``replay`` and ``none`` call no
+model and need none. Where the server's address points is not taken as evidence either way.
 """
 
 from __future__ import annotations
@@ -29,7 +31,7 @@ REVIEW_JSON = "privacy_review.json"
 REVIEW_MD = "privacy_review.md"
 
 LATER_SENDS = [
-    "The profile below (column statistics and frequent values), when Claude interprets the source, "
+    "The profile below (column statistics and frequent values), when the model interprets the source, "
     "drafts the ETL design and repairs it.",
     "Source codes and labels of the fields being mapped to concepts, each seen at least "
     "{k} times, with their counts and the units recorded with them.",
@@ -39,9 +41,88 @@ LATER_SENDS = [
 ]
 
 
+DECLARE_ON_PREMISES = (
+    "llm.on_premises is not set, so the privacy review applies. If the model itself runs on "
+    "infrastructure you control (not a tunnel, gateway or cloud model behind a local address), "
+    "set `on_premises: true` under `llm:` in omop_agent.yaml and no review is needed."
+)
+
+
 def sends_to_llm(cfg: ProjectConfig) -> bool:
-    """True when this project's settings send data to the Claude API."""
-    return cfg.llm.provider == "anthropic"
+    """True unless this project's prompts are known to stay on infrastructure you control.
+
+    Known means: no model is called (``replay``, ``none``), or the operator declared an
+    ``openai_compatible`` server on premises (``llm.on_premises: true``). The address of the model
+    server is not evidence: a local address can front a remote model (an SSH tunnel, a gateway, an
+    Ollama cloud model), so it only feeds the advisory :func:`on_premises_warnings`.
+    """
+    if cfg.llm.provider in ("replay", "none"):
+        return False
+    if cfg.llm.provider == "openai_compatible":
+        return cfg.llm.on_premises is not True
+    return True
+
+
+def declare_hint(cfg: ProjectConfig) -> str | None:
+    """How to declare the model server on premises, for a project that has not said either way."""
+    if cfg.llm.provider == "openai_compatible" and cfg.llm.on_premises is None:
+        return DECLARE_ON_PREMISES
+    return None
+
+
+def not_needed_reason(cfg: ProjectConfig) -> str:
+    """Why a project needs no privacy review (only meaningful when :func:`sends_to_llm` is False)."""
+    if cfg.llm.provider == "openai_compatible" and cfg.llm.on_premises is True:
+        return "declared on premises (llm.on_premises: true)"
+    return f"no model is called (llm.provider: {cfg.llm.provider})"
+
+
+def _host(base_url: str | None) -> str | None:
+    """The host of ``base_url``, or None if there is none or it cannot be read."""
+    from urllib.parse import urlparse
+
+    try:
+        return urlparse(base_url or "").hostname or None
+    except ValueError:  # a malformed address: the caller reports it; no gate depends on it
+        return None
+
+
+def destination(cfg: ProjectConfig) -> str | None:
+    """Where prompts go: scheme, host and port only (never a user, password, path or query, which
+    can carry credentials). None for a provider that calls no model."""
+    from .llm.openai_compatible import safe_url
+
+    llm = cfg.llm
+    if llm.provider != "openai_compatible":
+        return None
+    return safe_url(llm.base_url)
+
+
+def on_premises_warnings(cfg: ProjectConfig) -> list[str]:
+    """Reasons to doubt a declared ``llm.on_premises: true``. Advisory: they never change the gate.
+
+    They name the server's host only (never the full URL, which can carry a user and password)."""
+    llm = cfg.llm
+    if llm.on_premises is True and llm.provider != "openai_compatible":
+        return [f"llm.on_premises has no effect with llm.provider: {llm.provider} (it applies to "
+                "openai_compatible only); the privacy review is decided by the provider."]
+    if llm.provider != "openai_compatible" or llm.on_premises is not True:
+        return []
+    from .llm.openai_compatible import host_is_private
+
+    out = []
+    host = _host(llm.base_url)
+    if not host:
+        out.append("llm.on_premises is true, but no host could be read from llm.base_url: check where the model runs.")
+    elif not host_is_private(host):
+        out.append(f"llm.on_premises is true, but the model server's host ({host}) is a public address: "
+                   "check that it is your own server.")
+    model = (llm.model or "").lower()
+    if model.endswith((":cloud", "-cloud")):
+        # the name is not echoed: it is free text, and the log is printed with markup
+        out.append("llm.on_premises is true, but llm.model ends in ':cloud' or '-cloud': an Ollama cloud "
+                   "model runs in Ollama's cloud, not on the server at base_url.")
+    return out
 
 
 def review_path(ws: Workspace) -> Path:
@@ -49,7 +130,7 @@ def review_path(ws: Workspace) -> Path:
 
 
 def current_profile(cfg: ProjectConfig, ws: Workspace, with_labels: bool = True) -> SourceProfile | None:
-    """The profile with the current privacy settings (and, with ``with_labels``, Claude's
+    """The profile with the current privacy settings (and, with ``with_labels``, the model's
     identifier labels) applied."""
     if not ws.profile_json.exists():
         return None
@@ -82,6 +163,7 @@ def build_review(cfg: ProjectConfig, ws: Workspace) -> dict[str, Any] | None:
     return {
         "provider": cfg.llm.provider,
         "model": cfg.llm.model,
+        "destination": destination(cfg),
         "settings": {
             "min_cell_count": k,
             "send_values_to_llm": cfg.privacy.send_values_to_llm,
@@ -98,16 +180,19 @@ def build_review(cfg: ProjectConfig, ws: Workspace) -> dict[str, Any] | None:
 
 
 def digest_payload(review: dict[str, Any]) -> dict[str, Any]:
-    """The part of the review an approval covers (later labels only withhold more)."""
-    return {k: v for k, v in review.items() if k != "also_withheld"}
+    """The part of the review an approval covers. Later labels only withhold more; the destination
+    is shown to the reviewer but left out, so that adding it did not withdraw existing approvals
+    (a moved ``base_url`` is therefore not caught by the digest: docs/deferred.md)."""
+    return {k: v for k, v in review.items() if k not in ("also_withheld", "destination")}
 
 
 def render_md(review: dict[str, Any]) -> str:
     s = review["settings"]
     lines = [
-        "# Privacy review: what this project sends to Claude",
+        "# Privacy review: what this project sends to the language model",
         "",
-        f"Provider `{review['provider']}`, model `{review['model']}`. Values seen fewer than "
+        f"Provider `{review['provider']}`, model `{review['model']}`, sent to "
+        f"`{review.get('destination') or 'nowhere'}`. Values seen fewer than "
         f"{s['min_cell_count']} times are never sent; values are sent: {'yes' if s['send_values_to_llm'] else 'no'}.",
         "",
         "## What is sent, and when",
@@ -122,7 +207,7 @@ def render_md(review: dict[str, Any]) -> str:
         "",
         *(
             [
-                f"Also withheld from later prompts ({len(review['also_withheld'])}), because Claude labelled them "
+                f"Also withheld from later prompts ({len(review['also_withheld'])}), because the model labelled them "
                 "as identifiers or free text: " + ", ".join(f"{w['table']}.{w['column']}" for w in review["also_withheld"]),
                 "",
             ]
@@ -133,7 +218,7 @@ def render_md(review: dict[str, Any]) -> str:
         "`privacy.pii_columns`. To release a column flagged by mistake, add it to `privacy.not_pii_columns`; "
         "its values were never collected, so they are sent only after the source is profiled again.",
         "",
-        "## The profile exactly as Claude will see it",
+        "## The profile exactly as the model will see it",
         "",
         "```text",
         review["profile_text"].rstrip(),
@@ -147,7 +232,7 @@ def render_md(review: dict[str, Any]) -> str:
 
 def refresh(cfg: ProjectConfig, ws: Workspace) -> Path | None:
     """Write the review files from the current profile and settings. Returns the JSON path, or None
-    when there is no profile yet (or when the project does not send data to Claude)."""
+    when there is no profile yet (or when the project does not send data to the model)."""
     path = review_path(ws)
     review = build_review(cfg, ws) if sends_to_llm(cfg) else None
     if review is None:

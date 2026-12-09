@@ -3,21 +3,22 @@
 `omop-agent` automates the OHDSI ETL pipeline that data teams (for example at APHRC) run by
 hand with White Rabbit, Rabbit-in-a-Hat, Athena, Usagi, SQL/R, Achilles and the Data Quality
 Dashboard. The same stages remain, but each is either automated deterministically or drafted
-by Claude and checked by code. A human can review and edit every hand-off between stages.
+by an LLM (an open-weight model the site hosts itself) and checked by code. A human can review
+and edit every hand-off between stages.
 
 ```mermaid
 flowchart LR
     SRC[(Source data<br/>CSV / database)] --> STAGE[Stage to Postgres<br/><i>text copy</i>]
     STAGE --> PROF[Profile<br/><i>White Rabbit</i>]
-    PROF -->|privacy review| ANN[Interpret profile<br/><b>Claude</b>]
+    PROF -->|privacy review| ANN[Interpret profile<br/><b>LLM</b>]
     ATH[Athena download] --> VLOAD[Load vocabulary]
-    ANN --> DES[Design ETL<br/><i>Rabbit-in-a-Hat</i><br/><b>Claude</b> + validator]
+    ANN --> DES[Design ETL<br/><i>Rabbit-in-a-Hat</i><br/><b>LLM</b> + validator]
     VLOAD --> DES
     DES -->|human review| VEVAL[Evaluate vocabulary<br/>coverage]
-    VEVAL --> MAP[Map source codes<br/><i>Usagi</i><br/>lexical search + <b>Claude</b> rerank]
+    VEVAL --> MAP[Map source codes<br/><i>Usagi</i><br/>lexical search + <b>LLM</b> rerank]
     MAP -->|human review| BUILD[Compile + run SQL<br/><i>R / PostgreSQL</i>]
     BUILD --> DQ[Quality checks<br/><i>DQD rules, Achilles-lite</i>]
-    DQ -->|fail| REP[Repair agent<br/><b>Claude</b> + tools]
+    DQ -->|fail| REP[Repair agent<br/><b>LLM</b> + tools]
     REP --> BUILD
     DQ -->|after repairs| RDQD[Official DQD + Achilles<br/><i>R, optional</i>]
     RDQD -->|pass| CDM[(OMOP CDM)]
@@ -27,7 +28,7 @@ flowchart LR
 
 ## Design principles
 
-1. **Claude drafts, code verifies.** Every LLM output is a pydantic model validated on
+1. **The LLM drafts, code verifies.** Every LLM output is a pydantic model validated on
    arrival. Concept ids are checked against the loaded vocabulary, since the model can only
    choose among candidates or ids that exist. Generated SQL is `EXPLAIN`ed before it runs.
    Data-quality results come from SQL, never from the model.
@@ -37,13 +38,13 @@ flowchart LR
    e-mail, ID numbers, addresses, GPS, free text), are withheld by construction
    (`omop_agent/privacy.py`). Detection uses column-name rules (including common local ones
    such as `nupi`, `ccc_no` and the WHO verbal-autopsy name fields) and value patterns; a
-   column Claude labels as an identifier or free text is withheld from then on. Before the
-   first call a reviewer approves the profile exactly as Claude will see it (the privacy
+   column the LLM labels as an identifier or free text is withheld from then on. Before the
+   first call a reviewer approves the profile exactly as the LLM will see it (the privacy
    review, `privacy_review.py`). The repair agent can
    only count records through a tool that builds the query itself, withholds small groups and
    refuses identifiers. Database errors are redacted before they reach the model. Every prompt
    and tool result is stored verbatim in `work/llm_calls/` for audit.
-3. **Human in the loop at the right places.** What is sent to Claude, the ETL spec
+3. **Human in the loop at the right places.** What is sent to the LLM, the ETL spec
    (`etl_spec.yaml`) and the vocabulary mappings (`mappings/*.csv`, Usagi-like columns) are
    each reviewed before the pipeline moves on, unless `--yes` is passed. Spec and mappings are
    plain files; edits are picked up on the next step.
@@ -53,6 +54,20 @@ flowchart LR
 5. **Everything is audited.** `work/audit.jsonl` records stage transitions, LLM calls (with
    token usage), each review gate and its outcome, SQL errors and each repair made to the
    spec.
+6. **The model runs where the data is.** The only live provider is `openai_compatible`, a
+   model server the site runs (llama.cpp, Ollama, vLLM); `replay` and `none` run without a
+   model. The hosted Claude provider (`llm.provider: anthropic`, the `anthropic` SDK, the
+   `llm.effort` and `llm.use_fallbacks` settings and the `ANTHROPIC_API_KEY` variable) was
+   removed on 2026-12-09 at the owner's request: the product targets institutions that keep
+   health data on their own servers, and a second, hosted provider kept a second code path, a
+   second set of privacy rules and an outbound host in every install for a use the product no
+   longer supports. A configuration that still names it, or either of its settings, is
+   refused when it is loaded (`LLMConfig._removed_provider`, `omop_agent/config.py`) with a
+   message naming the change, instead of being quietly read as the default provider: a site
+   that relied on Claude must choose and declare its own server, and its project is then
+   gated like any self-hosted project (the privacy review until `llm.on_premises: true`). An
+   `openai_compatible` server may still be remote (a tunnel, a gateway, a hosted API with the
+   same interface), which is why the privacy gate stays and the declaration is the operator's.
 
 ## Stages and modules
 
@@ -63,7 +78,7 @@ flowchart LR
 | Privacy review | `privacy.py`, `privacy_review.py` | `privacy_review.json`, `privacy_review.md` |
 | Interpret | `profiling/annotate.py` | `annotations.json` |
 | Load vocabulary | `vocab/loader.py` | vocabulary tables |
-| Design | `design/designer.py`, `design/validate.py`, `design/render.py` | `etl_spec.yaml`, `etl_spec.md` |
+| Design | `design/designer.py`, `design/validate.py`, `design/render.py`, `llm/resume.py` | `etl_spec.yaml`, `etl_spec.md`; `llm_answers/design/` while unfinished |
 | Evaluate vocabulary | `vocab/evaluate.py` | `vocab_evaluation.json` |
 | Map codes | `vocab/mapper.py`, `vocab/review.py` | `mappings/*.csv`, `etl.source_to_concept_map` |
 | Build | `etl/compiler.py`, `etl/runner.py`, `etl/tolerant.py`, `etl/policies.py`, `etl/routing.py`, `etl/session.py`, `etl/functions.sql` | `sql/*.sql`, CDM tables, `etl_run.json` |
@@ -131,6 +146,67 @@ truncated to `n` characters. The `cdm_source` row is generated from `cdm_source`
 `cdm_version_concept_id` is looked up in the vocabulary (CDM vocabulary, code `CDM v5.4.0` or
 `CDM v5.4`), or 0 if that vocabulary isn't loaded. Placeholders `{cdm}`, `{vocab}`, `{src}`,
 `{etl}`, `{results}` in expressions and custom SQL resolve to the configured schemas.
+
+### Resuming a design that failed part-way
+
+Decision (2026-12-08). On a CPU-served open-weight model one design call takes 8-28 minutes and a
+design is about 16 calls; a live run lost 67 minutes of answers when the model server was killed
+(out of memory) during the fifth table, because the drafted tables lived only in memory and the
+rerun drafted the plan and every table again. Two mechanisms, both provider-neutral:
+
+* **Transport retries for short blips** (`llm.http_retries`, default 3). `OpenAICompatibleLLM._post`
+  sends the same request to the same endpoint again after a refused connection or a connect
+  timeout, or a connection that dropped or an HTTP 429/502/503/504 that came within 30 s
+  (`QUICK_FAILURE_SECONDS`) of sending, waiting 5, 10, 20 s or the server's `Retry-After` (at most
+  60 s). That is about 35 s in all: it covers network blips and a server that is briefly busy, not a
+  model restart (llama-server sends no `Retry-After` with "Loading model"); a restart ends the call
+  and the journal below resumes the stage. Not retried: 400 (context overflow), 401/403, 404, 500
+  (assumed to come from the request itself, not checked against each server's source; a crashed
+  server drops the connection instead), read timeouts, and a drop or gateway error after 30 s or
+  more (the server had started on the answer: the same request would do that work again and may
+  fail the same way, as an out-of-memory kill on a large table does). Worst case per call: about
+  `timeout_seconds` + `http_retries` × 90 s. Once a call found the server unreachable through all
+  its retries, later calls on the same client make one attempt each, with no wait, until the server
+  answers (`llm_server_down` in the audit), so the stages that carry on without the model (mapping
+  batches, annotation, repair) do not each wait out the backoff. Schema-validation
+  failures keep their own loop (`structured_retries`). The retry is in `_post`, so it also covers
+  the repair agent's turns and `omop-agent llm-check`. A server that stays unreachable through the
+  retries during a revision call stops the design (the rerun resumes) instead of saving the mapping
+  unrevised; only a replay with no recorded revision (`ReplayMissing`) still keeps the issue.
+* **An answer journal** (`omop_agent/llm/resume.py`). `design_etl` wraps its client in
+  `AnswerJournal(ws, "design")`: each validated answer is written, after the normal call returned
+  it, to `work/llm_answers/design/<sha256>.json` (folder 0700, files 0600, holding the answer and
+  the digest, not the prompt). The digest covers the provider's `answer_identity()` (provider,
+  configured model, endpoint, request settings; never a key), stage, key, system prompt, prompt and
+  output schema. For `openai_compatible` the identity also holds the model the server reports
+  serving (`GET {base_url}/models` `data[0].id`, and llama-server's `/props` `model_path`), asked
+  once per client through the same HTTP client as the completions: llama-server answers with the
+  model it loaded whatever the request names. If the server does not report it, the identity is
+  None and nothing is kept or reused for that call (asked again at the next call). So an answer is
+  reused only for a byte-identical request to the same served model in the same project. Not
+  covered: server settings outside the request (chat template, context size, sampling defaults when
+  `llm.temperature` is unset); after changing them, `--redesign`. A table's prompt lists the tables
+  drafted before it, so a resumed run reproduces the same prompts and continues where the failure
+  was. The journal is emptied when the design is saved, and when a run is asked for `--redesign`
+  or `--fresh`: at the start of that run, before any gate, after recording the request
+  (`discard_answers` in `pending_run.json`), so a run that cannot empty it stops and every later
+  run tries again before it could reuse anything. `omop-agent design` records a pending `redesign`
+  before drafting, with the digest of `etl_spec.yaml` (or "absent") as `redesign_over_spec`, so a
+  plain `run` after a failed `design` continues the draft; if the spec on disk no longer has that
+  digest (written or edited by hand since), `run` uses it, drops the request and logs
+  `redesign_dropped`. Each `omop-agent design` records the digest afresh, so asking again after
+  editing the spec keeps the request. The check is on the bytes, not on who wrote them: a spec the
+  repair loop rewrote or restored in the meantime (`quality/repair.py`, `Pipeline.build`) also
+  drops a pending redesign (Deferred register, row 18). The journal's folders must not be symbolic links (`clear` fails, `lookup` misses, `store` skips); a symbolic-link
+  entry is a miss. An unreadable or mismatched entry is a miss, logged as `llm_answer_unreadable`; a
+  reused answer is logged as `llm_answer_reused` and makes no `llm_calls/` record, since nothing
+  was sent. `replay` and `none` do not take part (`answer_identity()` is None), and `run_agent` is
+  passed through: the repair agent's tool calls change the project as they run.
+
+Not chosen: catching the error in `design_etl` and continuing with the tables that were drafted (a
+design missing a table is not what the reviewer should approve), and journalling every stage's
+calls (the mapper and repair agent have their own reuse rules: the mapping memory and earlier
+decisions).
 
 ### The order of the build steps
 
@@ -498,6 +574,44 @@ stands even for an expression that converts explicitly (`::timestamptz AT TIME Z
 which keeps the instant): such a column needs `etl.timezone`, and the design prompt says so. Offsets
 too rare to list count towards "several" only next to a listed one.
 
+## Mapping codes: the mapping memory
+
+The mapping stage (`vocab/mapper.py`) has no section of its own above; this records one decision
+in it. The mapping memory (`vocab/memory.py`) is used in two ways, with different trust:
+
+* **Reuse** (`MappingMemory.same(name, source_vocabulary_id)`, `_VocabMapper._reuse`): a term takes
+  the concept reviewers chose for the same normalised description, and only from remembered
+  entries of the **same source vocabulary**. The same words mean different things in different
+  source vocabularies (a code system's own meaning of "Potassium" or "1"), and a lookup that
+  ignored the vocabulary would carry an approval across them. The argument is required, so a
+  caller cannot leave it out. The reused mapping is **UNCHECKED** (method `memory`) unless
+  `mapping.memory_auto_approve` is true; the default was true before and is now false, because a
+  person approved the concept for a term in another project, not for this one. Its confidence
+  is the wording similarity of the term and the concept (as for `lexical`), 1.0 only when it is
+  auto-approved. UNCHECKED mappings are loaded into the ETL while `mapping.use_unchecked_in_etl`
+  is true, and the report flags them. A project's own remembered rows are treated like
+  any other: after `--remap` they come back UNCHECKED and are confirmed again (`docs/deferred.md`,
+  row 10).
+* **Retrieval** (`MappingMemory.similar`, `_VocabMapper._recall`): the concepts of similar
+  remembered terms join the candidates and the prompt's examples. This stays across source
+  vocabularies: it offers candidates the model weighs and a reviewer sees. A prompt line whose
+  remembered vocabulary differs from the term's ends with a fixed phrase, "(approved for another
+  source vocabulary)", and nothing else about that vocabulary or project. When the model picks a
+  concept that the memory brought in and that the term's own search does not support (its own
+  search score is below `LEXICAL_MIN_SCORE`, 0.85, or it is absent), the mapping is UNCHECKED with
+  a note unless `mapping.memory_auto_approve` is true. So by default a concept recalled from the
+  memory without strong lexical support of its own is never approved automatically, by reuse or
+  through the model. A recalled concept the term's own search scores at `LEXICAL_MIN_SCORE` or
+  more can still be approved by the model at `auto_approve_confidence`.
+* **The source vocabulary id is a label, not a code system.** It is the name the project's design
+  gave the field (for example `SRC_DRUG`), so reuse across projects needs identical labels
+  (`SRC_DRUG` and `SRC_MEDICATION` do not match), and two projects that use one label for
+  different code systems still match. `docs/deferred.md`, row 9.
+
+Consequences for existing sites are in the README, "Upgrading". Not changed here: which flags a
+remembered entry carries for the LLM boundary, the near-miss similarity score, and the order of
+the small-cell check against reuse (`docs/deferred.md`, row 2).
+
 ## Quality gate and repair loop
 
 The built-in checks re-implement the Data Quality Dashboard field- and table-level checks in
@@ -678,12 +792,66 @@ threshold, so both retrievals run, and the first one adds about a tenth to their
 
 The pipeline stops three times for people:
 
-* **privacy**: before the first call to Claude (only when `llm.provider` is `anthropic`). The
+* **privacy**: before the first call to a model not declared to run on your infrastructure
+  (`openai_compatible` without `llm.on_premises: true`). The
   reviewer sees the withheld columns and the profile text exactly as it will be sent. The
-  digest covers that text and the privacy and LLM settings, so a new source extract or a
-  changed setting needs a new approval;
+  digest covers that text, the privacy settings and the LLM provider and model, so a new source
+  extract or a change to one of those needs a new approval. The review also shows the destination
+  (scheme, host and port of `llm.base_url`, never its user, password, path or query), but the
+  digest leaves it out: changing `base_url` does not withdraw an approval (docs/deferred.md);
 * **design**: after the ETL design;
 * **vocab_map**: after code mapping.
+
+Before the design gate asks anyone, `design/gate.py:check_design` validates `etl_spec.yaml` as
+it is on disk (`validate_spec`, with the database), not from `design_issues.json`, which a hand
+edit leaves stale; the result is written back to `design_issues.json` for the web app's design
+page. A spec with a validator error does not pass, whoever the approver is (`--yes`, a recorded
+approval, the terminal): the design stage is marked `failed`, a `design_blocked` event is
+audited, and the run stops with `SpecInvalid`, saying to fix the YAML or redraft. After the
+approver answers, the gate compares the spec on disk with the one it checked; a spec that changed
+meanwhile is checked and put to the approver again (three rounds at most, then the run stops), and
+the terminal prompt records its approval of the checked spec only (`Pipeline.checked_design_digest`).
+The check fails closed: a spec that does not load, a database that cannot be reached, a lock it
+waited on for more than `LOCK_TIMEOUT_MS` (the check stops at the first such wait, with one "database
+is busy" issue), any exception from the validator (only its type is shown; the traceback goes to
+stderr and a `design_check_failed` audit event), and the validator's
+warnings that a check did not run (`validate.UNCHECKED_PREFIXES`: the EXPLAINs, the concept ids,
+the vocabularies) block too; other warnings do not. In a run, the mapping stage maps the spec the gate
+checked; `omop-agent map` on its own (which skips the gate) runs the same check first. The build
+still validates the spec again with its own rule (`Pipeline.validated_spec`, `docs/deferred.md` row 12). `omop-agent approve
+design` and the web app's approve button go through `gate.approve_design`: both refuse while a web
+job of the project is queued or running (`JobStore.active()`, checked by the callers so that
+`design` does not import `web`), and `approve_design` refuses while another run holds the run lock; it holds the run lock while it checks and records the approval
+of the spec it checked (its digest), so neither records an approval of a spec with errors, nor
+runs the check beside a build (whose locks it could otherwise make the build wait on, or deadlock
+with). Decided after a live run whose design had an EXPLAIN error, passed `run --yes`, and failed
+in the mapping stage with a traceback; the build already refused such a spec, so the gate is
+where the run now stops instead. The approval digest is unchanged, so earlier approvals stay
+valid.
+
+**Decision: "on premises" is declared, not inferred.** `sends_to_llm` (`privacy_review.py`) is
+false only for `replay`, `none`, and `openai_compatible` with `llm.on_premises: true`. It
+decides two things: whether the privacy gate applies, and whether the mapping memory's
+remembered source text goes into prompts. An earlier version also treated an unset
+`on_premises` as true for loopback, private-network, link-local, `.local`/`.internal` and
+dotless addresses. That was wrong whenever a local address fronts a remote model: an SSH
+tunnel, a gateway or VPN, or an Ollama `:cloud` model served through the local API. So the
+address now feeds only `on_premises_warnings`, which is advisory. It flags a declared server
+whose host is public or whose model name ends in `:cloud`/`-cloud`, and names the host only,
+never the URL with its credentials. Nor does a log line: httpx logs each request at INFO with the
+full URL, so `llm/base.py` sets the `httpx` logger (the `openai_compatible` client) to WARNING
+whatever the root logger's level; a person tracing requests sets them back after import. `init` writes the line commented out, so a new project
+gates until someone declares it. The demo does not declare it either: its data is synthetic and
+it runs with gates skipped, so the only effect is that it does not send other projects'
+remembered text. This is a behaviour change for existing sites (README, "Upgrading"). The
+review's digest is unchanged, so earlier approvals still count. A declaration is not a review,
+so it is recorded where reviews are:
+- a skipped gate writes a `privacy_review_not_needed` audit event with its reason and destination;
+- `pipeline_start` records `on_premises` and the destination;
+- the report, `status` and the web app give the declaration as the reason no review was needed.
+
+`map_terms` and `_VocabMapper` default to `memory_text=False`, so a caller that does not decide
+sends no remembered text.
 
 How a gate decides depends on how the pipeline is run:
 

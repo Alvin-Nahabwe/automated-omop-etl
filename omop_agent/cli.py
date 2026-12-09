@@ -10,6 +10,7 @@ from typing import Optional
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from .config import load_config
@@ -27,9 +28,11 @@ ConfigOpt = typer.Option(Path("omop_agent.yaml"), "--config", "-c", help="Projec
 @contextmanager
 def _exclusive(p):
     """Hold the project's run lock (shared with the web app) while a stage changes the workspace."""
-    from .runlock import RunInProgress, run_lock
+    import psycopg
 
+    from .etl.runner import server_error
     from .pipeline import PipelineStopped
+    from .runlock import RunInProgress, run_lock
 
     stack = ExitStack()
     try:
@@ -45,6 +48,10 @@ def _exclusive(p):
             console.print(f"[yellow]{e}[/]")
             p.close()
             raise typer.Exit(2)
+        except psycopg.errors.LockNotAvailable as e:  # a lock_timeout of the role or the server (design/validate.py)
+            console.print(f"[red]{escape(server_error(e))}[/]", highlight=False)
+            p.close()
+            raise typer.Exit(1)
 
 
 def _pipeline(config: Path, mode: str = "stage"):
@@ -55,12 +62,12 @@ def _pipeline(config: Path, mode: str = "stage"):
     * ``recorded`` (``run --recorded-approvals``): pass only with a recorded approval;
     * ``skip`` (``run --yes``, ``demo``): do not stop (and say so in the audit log and report);
     * ``stage`` (single stage commands): the design and mapping gates are not checked (the stage is
-      an explicit action and its output is reviewed afterwards), but data goes to Claude only after
+      an explicit action and its output is reviewed afterwards), but data goes to the model only after
       a recorded privacy review.
     """
     import getpass
 
-    from .approvals import GATE_PHRASES, GATES, gate_state, record_approval, recorded_approver
+    from .approvals import GATE_PHRASES, GATES, ApprovalConflict, gate_state, record_approval, recorded_approver
     from .pipeline import Pipeline, auto_approve
 
     cfg = load_config(config)
@@ -76,7 +83,13 @@ def _pipeline(config: Path, mode: str = "stage"):
         if not typer.confirm(f"Approve the {GATE_PHRASES.get(stage, stage)} and continue?", default=False):
             return False
         if stage in GATES:
-            record_approval(p.ws, stage, f"{getpass.getuser()} (terminal)")
+            try:  # the approval is of what was checked before the prompt (the design), not of an edit since
+                record_approval(p.ws, stage, f"{getpass.getuser()} (terminal)",
+                                expected_digest=p.checked_design_digest if stage == "design" else None)
+            except ApprovalConflict:
+                console.print(f"[yellow]The {GATE_PHRASES.get(stage, stage)} changed while you were reviewing it, so "
+                              "it was not approved. Run again to check it and review it as it is now.[/]")
+                return False
         return True
 
     def stage_command(stage: str, message: str, paths: list[str]) -> bool:
@@ -160,9 +173,18 @@ vocabulary:
   athena_dir: {q(athena_dir)}
 
 llm:
-  provider: anthropic          # anthropic | replay | none
-  model: claude-opus-5-5
-  effort: high
+  # A self-hosted open-weight model behind an OpenAI-compatible server (see docs/local-llm.md):
+  # llama.cpp's llama-server (default URL below), Ollama (http://127.0.0.1:11434/v1) or vLLM.
+  provider: openai_compatible  # openai_compatible | replay | none
+  base_url: ${{OMOP_AGENT_LLM_URL:-http://127.0.0.1:8080/v1}}
+  model: ${{OMOP_AGENT_LLM_MODEL:-gpt-oss-120b}}   # the name the server knows the model by
+  # Until this says true, a reviewer approves what is sent to the model (the privacy review), and
+  # other projects' remembered source text is kept out of prompts. Set it true only when the model
+  # itself runs on infrastructure you control: not when a local address forwards to a remote model
+  # (an SSH tunnel, a gateway or VPN, an Ollama ":cloud" model).
+  # on_premises: true
+  reasoning_effort: medium     # gpt-oss: low | medium (its default) | high
+  # timeout_seconds: 3600      # CPU inference is slow; one call may take minutes
   # record_dir: ./recordings   # save live answers for offline replay
 
 privacy:
@@ -173,6 +195,9 @@ privacy:
 mapping:
   auto_approve_confidence: 0.9
   use_unchecked_in_etl: true
+  # Mappings people approved, shared by the projects on this server: reused for the same terms
+  # and shown to the model for similar ones (docs/local-llm.md). Empty: no memory.
+  memory_path: ${{OMOP_AGENT_MAPPING_MEMORY:-~/.omop-agent/mapping_memory.sqlite}}
 
 quality:
   max_repair_iterations: 3
@@ -233,7 +258,7 @@ def run(
             console.print(f"[yellow]{e}[/]")
             raise typer.Exit(2)
         except SpecInvalid as e:
-            console.print(f"[red]{e}[/]")
+            console.print(f"[red]{escape(str(e))}[/]", highlight=False)
             raise typer.Exit(1)
         console.print(f"\n[bold {'green' if report.passed else 'red'}]{'PASSED' if report.passed else 'FAILED'}[/] -> {p.ws.report_html}")
         raise typer.Exit(0 if report.passed else 1)
@@ -296,10 +321,15 @@ def vocab_download(
 @app.command()
 def design(config: Path = ConfigOpt) -> None:
     """Draft the ETL specification (etl_spec.yaml / etl_spec.md)."""
+    from .pipeline import SpecInvalid
+
     p = _pipeline(config)
     with _exclusive(p):
         try:
             p.design()
+        except SpecInvalid as e:  # the draft is kept; it has errors to fix before it can be reviewed
+            console.print(f"[red]{escape(str(e))}[/]", highlight=False)
+            raise typer.Exit(1)
         finally:
             p.close()
 
@@ -310,10 +340,15 @@ def map_codes(
     remap: bool = typer.Option(False, help="Map every term again instead of keeping earlier/reviewed decisions."),
 ) -> None:
     """Evaluate the vocabulary and map source codes (mappings/*.csv)."""
+    from .pipeline import SpecInvalid
+
     p = _pipeline(config)
     with _exclusive(p):
         try:
             p.map_vocabulary(remap=remap)
+        except SpecInvalid as e:  # the spec has errors: nothing is mapped through it
+            console.print(f"[red]{escape(str(e))}[/]", highlight=False)
+            raise typer.Exit(1)
         finally:
             p.close()
 
@@ -328,6 +363,31 @@ def apply_mappings(config: Path = ConfigOpt) -> None:
             console.print(f"{n} mappings written")
         finally:
             p.close()
+
+
+@app.command("mapping-memory")
+def mapping_memory(config: Path = ConfigOpt) -> None:
+    """Record this project's reviewed mappings in the shared mapping memory and show its size.
+
+    Runs on its own whenever mappings are written (map, apply-mappings, run); use it after
+    reviewing in a spreadsheet, or to see what the memory holds."""
+    from .vocab.review import import_review
+
+    p = _pipeline(config)
+    try:
+        memory = p.mapping_memory()
+        if memory is None:
+            console.print("No mapping memory: set mapping.memory_path in the project config.")
+            raise typer.Exit(1)
+        if p.ws.decisions_json.exists():
+            n = p.remember_mappings(import_review(p.ws))
+            if n is not None:
+                console.print(f"recorded {n} reviewed mappings of this project")
+        st = memory.stats()
+        console.print(f"{memory.path}: {st['mappings']} mappings to {st['concepts']} concepts "
+                      f"from {st['projects']} project(s)")
+    finally:
+        p.close()
 
 
 @app.command()
@@ -347,7 +407,7 @@ def build(
             result = p.build()
             raise typer.Exit(0 if result.ok else 1)
         except SpecInvalid as e:
-            console.print(f"[red]{e}[/]")
+            console.print(f"[red]{escape(str(e))}[/]", highlight=False)
             raise typer.Exit(1)
         finally:
             p.close()
@@ -396,37 +456,49 @@ def status(config: Path = ConfigOpt) -> None:
     for stage, info in ws.state().get("stages", {}).items():
         table.add_row(stage, info.get("status", ""), info.get("at", ""))
     console.print(table)
-    from .privacy_review import refresh, sends_to_llm
+    from .privacy_review import not_needed_reason, refresh, sends_to_llm
 
     if sends_to_llm(cfg):
         refresh(cfg, ws)
     gates = Table("review gate", "state", "approved by", "at")
     for stage in GATES:
         if stage == "privacy" and not sends_to_llm(cfg):
-            gates.add_row(stage, "not needed (no data sent to Claude)", "", "")
+            gates.add_row(stage, f"not needed: {not_needed_reason(cfg)}", "", "")
             continue
         g = gate_state(ws, stage)
         a = g.approval
         gates.add_row(stage, g.label, a.by if a else "", a.at.isoformat(timespec="seconds") if a else "")
     console.print(gates)
+    _print_llm_location(cfg)
+
+
+def _print_llm_location(cfg) -> None:
+    """Whether the model server is declared on premises, and any reason to doubt that (advisory)."""
+    from .privacy_review import declare_hint, on_premises_warnings
+
+    for warning in on_premises_warnings(cfg):
+        console.print(f"! {warning}", style="yellow", highlight=False, markup=False)
+    hint = declare_hint(cfg)
+    if hint:
+        console.print(hint, highlight=False, markup=False)
 
 
 @app.command()
 def approve(
     stage: str = typer.Argument(
-        ..., help="privacy (what is sent to Claude), design (the ETL spec) or vocab_map (the code mappings)."
+        ..., help="privacy (what is sent to the model), design (the ETL spec) or vocab_map (the code mappings)."
     ),
     by: str = typer.Option(..., "--by", help="Reviewer's name, recorded with the approval."),
     note: str = typer.Option("", help="Optional comment kept with the approval."),
     config: Path = ConfigOpt,
 ) -> None:
-    """Record that a reviewer approved what will be sent to Claude, the ETL spec or the code mappings.
+    """Record that a reviewer approved what will be sent to the model, the ETL spec or the code mappings.
 
     Check the artifact first: work/privacy_review.md, work/etl_spec.md, or work/mappings/*.csv.
     `omop-agent run --recorded-approvals` (and runs started from the web app) continue past a
     review gate only while what was approved is unchanged."""
-    from .approvals import GATES, record_approval
-    from .privacy_review import REVIEW_MD, refresh, sends_to_llm
+    from .approvals import GATES, ApprovalConflict, record_approval
+    from .privacy_review import REVIEW_MD, not_needed_reason, refresh, sends_to_llm
     from .workspace import Workspace
 
     stage = {"mappings": "vocab_map", "spec": "design"}.get(stage, stage)
@@ -436,12 +508,32 @@ def approve(
     ws = Workspace(cfg.workdir)
     if stage == "privacy":
         if not sends_to_llm(cfg):
-            console.print(f"Not needed: this project does not send data to Claude (llm.provider: {cfg.llm.provider}).")
+            console.print(f"Not needed: {not_needed_reason(cfg)}.", highlight=False, markup=False)
             return
         if refresh(cfg, ws) is not None:
             console.print(f"Approving {ws.root / REVIEW_MD} as it is now (rebuilt from the current profile and settings).")
     try:
-        a = record_approval(ws, stage, by, note)
+        if stage == "design" and ws.spec_yaml.exists():  # a design with errors passes no review
+            from .design.gate import approve_design
+            from .runlock import RunInProgress
+            from .web.jobs import JobStore
+
+            try:
+                if JobStore(ws).active() is not None:  # a web run queued, not holding the run lock yet
+                    raise RunInProgress("a run of this project is in progress")
+                check, a = approve_design(cfg, ws, by, note, holder=f"command line approval, pid {os.getpid()}")
+            except RunInProgress as e:
+                console.print(f"[red]Not approved: {escape(str(e))}. Approve it when the run has finished.[/]")
+                raise typer.Exit(3)
+            if a is None:
+                fix = f"edit {ws.spec_yaml} and approve it again, or redraft it with `omop-agent run --redesign`."
+                console.print(f"[red]{escape(check.message(fix))}[/]", highlight=False)
+                raise typer.Exit(1)
+        else:
+            a = record_approval(ws, stage, by, note)
+    except ApprovalConflict:
+        console.print(f"[red]{ws.spec_yaml} changed while it was being checked. Approve it again.[/]")
+        raise typer.Exit(1)
     except FileNotFoundError as e:
         console.print(f"[red]{e}[/]")
         raise typer.Exit(1)
@@ -452,7 +544,9 @@ def approve(
 def demo(
     directory: Path = typer.Argument(Path("omop-demo"), help="Where to create the demo project."),
     db_url: str = typer.Option(..., "--db-url", envvar="OMOP_AGENT_DB_URL", help="PostgreSQL URL (schemas demo_* are created)."),
-    provider: str = typer.Option("replay", help="replay (offline, recorded answers) or anthropic (live Claude)."),
+    provider: str = typer.Option("replay", help="replay (offline, recorded answers) or openai_compatible (a local model server, see --llm-url)."),
+    llm_url: str = typer.Option("http://127.0.0.1:8080/v1", "--llm-url", help="openai_compatible: the model server's URL."),
+    llm_model: str = typer.Option("gpt-oss-120b", "--llm-model", help="openai_compatible: the served model's name."),
     people: int = typer.Option(1500, help="Synthetic population size."),
     schema_prefix: str = typer.Option("demo", help="Schemas are named <prefix>_cdm, <prefix>_vocab, ..."),
     run_pipeline: bool = typer.Option(True, "--run/--no-run", help="Run the pipeline after creating the project."),
@@ -460,12 +554,21 @@ def demo(
     """Create and run a demo on synthetic HDSS + clinic data with a synthetic vocabulary."""
     from .demo import create_demo_project
 
-    cfg_path = create_demo_project(directory, db_url, provider=provider, n_people=people, schema_prefix=schema_prefix)
+    cfg_path = create_demo_project(
+        directory, db_url, provider=provider, n_people=people, schema_prefix=schema_prefix,
+        llm_url=llm_url, llm_model=llm_model,
+    )
     console.print(f"Demo project written to {directory} (config {cfg_path})")
     if run_pipeline:
+        from .pipeline import SpecInvalid
+
         p = _pipeline(cfg_path, "skip")
         with _exclusive(p):
-            report = p.run_all(fresh=True)
+            try:
+                report = p.run_all(fresh=True)
+            except SpecInvalid as e:  # a live model's design with errors stops at the design gate
+                console.print(f"[red]{escape(str(e))}[/]", highlight=False)
+                raise typer.Exit(1)
         console.print(f"\n[bold {'green' if report.passed else 'red'}]{'PASSED' if report.passed else 'FAILED'}[/] -> {p.ws.report_html}")
         raise typer.Exit(0 if report.passed else 1)
 
@@ -597,6 +700,30 @@ def users_disable(name: str, data_dir: Path = DataDirOpt) -> None:
 def users_enable(name: str, data_dir: Path = DataDirOpt) -> None:
     """Re-enable a disabled account."""
     _user_change(_users(data_dir).set_active, name, True)
+
+
+@app.command("llm-check")
+def llm_check(
+    config: Path = ConfigOpt,
+    schemas: bool = typer.Option(True, "--schemas/--no-schemas", help="Check that the server accepts every answer schema."),
+) -> None:
+    """Check that the configured model answers as the pipeline needs (synthetic prompts, no project data)."""
+    from .llm import make_llm
+    from .llm.check import run_checks
+
+    cfg = load_config(config)
+    llm = make_llm(cfg.llm)
+    from .privacy_review import destination
+
+    where = f" at {destination(cfg)}" if cfg.llm.provider == "openai_compatible" else ""
+    console.print(f"Checking {cfg.llm.provider} / {llm.model}{where} (CPU models can take minutes per answer) ...")
+    _print_llm_location(cfg)
+    report = run_checks(llm, schemas=schemas)
+    table = Table("check", "result", "seconds", "detail")
+    for c in report.checks:
+        table.add_row(c.name, "[green]ok[/]" if c.ok else "[red]failed[/]", f"{c.seconds:.1f}", c.detail)
+    console.print(table)
+    raise typer.Exit(0 if report.ok else 1)
 
 
 @app.command("show-spec")

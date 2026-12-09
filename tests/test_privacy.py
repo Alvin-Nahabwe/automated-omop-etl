@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 
 import pytest
@@ -11,6 +12,7 @@ from omop_agent.config import PrivacyConfig, ProjectConfig
 from omop_agent.models import ColumnAnnotation, ColumnProfile, SourceAnnotations, SourceProfile, TableProfile, ValueFreq
 from omop_agent.pipeline import Pipeline, PipelineStopped
 from omop_agent.privacy import apply_overrides, detect_pii, llm_view
+from omop_agent.config import LLMConfig
 from omop_agent.privacy_review import REVIEW_MD, build_review, refresh, review_path
 from omop_agent.workspace import Workspace, utcnow
 
@@ -97,7 +99,7 @@ def _labels(origin="llm") -> SourceAnnotations:
     ])
 
 
-def test_overrides_and_claudes_labels_are_applied():
+def test_overrides_and_the_models_labels_are_applied():
     annotations = _labels()
     cfg = PrivacyConfig(not_pii_columns=["va.cd4_count"])
     profile = apply_overrides(_profile(), cfg, annotations)
@@ -114,7 +116,7 @@ def test_overrides_and_claudes_labels_are_applied():
     assert not cols["informant"].is_pii and not cols["story"].is_pii
 
 
-def test_label_origin_is_not_part_of_claudes_answer_schema():
+def test_label_origin_is_not_part_of_the_models_answer_schema():
     from omop_agent.profiling.annotate import heuristic_annotations, reconcile
 
     assert "origin" not in str(SourceAnnotations.model_json_schema())
@@ -133,7 +135,7 @@ def test_current_setting_suppresses_values_a_laxer_profile_kept():
     assert all(c.top_values == [] for c in view.tables[0].columns)
 
 
-def _project(tmp_path, provider="anthropic", **privacy) -> ProjectConfig:
+def _project(tmp_path, provider="openai_compatible", **privacy) -> ProjectConfig:
     llm = {"provider": provider, **({"replay_dir": str(tmp_path / "replay")} if provider == "replay" else {})}
     return ProjectConfig.model_validate({
         "name": "p", "workdir": str(tmp_path / "work"), "source": {"type": "csv", "path": str(tmp_path)},
@@ -168,13 +170,13 @@ def test_privacy_review_and_gate(tmp_path):
         Pipeline(cfg2, approver=recorded_approver(ws), log=lambda m: None)._privacy_gate()
 
 
-def test_claudes_later_labels_keep_the_approval(tmp_path):
+def test_the_models_later_labels_keep_the_approval(tmp_path):
     cfg = _project(tmp_path)
     ws = Workspace(cfg.workdir)
     ws.save_json(ws.profile_json, _profile())
     refresh(cfg, ws)
     record_approval(ws, "privacy", "rita")
-    ws.save_json(ws.annotations_json, _labels())  # Claude labels two more columns: they are withheld from now on
+    ws.save_json(ws.annotations_json, _labels())  # the model labels two more columns: they are withheld from now on
     refresh(cfg, ws)
     review = build_review(cfg, ws)
     assert [w["column"] for w in review["also_withheld"]] == ["informant", "story"]
@@ -191,13 +193,127 @@ def test_nothing_is_sent_without_a_profile(tmp_path):
         Pipeline(cfg, approver=recorded_approver(Workspace(cfg.workdir)), log=lambda m: None)._privacy_gate()
 
 
-def test_no_privacy_review_without_claude(tmp_path):
+def test_no_privacy_review_without_a_model(tmp_path):
     for provider in ("none", "replay"):
         cfg = _project(tmp_path, provider=provider)
         ws = Workspace(cfg.workdir)
         ws.save_json(ws.profile_json, _profile())
         assert refresh(cfg, ws) is None
         Pipeline(cfg, approver=recorded_approver(ws), log=lambda m: None)._privacy_gate()  # does not stop
+
+
+# Every class of address the old rule read as "the model runs here", and a public one: none of them
+# says where the model runs (an SSH tunnel to a rented GPU, a gateway, an Ollama cloud model).
+ADDRESSES = (
+    "http://127.0.0.1:8080/v1", "http://localhost:11434/v1", "http://[::1]:8080/v1",  # loopback
+    "http://10.20.0.5:8000/v1", "http://172.16.4.2/v1", "http://192.168.1.40/v1",  # RFC 1918
+    "http://169.254.10.1/v1",  # link-local
+    "http://llm:8080/v1",  # no dot (a Docker service)
+    "http://gpu.local/v1", "http://llm.internal/v1", "http://0.0.0.0:8080/v1",
+    "https://llm.example.org/v1",  # public
+    None,  # the provider's default URL
+)
+
+
+def _openai_cfg(tmp_path, **llm):
+    return _project(tmp_path, provider="openai_compatible").model_copy(
+        update={"llm": LLMConfig(provider="openai_compatible", **llm)}
+    )
+
+
+def test_privacy_review_applies_unless_on_premises_is_declared(tmp_path):
+    from omop_agent.privacy_review import sends_to_llm
+
+    for url in ADDRESSES:
+        kw = {"base_url": url} if url else {}
+        # unset or false: the address alone never skips the review
+        assert sends_to_llm(_openai_cfg(tmp_path, **kw)), url
+        assert sends_to_llm(_openai_cfg(tmp_path, on_premises=False, **kw)), url
+        # declared on premises by the operator: no review, wherever the address points
+        assert not sends_to_llm(_openai_cfg(tmp_path, on_premises=True, **kw)), url
+    for provider in ("replay", "none"):
+        assert not sends_to_llm(_project(tmp_path, provider=provider))
+    # a provider this code does not know (a config built without validation) is reviewed, whatever
+    # it declares: the review is lifted only for the cases above
+    unknown = _project(tmp_path).model_copy(
+        update={"llm": LLMConfig.model_construct(provider="future", on_premises=True)})
+    assert sends_to_llm(unknown)
+
+
+def test_privacy_gate_stops_until_on_premises_is_declared(tmp_path):
+    ws = Workspace(tmp_path / "work")
+    ws.save_json(ws.profile_json, _profile())
+    logged: list[str] = []
+    unset = _openai_cfg(tmp_path, base_url="http://127.0.0.1:8080/v1")
+    ws.mark("privacy", "awaiting_review")
+    with pytest.raises(PipelineStopped):
+        Pipeline(unset, approver=recorded_approver(ws), log=logged.append)._privacy_gate()
+    assert ws.stage_status("privacy") == "awaiting_review"  # never marked done without a review
+    assert any("on_premises: true" in m for m in logged), logged  # says how to declare it
+    assert refresh(unset, ws) == review_path(ws)
+
+    # declared: the review is not needed, as before
+    local = _openai_cfg(tmp_path, base_url="http://127.0.0.1:8080/v1", on_premises=True)
+    assert refresh(local, ws) is None
+    Pipeline(local, approver=recorded_approver(ws), log=lambda m: None)._privacy_gate()  # does not stop
+    assert ws.stage_status("privacy") == "done"
+
+
+@pytest.mark.parametrize("make, asks", [
+    (lambda p: _openai_cfg(p, base_url="https://llm.example.org/v1"), True),
+    (lambda p: _openai_cfg(p, base_url="http://127.0.0.1:8080/v1", on_premises=False), True),
+    (lambda p: _openai_cfg(p, base_url="http://127.0.0.1:8080/v1", on_premises=True), True),
+    (lambda p: _project(p, provider="replay"), False),
+    (lambda p: _project(p, provider="none"), False),
+], ids=["openai-unset", "openai-off-premises", "openai-on-premises", "replay", "none"])
+def test_every_model_provider_needs_a_profiled_source(tmp_path, make, asks):
+    """The on-premises declaration lifts the privacy review, not the profile: the columns that
+    identify people, which the repair agent's tools never show to any model, are found by it. A
+    model is called only after the source is profiled; with no model (none, replay) nothing is
+    asked."""
+    cfg = make(tmp_path)
+    pipeline = Pipeline(cfg, approver=recorded_approver(Workspace(cfg.workdir)), log=lambda m: None)
+    if asks:
+        with pytest.raises(RuntimeError, match="Profile the source first"):
+            pipeline._privacy_gate()
+    else:
+        pipeline._privacy_gate()
+
+
+def test_on_premises_warnings_advise_but_never_decide(tmp_path, monkeypatch):
+    from omop_agent.privacy_review import on_premises_warnings, sends_to_llm
+
+    secret = "s3cr3t-token-value"
+    monkeypatch.setenv("OMOP_AGENT_LLM_API_KEY", secret)
+    public = _openai_cfg(tmp_path, base_url=f"https://user:{secret}@llm.example.org/v1", on_premises=True)
+    warnings = on_premises_warnings(public)
+    assert warnings and "llm.example.org" in warnings[0]
+    assert not any(secret in w or "user:" in w for w in warnings)  # no credentials in the message
+    assert not sends_to_llm(public)  # advisory only: the operator's declaration stands
+    ws = Workspace(tmp_path / "work")
+    ws.save_json(ws.profile_json, _profile())  # the gate refuses any live model before the profile
+    logged: list[str] = []
+    p = Pipeline(public, approver=recorded_approver(Workspace(tmp_path / "w")), log=logged.append)
+    p._privacy_gate()
+    p._privacy_gate()  # every stage that calls the model passes the gate: the warning is said once per run
+    assert sum("public address" in m for m in logged) == 1, logged
+
+    for model in ("gpt-oss:120b-cloud", "qwen3-coder:480b-cloud", "deepseek-v3.1:cloud"):
+        cloud = _openai_cfg(tmp_path, base_url="http://127.0.0.1:11434/v1", model=model, on_premises=True)
+        assert any("cloud" in w for w in on_premises_warnings(cloud)), model
+
+    assert on_premises_warnings(_openai_cfg(tmp_path, base_url="http://127.0.0.1:8080/v1", on_premises=True)) == []
+    assert on_premises_warnings(_openai_cfg(tmp_path, base_url="http://llm:8080/v1", on_premises=True)) == []
+    # a malformed address does not raise: it is reported, and the gate never depended on it
+    assert on_premises_warnings(_openai_cfg(tmp_path, base_url="http://[::1/v1", on_premises=True))
+    # the pipeline log is printed with markup (cli._pipeline): an odd model name must not break the run
+    from rich.console import Console
+
+    odd = _openai_cfg(tmp_path, base_url="https://llm.example.org/v1", model="[/]x:cloud", on_premises=True)
+    Pipeline(odd, approver=recorded_approver(ws), log=lambda m: Console(file=io.StringIO()).print(m, highlight=False))._privacy_gate()
+    # not declared, or not this provider: the review applies, nothing to warn about
+    assert on_premises_warnings(_openai_cfg(tmp_path, base_url="https://llm.example.org/v1")) == []
+    assert on_premises_warnings(_project(tmp_path)) == []
 
 
 def test_stage_commands_need_a_recorded_privacy_review(tmp_path):
@@ -208,7 +324,7 @@ def test_stage_commands_need_a_recorded_privacy_review(tmp_path):
     cfg_path = tmp_path / "omop_agent.yaml"
     cfg_path.write_text(
         "name: p\nworkdir: ./work\nsource: {type: csv, path: .}\n"
-        "target: {url: 'postgresql://nobody@127.0.0.1:1/none'}\nllm: {provider: anthropic}\n"
+        "target: {url: 'postgresql://nobody@127.0.0.1:1/none'}\nllm: {provider: openai_compatible}\n"
     )
     ws = Workspace(tmp_path / "work")
     ws.save_json(ws.profile_json, _profile())
@@ -391,3 +507,78 @@ def test_sparse_identifier_columns_are_still_detected(pg, tmp_path):
         c = cols[name]
         assert (c.n_rows - c.n_null, c.is_pii, c.top_values) == (40, True, []), name
         assert reason in (c.pii_reason or ""), name
+
+
+def test_review_shows_where_the_data_goes_outside_the_digest(tmp_path):
+    """The reviewer sees the destination (scheme, host, port; never a user, password, path or query).
+    It is kept out of the approval's digest: moving base_url does not withdraw an approval."""
+    from omop_agent.privacy_review import digest_payload, render_md
+
+    ws = Workspace(tmp_path / "work")
+    ws.save_json(ws.profile_json, _profile())
+    cfg = _openai_cfg(tmp_path, base_url="https://user:pw-secret@gpu.example.com:8443/v1?key=q-secret")
+    review = build_review(cfg, ws)
+    assert review["destination"] == "https://gpu.example.com:8443"
+    md = render_md(review)
+    assert "https://gpu.example.com:8443" in md
+    assert not any(s in md for s in ("pw-secret", "q-secret", "user@", "/v1"))
+    assert "destination" not in digest_payload(review)
+
+    refresh(cfg, ws)
+    record_approval(ws, "privacy", "rita")
+    moved = _openai_cfg(tmp_path, base_url="http://llm:8080/v1")
+    refresh(moved, ws)
+    assert gate_state(ws, "privacy").current  # tracked separately (docs/deferred.md), not by the digest
+    assert "http://llm:8080" in (ws.root / REVIEW_MD).read_text()
+
+
+def test_a_declared_skip_is_recorded(tmp_path):
+    from omop_agent.report.inspection import _reviews
+
+    # port 1 on loopback refuses at once: no DNS lookup, no wait
+    declared = _openai_cfg(tmp_path, base_url="http://user:pw-secret@127.0.0.1:1/v1", on_premises=True,
+                           http_retries=0)  # the refusal is final at once: no backoff to wait out
+    ws = Workspace(declared.workdir)
+    ws.save_json(ws.profile_json, _profile())
+    Pipeline(declared, approver=recorded_approver(ws), log=lambda m: None)._privacy_gate()
+    [e] = [e for e in ws.read_audit() if e["event"] == "privacy_review_not_needed"]
+    assert "llm.on_premises: true" in e["reason"] and e["destination"] == "http://127.0.0.1:1"
+    import psycopg
+
+    with pytest.raises(psycopg.OperationalError):  # no database here: only the start is recorded
+        Pipeline(declared, log=lambda m: None).run_all()
+    [start] = [e for e in ws.read_audit() if e["event"] == "pipeline_start"]
+    assert start["on_premises"] is True and start["destination"] == "http://127.0.0.1:1"
+    # nothing the run wrote (the audit, including the model client's connection error, and the
+    # model-call records) carries the credentials in the URL
+    written = [ws.audit_log, *(ws.root / "llm_calls").glob("*")]
+    assert len(written) > 1 and any("cannot reach the model server" in p.read_text() for p in written)
+    assert not [p for p in written if "pw-secret" in p.read_text()]
+    [down] = [e for e in ws.read_audit() if e["event"] == "llm_server_down"]  # the breaker opened
+    assert down["destination"] == "http://127.0.0.1:1"
+    rows, _ = _reviews(declared, ws, ws.read_audit(), None, None)
+    [row] = [r for r in rows if r["state"] == "not needed"]
+    assert "llm.on_premises" in row["note"]
+    replay = _project(tmp_path, provider="replay")
+    rows, _ = _reviews(replay, Workspace(replay.workdir), [], None, None)
+    assert "llm.on_premises" not in [r for r in rows if r["state"] == "not needed"][0]["note"]
+
+
+def test_on_premises_has_no_effect_for_other_providers(tmp_path):
+    from omop_agent.privacy_review import on_premises_warnings, sends_to_llm
+
+    for provider in ("replay", "none"):
+        cfg = _project(tmp_path, provider=provider)
+        cfg = cfg.model_copy(update={"llm": cfg.llm.model_copy(update={"on_premises": True})})
+        [w] = on_premises_warnings(cfg)
+        assert "no effect" in w and provider in w
+        assert not sends_to_llm(cfg)
+
+
+def test_vocabulary_mapper_keeps_remembered_text_out_by_default():
+    import inspect
+
+    from omop_agent.vocab.mapper import _VocabMapper, map_terms
+
+    assert inspect.signature(map_terms).parameters["memory_text"].default is False
+    assert inspect.signature(_VocabMapper).parameters["memory_text"].default is False
