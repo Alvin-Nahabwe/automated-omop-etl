@@ -36,7 +36,9 @@ _DENIED_FUNCTIONS = re.compile(
     r"pg_rotate_logfile|pg_promote|pg_switch_wal|pg_create_\w+|pg_drop_\w+|pg_advisory\w*|txid_\w+|"
     r"current_setting|pg_file_\w+|pg_logdir_ls|copy|execute|do|"
     # these run SQL given to them as text, which no check here sees
-    r"ts_stat|ts_rewrite)\s*\(",
+    r"ts_stat|ts_rewrite|"
+    # state outside the row being loaded: sequences, large objects, index maintenance, the random seed
+    r"nextval|setval|currval|lastval|setseed|lo_\w+|loread|lowrite|brin_\w+|gin_clean_pending_list)\s*\(",
     re.I,
 )
 # The build's own helper functions in the ETL schema ({etl}.omop_count, omop_drop, ...): they keep

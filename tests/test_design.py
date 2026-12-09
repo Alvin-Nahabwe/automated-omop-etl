@@ -1363,3 +1363,31 @@ def test_a_column_named_like_a_catalog_relation_is_fine():
     from omop_agent.sqlguard import fragment_issues
 
     assert fragment_issues("s.pg_stats + s.ts_stat") == []
+
+
+@pytest.mark.parametrize("sql, name", [
+    ("nextval('etl.some_seq')", "nextval"),
+    ("setval('etl.some_seq', 1)", "setval"),
+    ("currval('etl.some_seq')", "currval"),
+    ("lastval()", "lastval"),
+    ("setseed(0.5)", "setseed"),
+    ("lo_unlink(16400)", "lo_unlink"),
+    ("lo_from_bytea(0, 'a')", "lo_from_bytea"),
+    ("lo_creat(-1)", "lo_creat"),
+    ("lowrite(0, 'a')", "lowrite"),
+    ("loread(0, 1)", "loread"),
+    ("brin_summarize_range('etl.code_map'::regclass, 0)", "brin_summarize_range"),
+    ("gin_clean_pending_list('etl.code_map'::regclass)", "gin_clean_pending_list"),
+])
+def test_spec_sql_cannot_call_functions_with_side_effects(sql, name):
+    """Sequences, large objects, index maintenance and the random seed are state outside the row
+    being loaded: spec SQL may not change or read them."""
+    from omop_agent.sqlguard import fragment_issues
+
+    assert any(f"{name}()" in x for x in fragment_issues(sql)), sql
+
+
+def test_columns_named_like_those_functions_are_fine():
+    from omop_agent.sqlguard import fragment_issues
+
+    assert fragment_issues("s.nextval + s.lo_size + s.lowrite") == []
