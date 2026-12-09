@@ -67,6 +67,7 @@ class Pipeline:
     llm: LLMClient = field(init=False)
     _conn: psycopg.Connection | None = field(default=None, init=False)
     _privacy_checked: bool = field(default=False, init=False)
+    _memory_warned: set[str] = field(default_factory=set, init=False)
     # the digest of the spec the design gate checked, while it asks its approver: an approver that
     # records an approval records it of that spec only (cli.py, the terminal prompt)
     checked_design_digest: str | None = field(default=None, init=False)
@@ -442,6 +443,7 @@ class Pipeline:
             memory = self.mapping_memory()
             decisions = kept + (map_terms(self.conn, self.schemas, new_terms, self.llm, self.cfg, self.ws, memory=memory,
                                           memory_text=not sends_to_llm(self.cfg)) if new_terms else [])
+            self._memory_warning(memory)
             decisions.sort(key=lambda d: (d.source_vocabulary_id, -d.frequency, d.source_code))
             export_review(self.ws, decisions)
             n = write_source_to_concept_map(
@@ -508,21 +510,32 @@ class Pipeline:
         if memory is None:
             return None
         project = str(self.ws.root)
+        # this project's descriptions may reach other projects' prompts only if its own values may
+        # reach a model, under a privacy review that is approved and unchanged since (or not needed)
+        values = self.cfg.privacy.send_values_to_llm and self.cfg.llm.provider != "none"
+        if values:
+            try:
+                values = self._privacy_holds()
+            except Exception as e:  # noqa: BLE001 - recorded as not allowed: a review not checked does not hold
+                values = False
+                self.log(f"  ! privacy review not checked ({e}): this project's descriptions are kept from other "
+                         "projects' prompts")
+                self.ws.audit("privacy_review_unchecked", error=str(e))
         try:
-            # this project's descriptions may reach other projects' prompts only if its own values may
-            # reach a model, under a privacy review that is approved and unchanged since (or not needed)
-            values = self.cfg.privacy.send_values_to_llm and self.cfg.llm.provider != "none" and self._privacy_holds()
             n = memory.record(project, self.cfg.name, decisions, self.cfg.privacy.min_cell_count, values_to_llm=values)
         except Exception as e:  # noqa: BLE001 - a shared file another process holds, a read-only disk, ...
             self.log(f"  ! mapping memory {memory.path} not updated: {e}")
             self.ws.audit("mapping_memory_failed", path=str(memory.path), error=str(e))
+            self._memory_warning(memory)
             return None
         self.ws.audit("mapping_memory_recorded", path=str(memory.path), mappings=n)
         self._memory_warning(memory)
         return n
 
     def _memory_warning(self, memory) -> None:
-        if memory is not None and memory.warning:
+        """Log and audit, once per run, that the memory file is open to other accounts."""
+        if memory is not None and memory.warning and memory.warning not in self._memory_warned:
+            self._memory_warned.add(memory.warning)
             self.log(f"  ! {memory.warning}")
             self.ws.audit("mapping_memory_open", path=str(memory.path), warning=memory.warning)
 

@@ -156,16 +156,17 @@ class LLMConfig(_Base):
     )
     allow_http_key: bool = Field(
         False,
-        description="openai_compatible: send the API key even though base_url is plain http to another "
-        "machine, where anyone on the network path can read it and the prompts. Off: with a key set, such "
+        description="openai_compatible: send the API key even though base_url is not https and not http to "
+        "this machine, where anyone on the network path can read it and the prompts. Off: with a key set, such "
         "a base_url is refused (use https, or a server on this machine). Credentials written in base_url "
         "(a user and password, or a query string) count as a key.",
     )
     ca_file: Path | None = Field(
         None,
         description="openai_compatible: a PEM file of the certificate authority that signed an https model "
-        "server's certificate, when the system's CAs do not know it (a server on the site's network). Relative "
-        "to the project.",
+        "server's certificate, when the authorities trusted by default (the certifi package's, not the "
+        "system's store) do not include it, as for a server on the site's network. Only that authority is "
+        "then trusted. Relative to the project.",
     )
     timeout_seconds: float = Field(
         3600, description="openai_compatible: how long one request may take (CPU inference is slow)."

@@ -404,10 +404,11 @@ test suite and the offline demo.
 **The model server's API key is sent only over https or to this machine.** With a key set
 (`OMOP_AGENT_LLM_API_KEY` or `llm.api_key_env`) and an `llm.base_url` that is plain `http://` to
 another machine, every model call now fails with a message saying so, and `omop-agent llm-check`
-reports it. A user, password or query string written in `llm.base_url` counts as a key, and so does
-any scheme other than `https` or `http` to this machine. Use an `https://` address (`llm.ca_file`
-names the certificate authority that signed a server's certificate when the system's CAs do not
-know it), or set `llm.allow_http_key: true` in the project's `omop_agent.yaml` if the network
+reports it. A user, password or query string written in `llm.base_url` counts as a key, and with a
+key any address other than `https`, or `http` to this machine, is refused. Use an `https://`
+address (`llm.ca_file` names the certificate authority that signed a server's certificate when the
+authorities omop-agent trusts by default, those of the `certifi` package rather than the system's
+store, do not include it; with `llm.ca_file` only that authority is trusted), or set `llm.allow_http_key: true` in the project's `omop_agent.yaml` if the network
 between the two machines is yours. The bundle's `llm` service (`http://llm:8080/v1`) is not
 affected while no key is set; with `OMOP_AGENT_LLM_API_KEY` set for it, each project needs
 `llm.allow_http_key: true`. Not run: an upgrade of an existing install.

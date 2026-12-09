@@ -409,6 +409,65 @@ def test_the_memory_marks_a_projects_text_as_allowed_only_while_its_privacy_revi
     assert recorded(off) == [0]  # the project keeps its values from the model
     assert recorded(cfg.model_copy(update={"mapping": remote.mapping})) == [1]  # replay: no review needed
 
+    # a review that cannot be checked withdraws the text, and the record still happens
+    import omop_agent.privacy_review as privacy_review
+
+    def unreadable(*a, **kw):
+        raise OSError(30, "Read-only file system")
+
+    refresh(remote, ws)
+    record_approval(ws, "privacy", "rita")
+    assert recorded(remote) == [1]
+    privacy_review.refresh, saved = unreadable, privacy_review.refresh
+    try:
+        assert recorded(remote) == [0]
+    finally:
+        privacy_review.refresh = saved
+
+
+@pytest.mark.postgres
+def test_a_memory_file_open_to_other_accounts_is_reported_in_the_run(demo_project, tmp_path, monkeypatch):
+    """A shared memory file that other accounts can read and this account cannot change is named in
+    the run's log and audit trail, whether the run only reads it (mapping) or fails to write it."""
+    import os
+
+    import omop_agent.vocab.mapper as mapper
+    from omop_agent.vocab.memory import MappingMemory
+
+    cfg = load_config(demo_project)
+    Pipeline(cfg, log=lambda m: None).run_all()
+    path = tmp_path / "memory.sqlite"
+    MappingMemory(path).record("/p/other", "other", [])
+    path.chmod(0o644)
+    real_open, real_chmod = os.open, os.chmod
+
+    def no_chmod(file, *a, **kw):
+        if str(file) == str(path):
+            raise PermissionError(1, "Operation not permitted")  # another account's file
+        return real_chmod(file, *a, **kw)
+
+    def no_write(file, flags, *a, **kw):
+        if str(file) == str(path) and flags & (os.O_RDWR | os.O_WRONLY):
+            raise PermissionError(13, "Permission denied")
+        return real_open(file, flags, *a, **kw)
+
+    def reading_map_terms(*args, memory, **kw):
+        memory.stats()  # mapping reads the memory
+        return []
+
+    monkeypatch.setattr(os, "chmod", no_chmod)
+    monkeypatch.setattr(os, "open", no_write)
+    monkeypatch.setattr(mapper, "map_terms", reading_map_terms)
+    shared = cfg.model_copy(update={"mapping": cfg.mapping.model_copy(update={"memory_path": path})})
+    for step in ("map", "record"):
+        logs: list[str] = []
+        p = Pipeline(shared, log=logs.append)
+        p.map_vocabulary(remap=True) if step == "map" else p.remember_mappings([])
+        p.close()
+        assert any("open to other accounts (mode 644)" in m for m in logs), (step, logs)
+        events = [e for e in p.ws.read_audit() if e["event"] == "mapping_memory_open"]
+        assert events, step
+
 
 @pytest.mark.postgres
 def test_start_over_survives_a_privacy_stop(demo_project, monkeypatch):

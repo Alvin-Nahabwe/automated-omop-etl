@@ -630,6 +630,7 @@ def test_credentials_written_in_the_url_are_never_sent_over_plain_http_to_anothe
     with pytest.raises(LLMError) as e:
         llm.structured(stage="s", key="k", system="", prompt="p", output=Answer)
     assert "llm.allow_http_key" in str(e.value) and "s3cret" not in str(e.value)
+    assert llm.answer_identity() is None  # the model list is not asked for either
     assert server.requests == []
 
 

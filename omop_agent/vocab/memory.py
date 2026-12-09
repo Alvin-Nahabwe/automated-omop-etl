@@ -167,14 +167,15 @@ class MappingMemory:
         if not self.path.parent.is_dir():
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             self.path.parent.chmod(0o700)  # mkdir's mode is reduced by the umask
+        self._tighten()  # before the open, so that a file this account cannot write is still reported
         os.close(os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600))
         self._tighten()
         conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
         conn.row_factory = sqlite3.Row
-        # one write transaction for the schema, its upgrade and the change, so that processes
-        # opening a file an earlier release made at the same moment upgrade it one at a time
-        conn.execute("BEGIN IMMEDIATE")
         try:
+            # one write transaction for the schema, its upgrade and the change, so that processes
+            # opening a file an earlier release made at the same moment upgrade it one at a time
+            conn.execute("BEGIN IMMEDIATE")
             for statement in _SCHEMA.split(";"):
                 if statement.strip():
                     conn.execute(statement)
@@ -183,7 +184,8 @@ class MappingMemory:
                 if name not in have:
                     conn.execute(f"ALTER TABLE mapping ADD COLUMN {name} {kind}")
         except BaseException:
-            conn.rollback()
+            if conn.in_transaction:
+                conn.rollback()
             conn.close()
             raise
         return conn
