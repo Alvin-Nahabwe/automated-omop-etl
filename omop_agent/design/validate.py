@@ -62,6 +62,7 @@ data-quality stage.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from typing import Literal
 
 import psycopg
@@ -87,7 +88,13 @@ from ..etl.routing import hand_routing_issue, route_sources, shared_codes, vocab
 from ..etl.session import apply_session
 from ..etl.tolerant import DATE_KINDS, LexError, lex, rewrite, without_conversions
 from ..models import ColumnProfile, CustomSQL, ETLSpec, KeySpec, SourceProfile, TableMapping
-from ..pii_reads import IdentifierCheckError, identifier_reads
+from ..pii_reads import (
+    IdentifierCheckError,
+    SQLScopeError,
+    identifier_reads,
+    key_scope,
+    mapping_scope,
+)
 from ..privacy import pii_columns, pii_references
 from ..profiling.profiler import EXCEL_NOTE
 from ..sqlguard import fragment_issues, strip_literals
@@ -408,6 +415,34 @@ def _pii_loaded_db(
                 f"loads direct identifier column(s) {', '.join(read)} into the CDM; direct identifiers must never be "
                 "loaded (leave these fields unmapped or NULL)")))
     return out
+
+
+def _scope_db(
+    tables: list[TableMapping], keys: list[KeySpec], conn: psycopg.Connection, schemas: Schemas,
+    cfg: ProjectConfig | None = None,
+) -> tuple[list[SpecIssue], list[KeySpec]]:
+    """What the mappings' and keys' SQL reads and calls, as the database records it
+    (``pii_reads.mapping_scope``): only the project's source, ETL and vocabulary schemas and the
+    allowed functions. A mapping or key that cannot be checked is refused. Run before anything
+    plans or executes the same SQL (an EXPLAIN evaluates some functions, and its errors can quote
+    what they read). Returns the issues and the keys refused."""
+    out: list[SpecIssue] = []
+    refused: list[KeySpec] = []
+    for tm in tables:
+        try:
+            mapping_scope(conn, schemas, tm, cfg)
+        except SQLScopeError as e:
+            _stop_on_lock_wait(e.__cause__)
+            out.append(SpecIssue(severity="error", target_table=tm.target_table,
+                                 message=str(e)))
+    for key in keys:
+        try:
+            key_scope(conn, schemas, key, cfg)
+        except SQLScopeError as e:
+            _stop_on_lock_wait(e.__cause__)
+            refused.append(key)
+            out.append(SpecIssue(severity="error", message=f"key {key.table}.{key.expression}: {e}"))
+    return out, refused
 
 
 # Kinds of field whose expression the build evaluates as written (keys of the id maps and lookups).
@@ -1234,6 +1269,7 @@ def _explain_all(
     schemas: Schemas,
     keys: bool = True,
     cfg: ProjectConfig | None = None,
+    refused_keys: Sequence[KeySpec] = (),
 ) -> list[SpecIssue]:
     issues: list[SpecIssue] = []
     compiled: list[tuple[TableMapping, str]] = []
@@ -1252,7 +1288,8 @@ def _explain_all(
             for key, what in [(spec.person_key, "person_key"), (spec.visit_key, "visit_key")]:
                 if key is None or not keys:
                     continue
-                if _key_sql_problems(key):  # reported by the static checks: nothing built from it is EXPLAINed
+                # reported by the static checks or the scope check: nothing built from it is EXPLAINed
+                if _key_sql_problems(key) or any(key is k for k in refused_keys):
                     failed_keys.append(key)
                     continue
                 probe = schemas.render(f"SELECT DISTINCT ({key.expression})::text FROM {source_ref(key.table)}")
@@ -1337,8 +1374,11 @@ def validate_table_mapping(
     if conn is not None and schemas is not None:
         issues += _db_concepts(tm, conn, schemas)
         if not any(i.severity == "error" for i in issues):
-            issues += _explain_all(spec, [tm], [], conn, schemas, keys=False, cfg=cfg)
-            issues += _pii_loaded_db([tm], profile, privacy, conn, schemas, issues, cfg)
+            scope, _ = _scope_db([tm], [], conn, schemas, cfg)
+            issues += scope
+            if not scope:
+                issues += _explain_all(spec, [tm], [], conn, schemas, keys=False, cfg=cfg)
+                issues += _pii_loaded_db([tm], profile, privacy, conn, schemas, issues, cfg)
     return issues
 
 
@@ -1374,6 +1414,12 @@ def validate_spec(
         customs = [
             c for c in spec.custom_sql if load_cdm_spec().has_table(c.target_table) and not _custom_sql_problems(c)
         ]
-        issues += _explain_all(spec, clean, customs, conn, schemas, cfg=cfg)
+        # first: nothing plans or runs SQL that reads outside the project
+        keys = [k for k in (spec.person_key, spec.visit_key) if k is not None and not _key_sql_problems(k)]
+        scope, refused_keys = _scope_db(clean, keys, conn, schemas, cfg)
+        issues += scope
+        refused = {i.target_table for i in scope if i.target_table}
+        clean = [tm for tm in clean if tm.target_table not in refused]
+        issues += _explain_all(spec, clean, customs, conn, schemas, cfg=cfg, refused_keys=refused_keys)
         issues += _pii_loaded_db(clean, profile, privacy, conn, schemas, issues, cfg)
     return issues

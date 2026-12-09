@@ -386,6 +386,21 @@ measures the build on synthetic sources of a million people and a full Athena vo
 
 ## Upgrading
 
+**A spec's SQL may use only its project's own tables, and functions that act on the row.** The
+design validator, the repair agent, the build and the coverage measure now ask PostgreSQL what all
+of a mapping's SQL uses (every field, join, filter and dedup order, and the person and visit keys),
+before anything plans or runs it (docs/architecture.md, "Keeping direct identifiers out of the
+CDM"). Refused: a table outside the project's source, ETL and vocabulary schemas, the system
+catalogs, a volatile function other than random numbers and the clock, and PostgreSQL's functions
+that read other tables, sessions or the catalogs. SQL the database cannot read is reported as "the
+database cannot read its SQL" instead of "EXPLAIN failed". A spec that built before and uses any of
+these is refused at its next validation, and its mapping is not built: fix it in the review, or
+let the designer revise it. The check runs as `target.etl_role` when one is set, so that role
+needs the right to create temporary objects (PostgreSQL grants it to every role by default).
+Errors the validator sends back to the designing model withhold quoted values, as the repair
+agent's already did. Not run: an upgrade of an existing install; the change was checked with the
+test suite and the offline demo.
+
 **The model server's API key is sent only over https or to this machine.** With a key set
 (`OMOP_AGENT_LLM_API_KEY` or `llm.api_key_env`) and an `llm.base_url` that is plain `http://` to
 another machine, every model call now fails with a message saying so, and `omop-agent llm-check`

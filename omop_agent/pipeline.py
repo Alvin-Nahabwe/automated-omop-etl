@@ -691,8 +691,20 @@ class Pipeline:
         change the vocab_code expressions after the mapping stage measured them."""
         from .vocab.evaluate import evaluate_vocabulary, render_vocab_evaluation_md
 
+        from .pii_reads import SQLScopeError, mapping_scope
+
         if not self.ws.vocab_eval_json.exists():
             return
+        # the build refused what reads outside the project, and the spec may still hold it: the
+        # measure executes the mappings' SQL, so it runs only what the build would
+        kept = []
+        for tm in spec.table_mappings:
+            try:
+                mapping_scope(self.conn, self.schemas, tm, self.cfg)
+                kept.append(tm)
+            except SQLScopeError as e:
+                self.log(f"  {tm.target_table}: left out of the vocabulary re-measure: {e}")
+        spec = spec.model_copy(update={"table_mappings": kept})
         try:
             ev = evaluate_vocabulary(self.conn, self.schemas, spec, self.cfg)
         except psycopg.Error as e:

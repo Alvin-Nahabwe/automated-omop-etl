@@ -487,8 +487,14 @@ Follow the field kinds, staging conventions and notes on the source data in the 
 """
 
 
-def _revision_prompt(base_prompt: str, previous: TableMapping, issues: list[SpecIssue]) -> str:
+def _revision_prompt(base_prompt: str, previous: TableMapping, issues: list[SpecIssue],
+                     known: set[str] | None = None) -> str:
+    from ..quality.repair import redact_error
+
     prev = yaml.safe_dump(previous.model_dump(mode="json"), sort_keys=False, allow_unicode=True, width=110)
+    # a database error can quote a record value (an EXPLAIN folds constants and estimates filters):
+    # what reaches the model keeps the identifiers and withholds the rest, as the repair agent's does
+    issues = [i.model_copy(update={"message": redact_error(i.message, prev, known)}) for i in issues]
     return f"""{base_prompt}
 YOUR PREVIOUS MAPPING FOR THIS TABLE
 {prev}
@@ -666,6 +672,8 @@ def design_etl(
         open_questions=open_questions,
     )
 
+    from ..quality.repair import known_identifiers
+
     # validate each mapping; send the ones with errors back with the findings
     for i in range(len(mappings)):
         for n in range(1, max_revisions + 1):
@@ -679,7 +687,8 @@ def design_etl(
                     stage="design",
                     key=rkey,
                     system=system,
-                    prompt=_revision_prompt(prompts[i], spec.table_mappings[i], errors),
+                    prompt=_revision_prompt(prompts[i], spec.table_mappings[i], errors,
+                                            known_identifiers(profile, schemas)),
                     output=TableMapping,
                 )
             except ReplayMissing as e:

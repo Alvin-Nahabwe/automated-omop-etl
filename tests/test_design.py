@@ -681,7 +681,7 @@ def test_reads_the_check_cannot_follow_are_refused(staged):
                            "(SELECT MIN(c.tel) FROM {src}.contacts c)"]:  # a view renames what it reads
             spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
             issues = validate_spec(spec, demo_profile(), conn, schemas)
-            assert has(issues, "person", None, "could not check which source columns"), (expression, issues)
+            assert has(issues, "person", None, "whose reads the check cannot follow"), (expression, issues)
         # the build's own helper functions, and the vocabulary, may be used
         for expression in ["{etl}.try_date(i.dob)::text",
                            "(SELECT MIN(c.concept_name) FROM {vocab}.concept c WHERE c.concept_id = 8507)"]:
@@ -735,7 +735,7 @@ def test_only_the_builds_helpers_and_pg_trgm_may_be_called(staged):
                            f"{schemas.src}.individuals') AS ct(k text, v text))"]:
             spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
             issues = validate_spec(spec, demo_profile(), conn, schemas)
-            assert has(issues, "person", None, "could not check which source columns"), (expression, issues)
+            assert has(issues, "person", None, "whose reads the check cannot follow"), (expression, issues)
         for expression in ["{etl}.try_date(i.dob)::text", "similarity(i.individual_id, 'x')::text"]:
             spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
             assert errors(validate_spec(spec, demo_profile(), conn, schemas)) == [], expression
@@ -780,7 +780,7 @@ def test_the_identifier_check_runs_when_no_column_is_flagged(staged):
     try:
         spec = set_field(load_ref(), "person", "person_source_value", kind="expression",
                          expression="{src}.lookup(i.individual_id)")
-        assert has(validate_spec(spec, profile, conn, schemas), "person", None, "could not check which source columns")
+        assert has(validate_spec(spec, profile, conn, schemas), "person", None, "whose reads the check cannot follow")
         spec = set_field(load_ref(), "person", "person_source_value", kind="expression",
                          expression="(SELECT MIN(m.source_value) FROM {etl}.person_map m)")
         assert has(validate_spec(spec, profile, conn, schemas), "person", None, "person_map.source_value")
@@ -928,7 +928,9 @@ def test_explain_and_source_table_errors(staged):
     profile = profile_from_db(conn, schemas)
     spec = set_field(load_ref(), "person", "year_of_birth", expression="no_such_function(i.dob)")
     issues = validate_spec(spec, profile, conn, schemas)
-    assert any(i.target_table == "person" and "EXPLAIN failed" in i.message and "no_such_function" in i.message for i in issues)
+    # read by the database before anything is planned: what does not compile is never EXPLAINed
+    assert any(i.target_table == "person" and "cannot read its SQL" in i.message and "no_such_function" in i.message
+               for i in issues)
     # the other tables are still EXPLAINed cleanly, and the connection is usable afterwards
     assert [i.target_table for i in errors(issues)] == ["person"]
 
@@ -958,8 +960,8 @@ def test_explain_runs_under_the_build_session_settings(staged):
     assert scalar(conn, "SELECT '03/04/2020'::date IS NOT NULL") is True  # the server's DateStyle reads it
     spec = set_field(load_ref(), "death", "death_date", kind="expression", expression="'03/04/2020'::date")
     issues = validate_table_mapping(spec.mapping_for("death"), spec, None, conn, schemas, cfg=cfg)
-    assert any("EXPLAIN failed" in i.message and "out of range" in i.message for i in errors(issues)), issues
-    assert has(validate_spec(spec, None, conn, schemas, cfg=cfg), "death", None, "EXPLAIN failed")
+    assert any("cannot read its SQL" in i.message and "out of range" in i.message for i in errors(issues)), issues
+    assert has(validate_spec(spec, None, conn, schemas, cfg=cfg), "death", None, "cannot read its SQL")
     spec = set_field(load_ref(), "death", "death_date", kind="expression", expression="'2020/03/04'::date")
     assert errors(validate_table_mapping(spec.mapping_for("death"), spec, None, conn, schemas, cfg=cfg)) == []
     assert scalar(conn, "SELECT current_setting('DateStyle')") == server_style  # rolled back
@@ -977,8 +979,8 @@ def test_correlated_subquery_against_db(staged):
     issues = validate_spec(spec, None, conn, schemas)  # a bare name inside an expression is not the staged table
     assert has(issues, "death", "death_datetime", "write the source table as {src}.residency_episodes")
     spec = set_field(spec, "death", "death_datetime", expression="(SELECT MAX(r.x::timestamp) FROM elsewhere r)")
-    issues = validate_spec(spec, None, conn, schemas)  # unknown to the catalog: EXPLAIN reports it
-    assert any(i.target_table == "death" and "EXPLAIN failed" in i.message and "elsewhere" in i.message
+    issues = validate_spec(spec, None, conn, schemas)  # unknown to the catalog: the database reports it
+    assert any(i.target_table == "death" and "cannot read its SQL" in i.message and "elsewhere" in i.message
                for i in errors(issues))
 
 
@@ -1391,3 +1393,325 @@ def test_columns_named_like_those_functions_are_fine():
     from omop_agent.sqlguard import fragment_issues
 
     assert fragment_issues("s.nextval + s.lo_size + s.lowrite") == []
+
+
+# --------------------------------------------------------------------------------------
+# what all of a mapping's SQL may read and call (pii_reads.mapping_scope)
+# --------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def other_project(staged):
+    """A copy of the staged source in another schema of the same database, as another project's
+    staging would be."""
+    conn, schemas, _ = staged
+    other = schemas.src[:-3] + "otherproj"
+    execute(conn, f'CREATE SCHEMA "{other}"; CREATE TABLE "{other}".individuals AS SELECT * FROM {schemas.src}.individuals')
+    conn.commit()
+    yield f'"{other}".individuals'
+    execute(conn, f'DROP SCHEMA "{other}" CASCADE')
+    conn.commit()
+
+
+def _person(**changes) -> ETLSpec:
+    spec = load_ref().model_copy(deep=True)
+    tm = spec.mapping_for("person")
+    for k, v in changes.items():
+        setattr(tm, k, v)
+    return spec
+
+
+def _out_of_scope_specs(o: str) -> dict[str, ETLSpec]:
+    """The SQL of a mapping other than the values it loads, each reading another schema."""
+    return {
+        "join": _person(joins=[JoinSpec(table=o, alias="o", on="o.individual_id = i.individual_id")]),
+        "filter": _person(where=f"i.individual_id IN (SELECT individual_id FROM {o})"),
+        "dedup order": _person(dedup_order=f"(SELECT MIN(phone) FROM {o})"),
+    }
+
+
+@pytest.fixture
+def no_static_guard(monkeypatch):
+    """The static reading of spec SQL switched off, so what is tested is the database's own record
+    of what the SQL reads: the second of the two checks, which holds when the first misses."""
+    import omop_agent.design.validate as v
+
+    monkeypatch.setattr(v, "_mapping_sql_problems", lambda tm: [])
+    monkeypatch.setattr(v, "_key_sql_problems", lambda key: [])
+
+
+def _refuses(issues, other: str, **where) -> bool:
+    return any(other in i.message and all(getattr(i, k) == x for k, x in where.items()) for i in errors(issues))
+
+
+@pytest.mark.postgres
+def test_spec_sql_may_read_only_the_projects_own_schemas(staged, other_project, no_static_guard):
+    """Joins, filters, dedup orders and keys select rows rather than load values, so the identifier
+    check leaves them out; they may still read only the project's source, ETL and vocabulary schemas."""
+    conn, schemas, _ = staged
+    other = other_project.split(".")[0].strip('"')
+    assert errors(validate_spec(load_ref(), demo_profile(), conn, schemas)) == []
+    for what, spec in _out_of_scope_specs(other_project).items():
+        issues = validate_spec(spec, demo_profile(), conn, schemas)
+        assert _refuses(issues, other, target_table="person"), (what, issues)
+        tm = spec.mapping_for("person")
+        assert _refuses(validate_table_mapping(tm, spec, demo_profile(), conn, schemas), other), what
+    spec = load_ref().model_copy(deep=True)
+    spec.person_key.expression = f"(SELECT MIN(o.individual_id) FROM {other_project} o)"
+    issues = validate_spec(spec, demo_profile(), conn, schemas)
+    assert any(i.message.startswith("key individuals.") and other in i.message for i in errors(issues)), issues
+
+
+@pytest.mark.postgres
+def test_the_build_refuses_spec_sql_outside_the_project_however_the_spec_reached_it(staged, other_project,
+                                                                                     no_static_guard):
+    """A spec handed to the build without the validator (as the repair loop does) is checked again
+    by the database right before it runs: the mapping is not built."""
+    from omop_agent.etl.runner import run_etl
+
+    conn, schemas, cfg = staged
+    other = other_project.split(".")[0].strip('"')
+    for what, spec in _out_of_scope_specs(other_project).items():
+        result = run_etl(conn, schemas, spec, cfg)
+        person = [s for s in result.steps if s.target_table == "person" and s.error]
+        assert person and other in person[0].error and "may use only the project's" in person[0].error, (
+            what, [(s.step, s.error) for s in result.steps])
+        assert all(s.rows_inserted == 0 for s in result.steps if s.target_table == "person"), what
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("expression, refused", [
+    ("nextval('{etl}.x_seq')::text", True),
+    ("setval('{etl}.x_seq', 1)::text", True),
+    ("lo_unlink(1)::text", True),
+    ("pg_notify('c', 'x')::text", True),
+    ("set_limit(0.1)::text", True),            # pg_trgm's: it changes the session's threshold
+    ("(WITH x AS (SELECT setval('{etl}.x_seq', 1) AS n) SELECT n FROM x)::text", True),
+    ("random()::text", False),
+    ("gen_random_uuid()::text", False),
+    ("clock_timestamp()::text", False),
+    ("similarity(i.individual_id, 'x')::text", False),
+])
+def test_the_database_refuses_functions_that_act_outside_the_row(staged, expression, refused):
+    """Checked by the database itself, without the static guard (which refuses most of these by name
+    first): a volatile function of PostgreSQL or an extension is refused unless it only makes a
+    random number or reads the clock."""
+    from omop_agent.pii_reads import SQLScopeError, mapping_scope
+
+    conn, schemas, cfg = staged
+    execute(conn, f"CREATE SEQUENCE IF NOT EXISTS {schemas.etl}.x_seq")
+    conn.commit()
+    tm = set_field(load_ref(), "person", "person_source_value", kind="expression",
+                   expression=expression.replace("{etl}", schemas.etl)).mapping_for("person")
+    if refused:
+        with pytest.raises(SQLScopeError, match="volatile function"):
+            mapping_scope(conn, schemas, tm, cfg)
+    else:
+        mapping_scope(conn, schemas, tm, cfg)
+
+
+@pytest.mark.postgres
+def test_the_allowed_volatile_functions_exist_and_are_volatile(staged):
+    from omop_agent.pii_reads import VOLATILE_ALLOWED
+
+    conn, _, _ = staged
+    rows = fetch_all(conn, "SELECT DISTINCT proname FROM pg_proc WHERE oid < 16384 AND provolatile = 'v' "
+                           "AND proname = ANY(%s)", (list(VOLATILE_ALLOWED),))
+    assert {r["proname"] for r in rows} == set(VOLATILE_ALLOWED)
+
+
+@pytest.mark.postgres
+def test_an_extensions_relations_are_refused(staged):
+    """A site may install an extension whose views read the server's activity (pg_stat_statements);
+    spec SQL may not read them, wherever the extension put them."""
+    from omop_agent.pii_reads import SQLScopeError, mapping_scope
+
+    conn, schemas, cfg = staged
+    ext = schemas.src[:-3] + "stats"
+    execute(conn, f"CREATE SCHEMA {ext}; CREATE EXTENSION pg_stat_statements SCHEMA {ext}")
+    conn.commit()
+    try:
+        for spec in (_person(where=f"EXISTS (SELECT 1 FROM {ext}.pg_stat_statements s)"),
+                     set_field(load_ref(), "person", "person_source_value", kind="expression",
+                               expression=f"(SELECT MIN(left(s.query, 20)) FROM {ext}.pg_stat_statements s)")):
+            with pytest.raises(SQLScopeError, match="pg_stat_statements"):
+                mapping_scope(conn, schemas, spec.mapping_for("person"), cfg)
+    finally:
+        execute(conn, f"DROP EXTENSION pg_stat_statements; DROP SCHEMA {ext} CASCADE")
+        conn.commit()
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("expression", [
+    "(SELECT MIN(s.stanullfrac)::text FROM pg_catalog.pg_statistic s)",  # sample values of every column
+    "(SELECT MIN(c.relname)::text FROM pg_catalog.pg_class c)",
+    "(SELECT MIN(column_name)::text FROM information_schema.columns)",
+    "(SELECT MIN(a.query) FROM pg_catalog.pg_stat_activity a)",
+])
+def test_the_database_refuses_reads_of_its_catalogs(staged, expression):
+    """PostgreSQL's own relations are not in a view's dependencies; they are read from the stored query."""
+    from omop_agent.pii_reads import SQLScopeError, mapping_scope
+
+    conn, schemas, cfg = staged
+    tm = set_field(load_ref(), "person", "person_source_value", kind="expression",
+                   expression=expression).mapping_for("person")
+    with pytest.raises(SQLScopeError, match="may use only the project's.*it uses .*whose reads the check cannot"):
+        mapping_scope(conn, schemas, tm, cfg)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("pattern", ["_CALLED", "_RELID"])
+def test_a_stored_query_the_check_cannot_read_refuses_everything(staged, monkeypatch, pattern):
+    """The node text is PostgreSQL's own and may change between versions: a canary query on every
+    check fails it closed when calls or reads can no longer be found."""
+    import re
+
+    from omop_agent import pii_reads
+
+    conn, schemas, cfg = staged
+    monkeypatch.setattr(pii_reads, pattern, re.compile(r"(?!x)x"))
+    with pytest.raises(pii_reads.SQLScopeError, match="stores queries in a form the check does not read"):
+        pii_reads.mapping_scope(conn, schemas, load_ref().mapping_for("person"), cfg)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("expression", [
+    "table_to_xml('{src}.individuals'::regclass, true, false, '')::text",
+    "schema_to_xml('{src}', true, false, '')::text",
+    "pg_stat_get_backend_activity(1)",
+    "pg_get_viewdef('pg_catalog.pg_stats'::regclass)",
+    "has_table_privilege('pg_catalog.pg_statistic', 'SELECT')::text",
+    "{etl}.omop_count('x', 'y')::text",  # the build's own counters, which the checks read
+])
+def test_the_database_refuses_functions_that_read_beyond_their_arguments(staged, expression):
+    from omop_agent.pii_reads import SQLScopeError, mapping_scope
+
+    conn, schemas, cfg = staged
+    tm = set_field(load_ref(), "person", "person_source_value", kind="expression",
+                   expression=expression).mapping_for("person")
+    with pytest.raises(SQLScopeError, match="acts on or reads what is outside the row"):
+        mapping_scope(conn, schemas, tm, cfg)
+
+
+# PostgreSQL's STABLE functions that take a name, an oid or a relation and read nothing but their
+# arguments (judged one by one): any other is either in pii_reads.CATALOG_READERS or new, and judged
+_STABLE_NAME_TAKERS_JUDGED = {
+    "_pg_index_position", "array_typanalyze", "bpcharrecv", "convert", "convert_from", "convert_to", "format_type",
+    "json_agg_strict_transfn", "json_agg_transfn", "json_object_agg_strict_transfn", "json_object_agg_transfn",
+    "json_object_agg_unique_strict_transfn", "json_object_agg_unique_transfn", "jsonb_agg_finalfn",
+    "jsonb_agg_strict_transfn", "jsonb_agg_transfn", "jsonb_object_agg_finalfn", "jsonb_object_agg_strict_transfn",
+    "jsonb_object_agg_transfn", "jsonb_object_agg_unique_strict_transfn", "jsonb_object_agg_unique_transfn",
+    "length", "multirange_typanalyze", "namerecv", "namesend", "oidvectortypes", "pg_char_to_encoding",
+    "pg_is_other_temp_schema", "range_typanalyze", "regclassout", "regnamespaceout", "regprocedureout",
+    "regprocout", "regroleout", "regtypeout", "textrecv", "ts_typanalyze", "varcharrecv",
+}
+
+
+@pytest.mark.postgres
+def test_every_stable_function_that_takes_a_name_is_judged(staged):
+    """Generated from pg_proc: a STABLE function of PostgreSQL that takes a relation, an oid or a
+    name is either refused (CATALOG_READERS) or one judged to read only its arguments. A new
+    PostgreSQL release's function fails this test until it is judged."""
+    from omop_agent.pii_reads import CATALOG_READERS
+
+    conn, _, _ = staged
+    rows = fetch_all(conn, """SELECT DISTINCT proname FROM pg_proc
+        WHERE oid < 16384 AND provolatile = 's' AND prokind IN ('f', 'w', 'a') AND proname !~ %s
+          AND proname !~ '(_in|_recv|_send|sel|joinsel|_out|_validator)$'
+          AND proargtypes::regtype[]::text ~ '(regclass|oid|name|refcursor|regproc|regtype|regnamespace|regrole|internal)'
+    """, (CATALOG_READERS,))
+    assert {r["proname"] for r in rows} - _STABLE_NAME_TAKERS_JUDGED == set()
+    readers = fetch_all(conn, "SELECT DISTINCT proname FROM pg_proc WHERE oid < 16384 AND proname ~ %s",
+                        (CATALOG_READERS,))
+    assert {"table_to_xml", "database_to_xml", "pg_stat_get_activity", "pg_get_viewdef"} <= {r["proname"] for r in readers}
+
+
+@pytest.mark.postgres
+def test_the_check_reads_the_sql_as_the_builds_role(staged):
+    """The build's steps run as target.etl_role, and so does the check: a name resolves, and is
+    permitted, as it is for the build."""
+    from omop_agent.pii_reads import SQLScopeError, mapping_scope
+
+    conn, schemas, cfg = staged
+    role = f"{schemas.cdm}_norole"
+    conn.rollback()
+    execute(conn, f"CREATE ROLE {role} NOLOGIN")  # no USAGE on the staging schema
+    conn.commit()
+    try:
+        tm = load_ref().mapping_for("person")
+        mapping_scope(conn, schemas, tm, cfg)
+        as_role = cfg.model_copy(update={"target": cfg.target.model_copy(update={"etl_role": role})})
+        with pytest.raises(SQLScopeError, match="cannot read its SQL.*permission denied"):
+            mapping_scope(conn, schemas, tm, as_role)
+    finally:
+        conn.rollback()
+        execute(conn, f"DROP ROLE {role}")
+        conn.commit()
+
+
+_SENTINEL = "HIV-positive-sentinel"
+
+
+@pytest.fixture
+def secret_elsewhere(staged):
+    conn, schemas, _ = staged
+    other = schemas.src[:-3] + "secret"
+    execute(conn, f"CREATE SCHEMA {other}; CREATE TABLE {other}.notes AS SELECT '{_SENTINEL}'::text AS v")
+    conn.commit()
+    yield f"{other}.notes"
+    execute(conn, f"DROP SCHEMA {other} CASCADE")
+    conn.commit()
+
+
+def _leaky(table: str) -> str:
+    # an EXPLAIN evaluates the STABLE call to estimate the filter, and its error would quote the value
+    return (f"i.individual_id = ((xpath('//v/text()', table_to_xml('{table}'::regclass, true, false, '')))[1]"
+            "::text::int)::text")
+
+
+@pytest.mark.postgres
+def test_the_check_runs_before_anything_plans_the_sql(staged, secret_elsewhere, no_static_guard, monkeypatch):
+    """Nothing plans SQL that reads outside the project, so no error or count quotes what it read:
+    the validator (whose issues go to the designing model) refuses before its EXPLAIN, and never
+    EXPLAINs what it refused."""
+    import omop_agent.design.validate as v
+
+    conn, schemas, _ = staged
+    planned: list[str] = []
+    explain = v._explain
+    monkeypatch.setattr(v, "_explain", lambda c, sql: (planned.append(sql), explain(c, sql))[1])
+    spec = _person(where=_leaky(secret_elsewhere))
+    for issues in (validate_spec(spec, demo_profile(), conn, schemas),
+                   validate_table_mapping(spec.mapping_for("person"), spec, demo_profile(), conn, schemas)):
+        assert has(issues, "person", None, "may use only the project's"), issues
+        assert _SENTINEL not in repr(issues)
+    assert planned and not [sql for sql in planned if "table_to_xml" in sql]
+
+
+@pytest.mark.postgres
+def test_the_build_checks_before_it_empties_or_runs_anything(staged, monkeypatch):
+    import omop_agent.etl.runner as runner
+    import omop_agent.pii_reads as pii_reads
+
+    conn, schemas, cfg = staged
+    order: list[str] = []
+    scope, truncate = pii_reads.mapping_scope, runner.truncate_cdm_tables
+    monkeypatch.setattr(pii_reads, "mapping_scope", lambda *a, **k: (order.append("check"), scope(*a, **k))[1])
+    monkeypatch.setattr(runner, "truncate_cdm_tables", lambda *a, **k: (order.append("empty"), truncate(*a, **k))[1])
+    runner.run_etl(conn, schemas, load_ref(), cfg)
+    assert "check" in order and order.index("check") < order.index("empty"), order
+
+
+def test_database_errors_reach_the_designing_model_without_record_values():
+    """The validator's issues are sent back to the model that wrote the mapping; a database error
+    can quote a value it read, which is withheld there (the reviewer still sees the whole message)."""
+    from omop_agent.design.designer import _revision_prompt
+
+    tm = load_ref().mapping_for("person")
+    issue = SpecIssue(severity="error", target_table="person",
+                      message='EXPLAIN failed: invalid input syntax for type integer: "Amina Otieno"')
+    prompt = _revision_prompt("BASE", tm, [issue], {"individuals"})
+    assert "Amina" not in prompt and "value withheld" in prompt and "invalid input syntax for type integer" in prompt
+    assert issue.message.endswith('"Amina Otieno"')
+    issue = SpecIssue(severity="error", target_table="person", message='column "individuals" does not exist')
+    assert '"individuals"' in _revision_prompt("BASE", tm, [issue], {"individuals"})

@@ -180,14 +180,41 @@ statement inside a transaction that is always rolled back: nothing is executed o
 record is read. The check fails closed: when the view cannot be created, when a whole row of a
 subquery or CTE is read as a value, or when a canary (a known whole-row read, checked on every
 call) is not found in the stored query (a PostgreSQL release that stores queries differently), the
-mapping is refused, not passed. It runs in the design validator once a mapping `EXPLAIN`s cleanly
-(an error of the design gate), in the repair agent's edit check after its `EXPLAIN`, and in the
+mapping is refused, not passed. It runs in the design validator once a mapping passes the scope
+check below and `EXPLAIN`s cleanly (an error of the design gate), in the repair agent's edit check
+after its `EXPLAIN`, and in the
 mapper for each `concept_map` field and the unit values sent with measurement codes (a field that
-fails is skipped and audited as `vocab_pii_fields_skipped`). It relies on the SQL guard
-(`sqlguard.py`) to refuse the functions that run SQL given to them as text, whose reads no stored
-query shows, and the system catalogs, whose reads are not recorded as dependencies. The connection needs the right to create temporary objects (PostgreSQL grants it to
+fails is skipped and audited as `vocab_pii_fields_skipped`). The connection needs the right to create temporary objects (PostgreSQL grants it to
 every role by default). Considered and rejected: a stricter text scan, and an allow-list of
 expression forms (it would refuse much of what designs need).
+
+Decision (2026-12-09): all of a mapping's SQL, not only the values it loads, may use only the
+project's own schemas and the allowed functions, and the database decides this too
+(`mapping_scope` and `key_scope` in `pii_reads.py`). The view holds every field, the joins with
+their conditions, the filter, the dedup order (in the window the compiler writes it in) and the
+person and visit keys. PostgreSQL records no dependency on its own objects, so the functions,
+operators, aggregates and tables the stored query names are read from it as well (with a canary on
+every call, as for whole rows). Refused besides what the identifier check refuses: a table of the
+system catalogs, a volatile function (it acts on state outside the row) other than the few that
+only make random numbers or read the clock (`VOLATILE_ALLOWED`), the build's own volatile helpers
+(they keep the counts the checks read), and PostgreSQL's functions that read beyond their arguments
+(`CATALOG_READERS`: other tables' rows by name, other sessions, the catalogs, statistics,
+definitions and privileges). A test generated from `pg_proc` fails when a PostgreSQL release adds a
+function of those kinds that is not judged. Calls the stored query names without a function id
+(type input and output, array and row comparisons, XML and table-function nodes, domain
+constraints) run only PostgreSQL's own code on values the row already holds; they are judged here,
+not read. The check runs as `target.etl_role`, as the build's steps do, under the build's session
+settings. It runs before anything plans or runs the same SQL, because an `EXPLAIN` evaluates some
+functions to estimate a filter and its errors, like the repair agent's dry-run counts, go back to a
+model: first in the design validator (a mapping or key it refuses, or whose SQL the database cannot
+read, is never `EXPLAIN`ed), in the repair agent's edit check right after the static checks, in the
+build before any table is emptied (a refused mapping's steps are not run), and before the coverage
+measure that runs the repaired spec. The SQL guard (`sqlguard.py`) still refuses by name first; the
+two checks overlap on purpose. What the design validator sends back to the designing model is
+redacted as the repair agent's errors are (`redact_error`): a database error can quote a value.
+Not done: a database role per project, which would stop by privilege what neither check names
+(`docs/deferred.md`, row 39), and reading the compiled statement instead of one built from the
+mapping (row 40).
 
 ### Resuming a design that failed part-way
 

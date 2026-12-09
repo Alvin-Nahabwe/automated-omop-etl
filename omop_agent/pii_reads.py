@@ -21,14 +21,20 @@ from psycopg.rows import tuple_row
 
 from .cdm.ddl import _DEFINED_SIGNATURES, create_etl_tables
 from .config import ProjectConfig
-from .db import Schemas, execute, rollback_only, short_error
+from .db import Schemas, execute, qi, rollback_only, short_error
 from .etl.session import apply_session
-from .models import TableMapping
-from .vocab.evaluate import paren, source_from_sql
+from .models import KeySpec, TableMapping
+from .vocab.evaluate import paren, source_from_sql, source_ref
 
 # a reference to a whole row in a stored query (PostgreSQL's node text): its type is the row type
 _WHOLE_ROW = re.compile(r"\{VAR :varno \d+ :varattno 0 :vartype (\d+)")
 TIMEOUT_MS = 30_000
+# PostgreSQL's volatile functions that change and read nothing outside their own result (random
+# numbers, the clock): every other volatile function of PostgreSQL or of an extension is refused.
+# Any other, including one a new PostgreSQL release adds, is refused until it is judged and listed
+# here; tests/test_design.py checks that each listed one exists and is volatile.
+VOLATILE_ALLOWED = ("random", "random_normal", "gen_random_uuid", "clock_timestamp", "timeofday",
+                    "array_sample", "array_shuffle")
 
 
 class IdentifierCheckError(Exception):
@@ -72,6 +78,51 @@ EXTENSIONS = ("pg_trgm",)
 _FIRST_NORMAL_OID = 16384
 
 
+# PostgreSQL's own functions that read what is outside their arguments (other tables' rows, other
+# sessions' queries, the catalogs and statistics, definitions, privileges), by name: STABLE, so the
+# volatility rule does not reach them. tests/test_design.py lists every other STABLE function of
+# PostgreSQL that takes a name, an oid or a relation, so one a new release adds is judged.
+CATALOG_READERS = (
+    r"^((table|schema|database|query|cursor)_to_xml.*|pg_stat_get_.*|pg_get_.*|pg_cursor|pg_prepared_statement"
+    r"|pg_mcv_list_items|has_.*_privilege|pg_has_role|pg_relation_.*|pg_tablespace_.*|pg_identify_object.*"
+    r"|pg_describe_object|pg_filenode_relation|pg_sequence_.*|pg_options_to_table|pg_event_trigger_.*"
+    r"|pg_extension_.*|pg_index.*|pg_column_is_updatable|row_security_active|.*description|.*_is_visible)$"
+)
+# in a stored query (PostgreSQL's node text): the functions a node calls and the relations it reads
+_CALLED = re.compile(r":(funcid|opfuncid|aggfnoid|winfnoid|opno) (\d+)")
+_OPNOS = re.compile(r":opnos \(o ([0-9 ]+)\)")
+_RELID = re.compile(r":relid (\d+)")
+
+
+def _stored_query(conn: psycopg.Connection, view: int) -> str:
+    with conn.cursor(row_factory=tuple_row) as cur:
+        cur.execute("SELECT ev_action::text FROM pg_rewrite WHERE ev_class = %s", [view])
+        return "\n".join(action for (action,) in cur.fetchall())
+
+
+def _calls_and_reads(query: str) -> tuple[set[int], set[int], set[int]]:
+    """``(functions, operators, relations)`` named in a stored query: every call of a function,
+    operator, aggregate and window function, and every table read, subqueries and CTEs included.
+    PostgreSQL records no dependency on its own objects, so these are not all in ``pg_depend``."""
+    funcs = {int(n) for f, n in _CALLED.findall(query) if f != "opno"}
+    ops = {int(n) for f, n in _CALLED.findall(query) if f == "opno"}
+    ops |= {int(n) for group in _OPNOS.findall(query) for n in group.split()}
+    return funcs, ops, {int(n) for n in _RELID.findall(query)}
+
+
+def _calls_canary(conn: psycopg.Connection, tag: str) -> None:
+    """Fail unless the calls and reads of a known query are found in its stored form."""
+    view = _create_view(conn, f"omop_agent_calls_v_{tag}",
+                        "SELECT length(c.relname::text) + count(*) OVER () AS c FROM pg_catalog.pg_class c")
+    funcs, ops, rels = _calls_and_reads(_stored_query(conn, view))
+    with conn.cursor(row_factory=tuple_row) as cur:
+        cur.execute("SELECT 'pg_catalog.length(text)'::regprocedure::oid, 'pg_catalog.count()'::regprocedure::oid,"
+                    " 'pg_catalog.+(integer,bigint)'::regoperator::oid, 'pg_catalog.pg_class'::regclass::oid")
+        row = cur.fetchone()
+    if row is None or not ({row[0], row[1]} <= funcs and row[2] in ops and row[3] in rels):
+        raise IdentifierCheckError("this PostgreSQL version stores queries in a form the check does not read")
+
+
 def _refuse_what_cannot_be_followed(conn: psycopg.Connection, schemas: Schemas, view: int) -> None:
     """Raise unless everything the view depends on is something whose reads the check sees: a
     table of the source, ETL or vocabulary schema (the schemas spec SQL reads; a view there could
@@ -79,7 +130,11 @@ def _refuse_what_cannot_be_followed(conn: psycopg.Connection, schemas: Schemas, 
     object PostgreSQL itself defines, an object of an extension in :data:`EXTENSIONS`, or one of
     the build's helper functions in the ETL schema (by signature: another function of the same
     name is not one of them). Any other function may read any table, and its
-    reads are not in the view's dependencies."""
+    reads are not in the view's dependencies. The functions it calls must also act on nothing
+    outside the row (no volatile function but :data:`VOLATILE_ALLOWED`, and none of
+    :data:`CATALOG_READERS`), and every table it reads must be one of those schemas' tables:
+    these are read from the stored query, since PostgreSQL's own objects are not in its
+    dependencies."""
     readable = [schemas.src, schemas.etl, schemas.vocab]
     with conn.cursor(row_factory=tuple_row) as cur:
         # pg_identify_object gives the schema name quoted where it needs quoting
@@ -105,8 +160,34 @@ def _refuse_what_cannot_be_followed(conn: psycopg.Connection, schemas: Schemas, 
              "first_normal": _FIRST_NORMAL_OID, "etl": schemas.etl, "helpers": list(_DEFINED_SIGNATURES)},
         )
         refused = cur.fetchall()
+        funcs, ops, rels = _calls_and_reads(_stored_query(conn, view))
+        cur.execute(
+            """WITH procs AS (SELECT unnest(%(funcs)s::oid[]) AS id
+                              UNION SELECT oprcode::oid FROM pg_operator WHERE oid = ANY(%(ops)s::oid[]))
+               SELECT DISTINCT o.type, o.identity FROM procs JOIN pg_proc p ON p.oid = procs.id
+               CROSS JOIN LATERAL pg_identify_object('pg_proc'::regclass, p.oid, 0) o
+               WHERE (p.provolatile = 'v' AND NOT (p.oid < %(first_normal)s AND p.proname = ANY(%(volatile_ok)s)))
+                  OR (p.provolatile = 's' AND p.oid < %(first_normal)s AND p.proname ~ %(readers)s)""",
+            {"funcs": sorted(funcs), "ops": sorted(ops), "first_normal": _FIRST_NORMAL_OID,
+             "volatile_ok": list(VOLATILE_ALLOWED), "readers": CATALOG_READERS},
+        )
+        acting = cur.fetchall()
+        cur.execute(
+            """SELECT DISTINCT o.type, o.identity FROM pg_class c
+               CROSS JOIN LATERAL pg_identify_object('pg_class'::regclass, c.oid, 0) o
+               WHERE c.oid = ANY(%(rels)s::oid[]) AND c.oid <> %(view)s
+                 AND NOT (c.relnamespace IN (SELECT oid FROM pg_namespace WHERE nspname = ANY(%(readable)s))
+                          AND c.relkind IN ('r', 'p', 'f'))""",
+            {"rels": sorted(rels), "view": view, "readable": readable},
+        )
+        refused += cur.fetchall()
+    if acting:
+        kind, identity = sorted(acting)[0]
+        raise IdentifierCheckError(f"it calls {kind} {identity}, which acts on or reads what is outside the row "
+                                   "it is evaluated for (a volatile function, or one that reads other tables, "
+                                   "sessions or the catalogs), and spec SQL may not")
     if refused:
-        kind, identity = refused[0]
+        kind, identity = sorted(refused)[0]
         raise IdentifierCheckError(f"it uses {kind} {identity}, whose reads the check cannot follow; only the "
                                    "tables of the source, ETL and vocabulary schemas, the database's own functions "
                                    "and the build's helper functions may be used")
@@ -139,8 +220,12 @@ def source_reads(
             # EXPLAIN does the same): the ones a site installed may be from an older release
             with conn.transaction():
                 create_etl_tables(conn, schemas)
+            role = cfg.target.etl_role if cfg is not None else None
+            if role:  # names resolve as they do for the build's steps, which run as this role
+                execute(conn, f"SET LOCAL ROLE {qi(role)}")
             apply_session(conn, cfg)  # the SQL is read as the build reads it
             _check_canary(conn, tag)
+            _calls_canary(conn, tag)
             view = _create_view(conn, f"omop_agent_reads_{tag}", select)
             _refuse_what_cannot_be_followed(conn, schemas, view)
             with conn.cursor(row_factory=tuple_row) as cur:
@@ -203,3 +288,63 @@ def identifier_reads(
         elif schema == schemas.etl and (table, column) in KEY_COPIES:
             out.add(f"{schema}.{table}.{column} (a copy of a source key, which may be one)")
     return sorted(out)
+
+
+# how the validator, the repair agent and the build name a refusal of the scope check
+SCOPE_REFUSED = "its SQL may use only the project's source, ETL and vocabulary tables and the allowed functions"
+
+
+SQL_UNREADABLE = "the database cannot read its SQL"
+
+
+class SQLScopeError(Exception):
+    """The SQL of a mapping or key uses something outside its project (``refused``), or the
+    database could not read it (it does not compile, or the check could not run): either way it is
+    not planned or run. ``str()`` is the reason, with :data:`SCOPE_REFUSED` or :data:`SQL_UNREADABLE`
+    in front."""
+
+    def __init__(self, detail: str, refused: bool = True) -> None:
+        super().__init__(f"{SCOPE_REFUSED if refused else SQL_UNREADABLE}: {detail}")
+        self.detail = detail
+        self.refused = refused
+
+
+def mapping_scope(conn: psycopg.Connection, schemas: Schemas, tm: TableMapping, cfg: ProjectConfig | None = None,
+                  timeout_ms: int = TIMEOUT_MS) -> None:
+    """Raise :class:`SQLScopeError` unless all the SQL of ``tm`` (every field, the joins with their
+    conditions, the filter and the dedup order) reads only the project's source, ETL and vocabulary
+    schemas and calls only what :func:`_refuse_what_cannot_be_followed` allows. The database says
+    what the query uses: it is put in a temporary view that is never executed and always rolled back."""
+    exprs = [f.expression for f in tm.fields
+             if f.kind not in ("null", "auto_id") and f.expression and f.expression.strip()]
+    select = "SELECT " + (",\n".join(f"{paren(e)} AS c{n}" for n, e in enumerate(exprs)) or "1")
+    if tm.dedup_order and tm.dedup_order.strip():  # where the build writes it (compiler: RANK() OVER)
+        select += f",\n RANK() OVER (ORDER BY {tm.dedup_order}) AS dedup"
+    _check_scope(conn, schemas, f"{select}\n{source_from_sql(tm, cfg.etl if cfg is not None else None)}",
+                 cfg, timeout_ms)
+
+
+def key_scope(conn: psycopg.Connection, schemas: Schemas, key: KeySpec, cfg: ProjectConfig | None = None,
+              timeout_ms: int = TIMEOUT_MS) -> None:
+    """:func:`mapping_scope` for a person or visit key."""
+    _check_scope(conn, schemas, f"SELECT ({key.expression})::text FROM {source_ref(key.table)}", cfg, timeout_ms)
+
+
+def _check_scope(conn: psycopg.Connection, schemas: Schemas, sql: str, cfg: ProjectConfig | None,
+                 timeout_ms: int) -> None:
+    try:
+        with rollback_only(conn, timeout_ms):
+            with conn.transaction():  # the helpers this release defines, as the build installs them
+                create_etl_tables(conn, schemas)
+            role = cfg.target.etl_role if cfg is not None else None
+            if role:  # names resolve as they do for the build's steps, which run as this role
+                execute(conn, f"SET LOCAL ROLE {qi(role)}")
+            apply_session(conn, cfg)  # the SQL is read as the build reads it
+            tag = uuid.uuid4().hex[:12]
+            _calls_canary(conn, tag)
+            view = _create_view(conn, f"omop_agent_scope_{tag}", schemas.render(sql))
+            _refuse_what_cannot_be_followed(conn, schemas, view)
+    except IdentifierCheckError as e:
+        raise SQLScopeError(str(e)) from e
+    except psycopg.Error as e:  # read by the parser only: its errors quote the SQL, not the data
+        raise SQLScopeError(short_error(e), refused=False) from e
