@@ -386,6 +386,31 @@ measures the build on synthetic sources of a million people and a full Athena vo
 
 ## Upgrading
 
+**The model server's API key is sent only over https or to this machine.** With a key set
+(`OMOP_AGENT_LLM_API_KEY` or `llm.api_key_env`) and an `llm.base_url` that is plain `http://` to
+another machine, every model call now fails with a message saying so, and `omop-agent llm-check`
+reports it. Use an `https://` address, or set `llm.allow_http_key: true` in the project's
+`omop_agent.yaml` if the network between the two machines is yours. The bundle's `llm` service
+(`http://llm:8080/v1`, no key) is not affected.
+
+**Sign-in remembers the browsers an account has used.** A successful sign-in sets a second
+cookie, `omop_agent_device`, sent only to `/login`. Repeated failed sign-ins for an account from
+other places no longer lock its owner out of a browser that has signed in to it before; they
+still lock every other browser for 15 minutes. Changing the web app's secret key makes every
+browser a new one again.
+
+**The mapping memory records each project's privacy settings.** The first run of the new version
+adds two columns to the memory file (`mapping.memory_path`) and makes it readable by its owner
+only (0600; a folder it creates is 0700). A remembered term's description now goes into another
+project's prompts only if the project that recorded it lets its values reach a model
+(`privacy.send_values_to_llm`, and a `provider` other than `none`) and the term was seen at least
+as often as the receiving project's `privacy.min_cell_count`. Entries written by an earlier version
+carry neither, so their descriptions stay out of prompts until their project records its mappings
+again (`omop-agent mapping-memory`, or its next mapping stage); their concepts are still offered.
+An explanation of a mapping reused from another project names that project, no longer its
+reviewer. An earlier version of omop-agent can still read the file, but can no longer record in it
+(its `mapping memory ... not updated` message is logged and the run goes on).
+
 **The check that keeps direct identifiers out of the CDM now asks the database.** The design
 validator, the repair agent and the mapper used to find identifiers by reading the SQL for
 `alias.column`; they now also ask PostgreSQL which source columns each loaded value reads
