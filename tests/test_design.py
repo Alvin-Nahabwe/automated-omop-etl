@@ -1378,6 +1378,7 @@ _INCOMPLETE = [
     "xE'\\''",  # the E does not start a token, so the string is a plain one, and a quote is left open
     "x --\r'",  # a line comment ends at a carriage return too
     "E'a'\n'\\'",  # a string continued on the next line keeps the backslash escapes of E''
+    "'a'\n'b'",  # a string continued on another line, refused even when it is complete
     "\u20acE'\\''",  # a non-ASCII character is part of a name, so E'' does not start here
     "\u00a0E'\\''",
 ]
@@ -1410,17 +1411,77 @@ def test_a_complete_fragment_is_not_refused_as_incomplete(fragment):
     assert not any("not complete on its own" in x for x in fragment_issues(fragment)), fragment
 
 
-@pytest.mark.parametrize("fragment", [
-    "E''\n'\\' ' || current_setting('server_version') || E'\\''",
-    "i.sex --\r || current_setting('data_directory')",
-    "$\u20ac$'$\u20ac$ || current_setting('server_version') || $\u20ac$'$\u20ac$",
-    "$\u00a0$ x $\u00a0$",
+@pytest.mark.parametrize("fragment, issue", [
+    ("E''\n'\\' ' || current_setting('server_version') || E'\\''", "current_setting"),
+    ("i.sex --\r || current_setting('data_directory')", "current_setting"),
+    ("$\u20ac$'$\u20ac$ || current_setting('server_version') || $\u20ac$'$\u20ac$", "dollar"),
+    ("$\u00a0$ x $\u00a0$", "dollar"),
+    ("1 /* /* */ ' */ || current_setting('server_version') || /* ' */ ''", "current_setting"),
+    ("$E'\\'' || current_setting('server_version') || '", "current_setting"),
 ])
-def test_the_static_checks_read_strings_and_comments_as_postgresql_does(fragment):
-    """No string, comment or dollar quote may hide a call from the static checks."""
+def test_the_static_checks_read_strings_and_comments_as_postgresql_does(fragment, issue):
+    """No string, comment or dollar quote may hide a call from the static checks: each case is
+    refused for the call or the dollar quote itself, not only for some other reason."""
     from omop_agent.sqlguard import fragment_issues
 
-    assert fragment_issues(fragment), fragment
+    assert any(issue in i for i in fragment_issues(fragment)), (fragment, fragment_issues(fragment))
+
+
+@pytest.mark.parametrize("sql, code, not_code", [
+    ("x /* a /* b */ c */ || y", "|| y", "c"),
+    ("i.sex || /* /* */ ' */ i.first_name || /* ' */ ''", "i.first_name", "'"),
+    ("a$E'b' || y", "|| y", "b"),
+    ("$E'\\'' || y || '", "|| y ||", "\\"),
+    ("x --\r y", "y", "--"),
+    ("'it''s' || y", "|| y", "s"),
+    ("\"it\"\"s\" || y", "|| y", "\""),
+    ("x$a$ || y || z$a$", "|| y ||", "#"),  # a '$' inside a name opens no dollar quote
+    ("x || E'a' || y", "|| y", "E"),  # the E of E'' belongs to the string
+])
+def test_code_text_is_what_postgresql_reads_as_code(sql, code, not_code):
+    """strip_literals and code_text, which the static checks and the privacy check read, keep
+    exactly the text PostgreSQL reads as code."""
+    from omop_agent.sqlguard import code_text, strip_literals
+
+    for read in (strip_literals(sql), code_text(sql)):
+        assert code in read, (sql, read)
+    assert not_code not in strip_literals(sql), (sql, strip_literals(sql))
+
+
+def test_code_text_reads_a_doubled_quote_in_a_quoted_name_as_one_quote():
+    from omop_agent.sqlguard import code_text
+
+    assert code_text('"a""b" || y') == 'a"b || y'
+
+
+# pieces placed around a call to build fragments whose call PostgreSQL may or may not run
+_JUNK = ["'", '"', "E'", "$E'", "--", "/*", "*/", "\\", "\n", "\r", " ", "''", "x", "/* /* */"]
+
+
+@pytest.mark.postgres
+def test_every_call_postgresql_runs_is_seen_by_the_static_checks(pg):
+    """Differential: no fragment the guard accepts runs a call the static checks did not see."""
+    import itertools
+
+    from omop_agent.sqlguard import fragment_issues
+
+    conn, _ = pg
+    marker = "current_setting('server_version')"
+    version = conn.execute("SHOW server_version").fetchone()["server_version"]
+    pieces = ["".join(p) for k in range(4) for p in itertools.product(_JUNK, repeat=k)]
+    ran = []
+    for a, b in itertools.product(pieces, ["", *_JUNK]):
+        for fragment in (f"'' || {a} {marker} {b} || ''", f"'' || {a} || {marker} || {b} || ''"):
+            if fragment_issues(fragment):
+                continue
+            try:
+                with conn.transaction():
+                    value = conn.execute(f"SELECT ({fragment}\n)::text AS v").fetchone()["v"]
+            except psycopg.Error:
+                continue
+            if value and value.startswith(version):
+                ran.append(fragment)
+    assert ran == []
 
 
 @pytest.mark.postgres

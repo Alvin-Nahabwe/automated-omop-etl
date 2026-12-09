@@ -15,28 +15,23 @@ from __future__ import annotations
 
 import re
 
-# Literals ('...', E'...', $tag$...$tag$), quoted identifiers ("...") and comments are removed
-# before scanning, so a column called "comment" or a string containing ';' is not a problem. They
-# are lexed as PostgreSQL does with standard_conforming_strings on (the default, and pinned for
-# spec SQL by etl.session): a backslash escapes only inside E'...', so '\' is a whole string.
-# The E must start a token: in name'\' it ends the type name and the string is a plain one. Any
-# non-ASCII character can be part of a name or a dollar-quote tag, and a line comment ends at a
-# carriage return as well as a newline.
-_TAG_CHAR = "A-Za-z0-9_\x80-\U0010ffff"
-_NAME_CHAR = _TAG_CHAR + "$"
-_STRIP = re.compile(
-    rf"(?P<dollar>\$(?P<tag>[{_TAG_CHAR}]*)\$.*?\$(?P=tag)\$)"
-    rf"|(?<![{_NAME_CHAR}])[Ee]'(?:[^'\\]|\\.|'')*'"
-    r"|'(?:[^']|'')*'"
-    r'|"(?:[^"]|"")*"'
-    r"|--[^\n\r]*"
-    r"|/\*.*?\*/",
-    re.S,
-)
-# A dollar quote opens with $tag$, the tag possibly empty.
-_DOLLAR_QUOTE = re.compile(rf"\$[{_TAG_CHAR}]*\$")
-# Two strings with only white space and line comments between them, a line break among it, are one
-# string to PostgreSQL, read with the escapes of the first.
+# Literals ('...', E'...', $tag$...$tag$), quoted identifiers ("...") and comments are read by
+# one scanner (_scan) and left out before the checks below read the text, so a column called
+# "comment" or a string containing ';' is not a problem. The scanner follows PostgreSQL's lexer
+# (src/backend/parser/scan.l) with standard_conforming_strings on, which is the default and is
+# pinned for spec SQL by etl.session:
+# - block comments nest, and a line comment ends at a line break or a carriage return;
+# - a backslash escapes only inside E'...', and the E must start a token: in name'\' it ends the
+#   type name and the string is a plain one;
+# - any non-ASCII character can be part of a name or of a dollar-quote tag, and a '$' inside a name
+#   does not open a dollar quote;
+# - a string followed by white space with a line break in it, then another string, continues as
+#   one string with the escapes of the first.
+_NAME_START = re.compile(r"[A-Za-z_\x80-\U0010ffff]")
+_NAME_PART = re.compile(r"[A-Za-z0-9_$\x80-\U0010ffff]")
+_DOLLAR_OPEN = re.compile(r"\$(?:[A-Za-z_\x80-\U0010ffff][A-Za-z0-9_\x80-\U0010ffff]*)?\$")
+# Any text shaped like a dollar-quote delimiter, wherever it is: fragment_issues refuses them all.
+_DOLLAR_QUOTE = re.compile(r"\$[A-Za-z0-9_\x80-\U0010ffff]*\$")
 _CONTINUED = re.compile(r"[ \t\f\v]*(?:--[^\n\r]*)?[\n\r](?:[ \t\n\r\f\v]+|--[^\n\r]*[\n\r])*'")
 _DENIED_FUNCTIONS = re.compile(
     r"(?<![.\w])(pg_read_file|pg_read_binary_file|pg_ls_\w+|pg_stat_file|lo_import|lo_export|lo_get|lo_put|"
@@ -67,62 +62,110 @@ _DENIED_WORDS = re.compile(
     r"(?<![.\w])(insert|update|delete|truncate|drop|alter|create|grant|revoke|copy|vacuum)\b",
     re.I,
 )
-_QUOTED_NAME = re.compile(r'"((?:[^"]|"")*)"')
 # The U& prefix of a Unicode-escaped identifier or string (U&"\006Fmop_count"), whose escapes can
 # spell any name: such names are refused rather than decoded.
 _UNICODE_PREFIX = re.compile(r"(?:^|[^\w$])U&$", re.I)
 
 
-def _incomplete(sql: str) -> str | None:
-    """Why ``sql`` cannot be read on its own, or None when it can. A fragment is checked on its own
-    and joined with other text to run, so a comment, string or quoted name left open would carry
-    into that text, and a string continued on another line reads differently from its parts. Read
-    with PostgreSQL's rules for comments (block comments nest; a line comment ends at a line break
-    or carriage return), strings (a backslash escapes only inside E'...') and names. Dollar quotes
-    are not followed here: fragment_issues refuses them."""
-    i, n = 0, len(sql)
-    while i < n:
-        two = sql[i:i + 2]
-        if two == "--":
-            end = min((e for e in (sql.find("\n", i), sql.find("\r", i)) if e >= 0), default=n)
-            i = end + 1
-        elif two == "/*":
-            depth, i = 1, i + 2
-            while depth and i < n:
-                if sql.startswith("/*", i):
-                    depth, i = depth + 1, i + 2
-                elif sql.startswith("*/", i):
-                    depth, i = depth - 1, i + 2
-                else:
-                    i += 1
-            if depth:
-                return "leaves a comment open"
-        elif sql[i] in "'\"":
-            quote = sql[i]
-            escapes = quote == "'" and i > 0 and sql[i - 1] in "Ee" and (i < 2 or not re.match(f"[{_NAME_CHAR}]", sql[i - 2]))
-            i += 1
-            while True:
-                if i >= n:
-                    return "leaves a string open" if quote == "'" else "leaves a quoted name open"
-                if escapes and sql[i] == "\\":
-                    i += 2
-                elif sql[i] == quote:
-                    if sql[i + 1:i + 2] == quote:
-                        i += 2
-                    else:
-                        i += 1
-                        if quote == "'" and _CONTINUED.match(sql, i):
-                            return "continues a string on another line"
-                        break
-                else:
-                    i += 1
+def _continues_name(sql: str, i: int, floor: int) -> bool:
+    """Whether the character at ``i`` belongs to a name that starts before it: the run of name
+    characters right before ``i`` (not reaching back past ``floor``) starts like a name."""
+    j = i
+    while j > floor and _NAME_PART.match(sql[j - 1]):
+        j -= 1
+    return j < i and bool(_NAME_START.match(sql[j]))
+
+
+def _string_end(sql: str, i: int, escapes: bool) -> int | None:
+    """The index after the quote that closes the string opened at ``sql[i]``, or None."""
+    j, n = i + 1, len(sql)
+    while j < n:
+        if escapes and sql[j] == "\\":
+            j += 2
+        elif sql[j] == "'":
+            if sql[j + 1:j + 2] != "'":
+                return j + 1
+            j += 2
         else:
-            i += 1
+            j += 1
     return None
 
 
+def _scan(sql: str) -> tuple[list[tuple[str, int, int]], str | None]:
+    """The comments, strings, quoted names and dollar quotes of ``sql`` as (kind, start, end), in
+    order, and why ``sql`` cannot be read on its own (None when it can). A fragment is checked on
+    its own and joined with other text to run, so a comment, string or quoted name left open would
+    carry into that text, and a string continued on another line reads differently from its parts.
+    Scanning stops where something is left open; the rest is read as code."""
+    segments: list[tuple[str, int, int]] = []
+    continued = False
+    i, n = 0, len(sql)
+    while i < n:
+        floor = segments[-1][2] if segments else 0
+        if sql.startswith("--", i):
+            end = min((e for e in (sql.find("\n", i), sql.find("\r", i)) if e >= 0), default=n)
+            segments.append(("comment", i, end))
+            i = end
+        elif sql.startswith("/*", i):
+            depth, j = 1, i + 2
+            while depth and j < n:
+                if sql.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif sql.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            if depth:
+                return segments, "leaves a comment open"
+            segments.append(("comment", i, j))
+            i = j
+        elif sql[i] == "'":
+            escapes = i > floor and sql[i - 1] in "Ee" and not _continues_name(sql, i - 1, floor)
+            start, j = (i - 1 if escapes else i), i
+            while True:
+                end = _string_end(sql, j, escapes)
+                if end is None:
+                    return segments, "leaves a string open"
+                if not (more := _CONTINUED.match(sql, end)):
+                    break
+                continued, j = True, more.end() - 1
+            segments.append(("string", start, end))
+            i = end
+        elif sql[i] == '"':
+            j = i + 1
+            while (close := sql.find('"', j)) >= 0 and sql.startswith('""', close):
+                j = close + 2
+            if close < 0:
+                return segments, "leaves a quoted name open"
+            segments.append(("name", i, close + 1))
+            i = close + 1
+        elif sql[i] == "$" and not _continues_name(sql, i, floor) and (tag := _DOLLAR_OPEN.match(sql, i)):
+            close = sql.find(tag.group(0), tag.end())
+            if close < 0:
+                return segments, "leaves a dollar quote open"
+            segments.append(("dollar", i, close + len(tag.group(0))))
+            i = close + len(tag.group(0))
+        else:
+            i += 1
+    return segments, ("continues a string on another line" if continued else None)
+
+
+def _incomplete(sql: str) -> str | None:
+    return _scan(sql)[1]
+
+
+def _replace_segments(sql: str, keep_names: bool) -> str:
+    parts, at = [], 0
+    for kind, start, end in _scan(sql)[0]:
+        parts.append(sql[at:start])
+        parts.append(sql[start + 1:end - 1].replace('""', '"') if keep_names and kind == "name" else " ")
+        at = end
+    parts.append(sql[at:])
+    return "".join(parts)
+
+
 def strip_literals(sql: str) -> str:
-    return _STRIP.sub(" ", sql)
+    return _replace_segments(sql, keep_names=False)
 
 
 def code_text(sql: str) -> str:
@@ -133,14 +176,13 @@ def code_text(sql: str) -> str:
 def _unquote_names(sql: str) -> str:
     """``sql`` with string literals and comments removed and quoted identifiers unquoted, so a
     quoted name ("pg_catalog"."set_config"(...)) is seen as the schema or function it names."""
-    kept = _STRIP.sub(lambda m: m.group(0) if m.group(0).startswith('"') else " ", sql)
-    return _QUOTED_NAME.sub(lambda m: m.group(1).replace('""', '"'), kept)
+    return _replace_segments(sql, keep_names=True)
 
 
 def _unicode_escapes(sql: str) -> bool:
     return any(
-        m.group(0)[0] in "'\"" and _UNICODE_PREFIX.search(sql[max(0, m.start() - 3) : m.start()])
-        for m in _STRIP.finditer(sql)
+        kind in ("string", "name") and _UNICODE_PREFIX.search(sql[max(0, start - 3) : start])
+        for kind, start, _ in _scan(sql)[0]
     )
 
 
