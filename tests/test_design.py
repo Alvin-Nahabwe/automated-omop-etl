@@ -6,6 +6,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+import psycopg
 import pytest
 import yaml
 
@@ -1364,13 +1365,25 @@ def test_spec_sql_cannot_read_through_text_queries_or_the_catalog(sql, name):
     assert any(name in i for i in issues), issues
 
 
-@pytest.mark.parametrize("fragment", [
+# fragments PostgreSQL leaves open (an unterminated comment, string or quoted name), or reads in a
+# way a single fragment's checks cannot follow (a string continued on another line)
+_INCOMPLETE = [
     "x /* note",
     "x /* outer /* inner */ still open",
     "'Nakato",
     "E'it\\'s",
     '"first_name',
-])
+    "'it''s",
+    "E'a''\\'",  # a doubled quote stays inside the string, so the escaped quote leaves it open
+    "xE'\\''",  # the E does not start a token, so the string is a plain one, and a quote is left open
+    "x --\r'",  # a line comment ends at a carriage return too
+    "E'a'\n'\\'",  # a string continued on the next line keeps the backslash escapes of E''
+    "\u20acE'\\''",  # a non-ASCII character is part of a name, so E'' does not start here
+    "\u00a0E'\\''",
+]
+
+
+@pytest.mark.parametrize("fragment", _INCOMPLETE)
 def test_a_fragment_must_be_complete_on_its_own(fragment):
     """A comment, string or quoted name left open in one fragment would run on into the text that
     follows it, which differs between the SQL the checks read and the SQL the build runs."""
@@ -1387,11 +1400,47 @@ def test_a_fragment_must_be_complete_on_its_own(fragment):
     "x -- a note at the end",
     "'/* not a comment'",
     "x - -1",
+    "x -- it's",
+    "'\\'",
+    "'a' || 'b'",
 ])
 def test_a_complete_fragment_is_not_refused_as_incomplete(fragment):
     from omop_agent.sqlguard import fragment_issues
 
     assert not any("not complete on its own" in x for x in fragment_issues(fragment)), fragment
+
+
+@pytest.mark.parametrize("fragment", [
+    "E''\n'\\' ' || current_setting('server_version') || E'\\''",
+    "i.sex --\r || current_setting('data_directory')",
+    "$\u20ac$'$\u20ac$ || current_setting('server_version') || $\u20ac$'$\u20ac$",
+    "$\u00a0$ x $\u00a0$",
+])
+def test_the_static_checks_read_strings_and_comments_as_postgresql_does(fragment):
+    """No string, comment or dollar quote may hide a call from the static checks."""
+    from omop_agent.sqlguard import fragment_issues
+
+    assert fragment_issues(fragment), fragment
+
+
+@pytest.mark.postgres
+def test_every_fragment_postgresql_leaves_open_is_refused(pg):
+    """Differential: each fragment the server reports as unterminated is refused by the guard."""
+    from omop_agent.sqlguard import fragment_issues
+
+    conn, _ = pg
+    corpus = _INCOMPLETE + ["x /* a */ + 1", "'a' || 'b'", "x -- note", "$$ a", "$t$ a", "'a'\n'b'", "U&'a",
+                            "B'01", "X'0f", "N'a", "x /*/ y", "x */ y", "e'\\\\'", "\"a\"\"b"]
+    left_open = []
+    for fragment in corpus:
+        try:
+            with conn.transaction():
+                conn.execute(f"SELECT {fragment}\n")
+        except psycopg.Error as e:
+            if "unterminated" in str(e):
+                left_open.append(fragment)
+    assert left_open, "the corpus must hold fragments the server leaves open"
+    assert [f for f in left_open if not fragment_issues(f)] == []
 
 
 def test_a_comment_opened_in_one_field_and_closed_in_another_is_refused():

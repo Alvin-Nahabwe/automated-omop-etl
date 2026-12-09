@@ -218,9 +218,10 @@ key it refuses, or whose SQL the database cannot read, is never `EXPLAIN`ed), in
 edit check right after the static checks, in the build before any table is emptied (a refused
 mapping's steps are not run), and before the coverage measure that runs the repaired spec. The SQL
 guard (`sqlguard.py`) still refuses by name first; the two checks overlap on purpose. The guard
-also refuses a fragment that leaves a comment, a string or a quoted name open at its end: each
-fragment must be complete on its own. What the design validator sends back to the designing model
-is redacted as the repair agent's errors are (`redact_error`): a database error can quote a value.
+also refuses a fragment that leaves a comment, a string or a quoted name open at its end, or that
+continues a string on another line: each fragment must be complete on its own. What the design
+validator sends back to the designing model is redacted as the repair agent's errors are
+(`redact_error`): a database error can quote a value.
 Not done: a database role per project, which would stop by privilege what neither check names
 (`docs/deferred.md`, row 39), and reading the compiled statement instead of one built from the
 mapping (row 40).

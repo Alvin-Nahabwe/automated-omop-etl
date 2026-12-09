@@ -19,16 +19,25 @@ import re
 # before scanning, so a column called "comment" or a string containing ';' is not a problem. They
 # are lexed as PostgreSQL does with standard_conforming_strings on (the default, and pinned for
 # spec SQL by etl.session): a backslash escapes only inside E'...', so '\' is a whole string.
-# The E must start a token: in name'\' it ends the type name and the string is a plain one.
+# The E must start a token: in name'\' it ends the type name and the string is a plain one. Any
+# non-ASCII character can be part of a name or a dollar-quote tag, and a line comment ends at a
+# carriage return as well as a newline.
+_TAG_CHAR = "A-Za-z0-9_\x80-\U0010ffff"
+_NAME_CHAR = _TAG_CHAR + "$"
 _STRIP = re.compile(
-    r"(?P<dollar>\$(?P<tag>[A-Za-z_]*)\$.*?\$(?P=tag)\$)"
-    r"|(?<![\w$])[Ee]'(?:[^'\\]|\\.|'')*'"
+    rf"(?P<dollar>\$(?P<tag>[{_TAG_CHAR}]*)\$.*?\$(?P=tag)\$)"
+    rf"|(?<![{_NAME_CHAR}])[Ee]'(?:[^'\\]|\\.|'')*'"
     r"|'(?:[^']|'')*'"
     r'|"(?:[^"]|"")*"'
-    r"|--[^\n]*"
+    r"|--[^\n\r]*"
     r"|/\*.*?\*/",
     re.S,
 )
+# A dollar quote opens with $tag$, the tag possibly empty.
+_DOLLAR_QUOTE = re.compile(rf"\$[{_TAG_CHAR}]*\$")
+# Two strings with only white space and line comments between them, a line break among it, are one
+# string to PostgreSQL, read with the escapes of the first.
+_CONTINUED = re.compile(r"[ \t\f\v]*(?:--[^\n\r]*)?[\n\r](?:[ \t\n\r\f\v]+|--[^\n\r]*[\n\r])*'")
 _DENIED_FUNCTIONS = re.compile(
     r"(?<![.\w])(pg_read_file|pg_read_binary_file|pg_ls_\w+|pg_stat_file|lo_import|lo_export|lo_get|lo_put|"
     r"dblink\w*|query_to_xml\w*|table_to_xml\w*|schema_to_xml\w*|database_to_xml\w*|cursor_to_xml\w*|"
@@ -65,16 +74,18 @@ _UNICODE_PREFIX = re.compile(r"(?:^|[^\w$])U&$", re.I)
 
 
 def _incomplete(sql: str) -> str | None:
-    """What ``sql`` leaves open at its end, lexed as PostgreSQL does (block comments nest; a
-    backslash escapes only inside E'...'), or None when it is complete. A fragment is checked on its
-    own and joined with other text to run, so an open comment, string or quoted name would carry
-    into that text. Dollar quotes are refused elsewhere."""
+    """Why ``sql`` cannot be read on its own, or None when it can. A fragment is checked on its own
+    and joined with other text to run, so a comment, string or quoted name left open would carry
+    into that text, and a string continued on another line reads differently from its parts. Read
+    with PostgreSQL's rules for comments (block comments nest; a line comment ends at a line break
+    or carriage return), strings (a backslash escapes only inside E'...') and names. Dollar quotes
+    are not followed here: fragment_issues refuses them."""
     i, n = 0, len(sql)
     while i < n:
         two = sql[i:i + 2]
         if two == "--":
-            end = sql.find("\n", i)
-            i = n if end < 0 else end + 1
+            end = min((e for e in (sql.find("\n", i), sql.find("\r", i)) if e >= 0), default=n)
+            i = end + 1
         elif two == "/*":
             depth, i = 1, i + 2
             while depth and i < n:
@@ -85,14 +96,14 @@ def _incomplete(sql: str) -> str | None:
                 else:
                     i += 1
             if depth:
-                return "a comment"
+                return "leaves a comment open"
         elif sql[i] in "'\"":
             quote = sql[i]
-            escapes = quote == "'" and i > 0 and sql[i - 1] in "Ee" and (i < 2 or not re.match(r"[\w$]", sql[i - 2]))
+            escapes = quote == "'" and i > 0 and sql[i - 1] in "Ee" and (i < 2 or not re.match(f"[{_NAME_CHAR}]", sql[i - 2]))
             i += 1
             while True:
                 if i >= n:
-                    return "a string" if quote == "'" else "a quoted name"
+                    return "leaves a string open" if quote == "'" else "leaves a quoted name open"
                 if escapes and sql[i] == "\\":
                     i += 2
                 elif sql[i] == quote:
@@ -100,6 +111,8 @@ def _incomplete(sql: str) -> str | None:
                         i += 2
                     else:
                         i += 1
+                        if quote == "'" and _CONTINUED.match(sql, i):
+                            return "continues a string on another line"
                         break
                 else:
                     i += 1
@@ -141,7 +154,7 @@ def fragment_issues(fragment: str | None) -> list[str]:
     if ";" in bare:
         issues.append("contains ';' (only a single expression is allowed)")
     if (left_open := _incomplete(fragment)) is not None:
-        issues.append(f"is not complete on its own: it leaves {left_open} open")
+        issues.append(f"is not complete on its own: it {left_open}")
     for pattern, text, template in (
         (_DENIED_FUNCTIONS, calls, "calls a function that is not allowed in ETL SQL: {}()"),
         (_INTERNAL_FUNCTIONS, calls, "calls an internal function of the build, which ETL SQL may not call: {}()"),
@@ -154,7 +167,7 @@ def fragment_issues(fragment: str | None) -> list[str]:
             if m.group(1).lower() not in seen:
                 seen.add(m.group(1).lower())
                 issues.append(template.format(m.group(1)))
-    if "$" in fragment and re.search(r"\$\w*\$", fragment):
+    if "$" in fragment and _DOLLAR_QUOTE.search(fragment):
         issues.append("dollar-quoted strings are not allowed")
     if _unicode_escapes(fragment):
         issues.append("Unicode-escaped names and strings (U&\"...\", U&'...') are not allowed")
