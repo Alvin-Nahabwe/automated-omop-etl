@@ -54,10 +54,14 @@ from .projects import Project, get_project, list_projects, schema_conflicts_for
 from .security import (
     APP_CSP,
     BASE_HEADERS,
+    DEVICE_COOKIE,
+    DEVICE_MAX_AGE_S,
     REPORT_CSP,
     LoginThrottle,
     csrf_ok,
     csrf_token,
+    device_cookie,
+    device_id,
     load_secret_key,
     safe_next,
 )
@@ -142,9 +146,10 @@ def create_app(
     templates = Jinja2Templates(env=env)
 
     app = FastAPI(title="omop-agent", docs_url=None, redoc_url=None, openapi_url=None)
+    signing_key = load_secret_key(data_dir, secret_key)
     app.add_middleware(
         SessionMiddleware,
-        secret_key=load_secret_key(data_dir, secret_key),
+        secret_key=signing_key,
         session_cookie="omop_agent_session",
         max_age=session_s,
         same_site="strict",
@@ -301,7 +306,8 @@ def create_app(
         name = typed if USERNAME.match(typed) else ""  # anything else is never logged or echoed
         password = form.get("password", "")
         ip = request.client.host if request.client else "?"
-        keys = throttle.keys(name or "?", ip)
+        device = device_id(signing_key, request.cookies.get(DEVICE_COOKIE), name) if name else None
+        keys = throttle.keys(name or "?", ip, device)
         nxt = safe_next(form.get("next"))
         if throttle.blocked(*keys):
             access_log("login_blocked", user=name or "(not a user name)", ip=ip)
@@ -322,7 +328,12 @@ def create_app(
         request.session.update({"user": user.name, "epoch": user.epoch, "iat": time.time()})
         csrf_token(request.session)
         access_log("login", user=user.name, ip=ip)
-        return redirect(nxt)
+        response = redirect(nxt)
+        response.set_cookie(
+            DEVICE_COOKIE, device_cookie(signing_key, user.name), max_age=DEVICE_MAX_AGE_S, path="/login",
+            httponly=True, samesite="strict", secure=secure_cookies,
+        )
+        return response
 
     @app.post("/logout")
     async def logout(request: Request):

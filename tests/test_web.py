@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import csv
 import os
 import re
@@ -922,3 +923,40 @@ def test_privacy_review_page(site):
         "llm: {provider: openai_compatible, base_url: 'http://llm:8080/v1', on_premises: true}"))
     page = client.get("/p/demo/privacy").text
     assert "Not needed" in page and "declared on premises" in page
+
+
+def test_an_account_attacked_from_elsewhere_still_signs_in_from_its_owners_browser(site):
+    """Failures from many addresses lock an account for browsers it has never signed in from, not
+    for the owner's own browser, which carries a signed device cookie from an earlier sign-in
+    (OWASP, "Slow Down Online Guessing Attacks with Device Cookies")."""
+    from omop_agent.web.security import DEVICE_COOKIE
+
+    client, *_ = site
+
+    def browser(ip: str) -> TestClient:
+        return TestClient(client.app, client=(ip, 50000))
+
+    owner = browser("10.0.0.9")
+    assert login(owner, "olive").status_code == 303
+    cookie = owner.cookies.get(DEVICE_COOKIE)
+    payload = base64.urlsafe_b64decode(cookie.split(".")[0] + "==").decode()
+    assert "olive" not in payload  # the account is named by a keyed hash
+    owner.post("/logout", data={"csrf_token": _csrf(owner, "/")}, follow_redirects=False)
+
+    for i in range(20):  # someone guessing olive's password from 20 addresses
+        assert login(browser(f"203.0.113.{i}"), "olive", "not the password").status_code == 401
+    assert login(browser("10.0.0.10"), "olive").status_code == 429  # a browser olive never used
+    assert login(owner, "olive").status_code == 303  # olive's own browser
+
+    # a device cookie exempts only the account it was issued for, and only when its signature holds
+    shared = browser("10.0.0.11")
+    assert login(shared, "rita").status_code == 303
+    assert login(shared, "olive").status_code == 429
+    forged = browser("10.0.0.12")
+    forged.cookies.set(DEVICE_COOKIE, cookie[:-4] + ("AAAA" if not cookie.endswith("AAAA") else "BBBB"))
+    assert login(forged, "olive").status_code == 429
+
+    # guessing from a stolen device cookie is limited like guessing from one address
+    for _ in range(5):
+        assert login(owner, "olive", "not the password").status_code == 401
+    assert login(owner, "olive").status_code == 429

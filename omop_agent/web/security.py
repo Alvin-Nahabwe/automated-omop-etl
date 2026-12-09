@@ -54,6 +54,42 @@ def csrf_ok(session: dict, submitted: str | None) -> bool:
     return bool(expected and submitted and hmac.compare_digest(str(expected), str(submitted)))
 
 
+# A browser that has signed in to an account gets a signed device cookie (OWASP, "Slow Down Online
+# Guessing Attacks with Device Cookies"). Sign-ins that carry a valid one for the account are limited
+# by that cookie alone, so failures from elsewhere, which lock the account for every other browser,
+# do not lock out its owner. The cookie names the account by a keyed hash, not by name.
+DEVICE_COOKIE = "omop_agent_device"
+DEVICE_MAX_AGE_S = 180 * 24 * 3600
+_DEVICE_SALT = "omop-agent device cookie"
+
+
+def _account_tag(secret_key: str, user: str) -> str:
+    return hmac.new(secret_key.encode(), f"device:{user}".encode(), "sha256").hexdigest()[:32]
+
+
+def device_cookie(secret_key: str, user: str) -> str:
+    """A new device cookie value for ``user`` (a fresh id at every sign-in)."""
+    from itsdangerous import URLSafeTimedSerializer
+
+    data = {"a": _account_tag(secret_key, user), "d": secrets.token_urlsafe(16)}
+    return URLSafeTimedSerializer(secret_key, salt=_DEVICE_SALT).dumps(data)
+
+
+def device_id(secret_key: str, value: str | None, user: str) -> str | None:
+    """The id of a device cookie issued for ``user`` and not older than DEVICE_MAX_AGE_S, else None."""
+    from itsdangerous import BadData, URLSafeTimedSerializer
+
+    if not value:
+        return None
+    try:
+        data = URLSafeTimedSerializer(secret_key, salt=_DEVICE_SALT).loads(value, max_age=DEVICE_MAX_AGE_S)
+    except BadData:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("d"), str):
+        return None
+    return data["d"] if hmac.compare_digest(str(data.get("a", "")), _account_tag(secret_key, user)) else None
+
+
 class LoginThrottle:
     """Locks sign-in out for a while after repeated failures.
 
@@ -63,9 +99,11 @@ class LoginThrottle:
     * ``user``: 20, from anywhere. Slows guessing one account from many places, without letting
       a few typos from someone else's machine lock its owner out.
     * ``ip``: 30, for any names. Slows one machine trying many accounts.
+    * ``device`` (a browser with a device cookie for the account): 5. Such a sign-in is limited by
+      this key only, so the three above, which anyone can trip, do not stop the account's owner.
     """
 
-    LIMITS = {"pair": 5, "user": 20, "ip": 30}
+    LIMITS = {"pair": 5, "user": 20, "ip": 30, "device": 5}
 
     def __init__(self, window_s: float = 900, lockout_s: float = 900, limits: dict[str, int] | None = None):
         self.window_s, self.lockout_s = window_s, lockout_s
@@ -75,7 +113,9 @@ class LoginThrottle:
         self._lock = threading.Lock()
 
     @staticmethod
-    def keys(user: str, ip: str) -> tuple[str, str, str]:
+    def keys(user: str, ip: str, device: str | None = None) -> tuple[str, ...]:
+        if device:
+            return (f"device:{user}|{device}",)
         return (f"pair:{user}|{ip}", f"user:{user}", f"ip:{ip}")
 
     def blocked(self, *keys: str) -> bool:
@@ -101,7 +141,7 @@ class LoginThrottle:
     def success(self, *keys: str) -> None:
         with self._lock:
             for k in keys:
-                if k.startswith("pair:"):  # a success clears only this user's own record
+                if k.startswith(("pair:", "device:")):  # a success clears only this user's own record
                     self._fails.pop(k, None)
                     self._locked_until.pop(k, None)
 
