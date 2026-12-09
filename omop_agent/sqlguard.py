@@ -148,10 +148,6 @@ def _scan(sql: str) -> tuple[list[tuple[str, int, int]], str | None]:
     return segments, ("continues a string on another line" if continued else None)
 
 
-def _incomplete(sql: str) -> str | None:
-    return _scan(sql)[1]
-
-
 def _replace_segments(sql: str, segments: list[tuple[str, int, int]], names: str) -> str:
     """``sql`` with its strings, comments and dollar quotes blanked, and its quoted names blanked
     (``names="blank"``), unquoted ("unquote") or kept as written ("keep")."""

@@ -1582,7 +1582,7 @@ def test_repair_checks_before_it_plans_or_counts(repair_env, monkeypatch):
     assert order and order[0] == "check", order
 
 
-def test_the_repair_agents_sql_words_include_quoted_names():
+def test_the_repair_agent_reads_quoted_names_as_columns_but_not_as_known_identifiers():
     """Which columns a mapping reads is read from its SQL with quoted names as the names they are,
     strings and comments left out."""
     from omop_agent.quality.repair import _context_identifiers, _tokens
@@ -1593,6 +1593,7 @@ def test_the_repair_agents_sql_words_include_quoted_names():
 
 
 def test_an_error_echoing_a_value_the_sql_quotes_as_a_name_is_redacted():
+    """A quoted name in the SQL can hold any text, so an error that echoes it is redacted."""
     from omop_agent.quality.repair import WITHHELD, redact_error
 
     out = redact_error('time zone "Wafula Mwangi" not recognized', context='SELECT 1 AS "Wafula Mwangi"')
