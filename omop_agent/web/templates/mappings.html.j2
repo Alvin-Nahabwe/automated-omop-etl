@@ -69,8 +69,8 @@
       <span>{{ badge(d.status|lower) }}</span>
       <span><span class="code">{{ d.source_code }}</span>{% if d.source_name and d.source_name != d.source_code %}<br><span class="muted small">{{ d.source_name }}</span>{% endif %}
         {% if not vocab %}<br><span class="muted small">{{ d.source_vocabulary_id }}</span>{% endif %}
-        <span class="muted small show-sm">{{ '{:,}'.format(d.frequency) }} records</span></span>
-      <span class="n hide-sm">{{ '{:,}'.format(d.frequency) }}</span>
+        <span class="muted small show-sm">{{ records(d) }} records</span></span>
+      <span class="n hide-sm">{{ records(d) }}</span>
       <span class="target">{% if d.target_concept_id %}<strong>{{ d.target_concept_id }}</strong> {{ d.target_concept_name or '' }}<br><span class="muted small">{{ d.target_vocabulary_id or '' }} · {{ d.target_domain_id or '' }}</span>{% else %}<span class="muted">no standard concept</span>{% endif %}</span>
       <span class="n hide-sm">{{ '%.2f'|format(d.confidence) }}</span>
     </summary>

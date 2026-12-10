@@ -540,12 +540,43 @@ def test_shareable_report_withholds_values_in_database_errors():
     assert out["mapping"]["rationale"] == 'kept "Hemoglobin"'  # only error fields are touched
 
 
+def test_shareable_report_withholds_values_in_the_vocabulary_checks_errors():
+    """Two of the vocabulary checks' issues end with the database's error (vocab/evaluate.py): the
+    shareable copy, which viewers of the web app get, withholds its values and keeps the rest."""
+    from omop_agent.report.inspection import _vocab_section
+
+    ev = {"issues": [
+        'drug_exposure.drug_concept_id: coverage query failed: invalid input syntax for type integer: "KH000123"',
+        'Vocabulary tables could not be read in schema t_vocab: invalid input syntax for type date: "31/02/1990"',
+        "condition_occurrence.condition_concept_id: 42.0% of 1,234 records (ICD10 codes from dx) map to a standard concept",
+    ]}
+    full, shared = _vocab_section(ev, 5), _vocab_section(ev, 5, shareable=True)
+    assert "KH000123" in str(full["issues"]) and "31/02/1990" in str(full["issues"])
+    assert "KH000123" not in str(shared["issues"]) and "31/02/1990" not in str(shared["issues"])
+    assert shared["issues"][0].startswith("drug_exposure.drug_concept_id: coverage query failed: invalid input syntax")
+    assert shared["issues"][1].startswith("Vocabulary tables could not be read in schema t_vocab: ")
+    assert shared["issues"][2] == ev["issues"][2]  # an issue without an error keeps its numbers
+
+
 def test_shareable_report_withholds_values_in_the_stage_timeline(full_ws):
     cfg, ws = full_ws
     ws.mark("vocab_map", "failed", error='invalid input syntax for type integer: "Wanjiku Otieno 0712345678"')
     for shareable in (False, True):
         timeline = str(collect_report_data(cfg, ws, shareable=shareable)["timeline"])
         assert ("Wanjiku" in timeline) is not shareable
+
+
+def test_shareable_report_leaves_out_approvers_notes(full_ws):
+    """An approver's note is free text, which can quote a source value: the full report keeps it,
+    the shareable copy (both files) does not."""
+    from omop_agent.approvals import record_approval
+
+    cfg, ws = full_ws
+    record_approval(ws, "design", "alice", note="checked row of Wanjiku Otieno")
+    full = [p.read_text() for p in build_report(cfg, ws)]
+    share = [p.read_text() for p in build_report(cfg, ws, shareable=True)]
+    assert all("Wanjiku" in t for t in full)
+    assert all("Wanjiku" not in t and "alice" in t for t in share)  # who approved stays
 
 
 def test_report_counts_only_mappings_that_reach_the_cdm():

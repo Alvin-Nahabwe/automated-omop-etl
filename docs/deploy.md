@@ -232,9 +232,15 @@ Protection Act expects to be covered.
 
 | Role | Can |
 |---|---|
-| viewer | read everything: designs, mappings, run logs, reports, the audit trail |
+| viewer | read the designs, the mappings and the shareable report, and follow runs and the audit trail; not what can quote source data (see below) |
 | reviewer | also edit mappings and approve the design and the mappings |
 | operator | also start and stop pipeline runs |
+
+Viewers are not shown what can quote a value from the source data: a run's log and error messages,
+the messages of the design checks, the details of each activity other than names and states,
+reviewers' and approvers' notes, source codes and terms seen fewer than `privacy.min_cell_count`
+times, and the full report (they get the shareable copy). Give an account that needs them the
+reviewer role.
 
 Manage accounts on the server:
 

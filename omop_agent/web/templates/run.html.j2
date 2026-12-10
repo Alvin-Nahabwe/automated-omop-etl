@@ -27,6 +27,7 @@
 </section>
 <section class="card">
   <h2>Log</h2>
-  <pre class="log">{{ log or 'No output yet.' }}</pre>
+  {% if log_withheld %}<p class="muted">The log is shown to reviewers and operators only: it can quote source data.</p>
+  {% else %}<pre class="log">{{ log or 'No output yet.' }}</pre>{% endif %}
 </section>
 {% endblock %}

@@ -423,11 +423,12 @@ _PASS_HOW = {
 
 def _reviews(
     cfg: ProjectConfig, ws: Workspace, audit: list[dict[str, Any]], repairs: list[RepairAction] | None,
-    decisions: list[MappingDecision] | None,
+    decisions: list[MappingDecision] | None, shareable: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """The review gates as they stand for the CDM just built, and the caveats that qualify a PASS:
     artifacts nobody approved, or that changed after approval (for example by automatic repairs),
-    and unreviewed mappings that were loaded."""
+    and unreviewed mappings that were loaded. With ``shareable``, approvers' notes are left out:
+    they are free text, which can quote a source value."""
     from ..approvals import GATES, gate_state
     from ..privacy_review import not_needed_reason, refresh, sends_to_llm
 
@@ -453,7 +454,7 @@ def _reviews(
             "state": g.label,
             "by": a.by if a else "",
             "at": fmt_dt(a.at) if a else "",
-            "note": a.note if a else "",
+            "note": a.note if a and not shareable else "",
             "last_pass": last_pass.get(stage, ""),
         })
         if not g.ready or g.current:
@@ -641,8 +642,18 @@ def _vocab_section(ev: dict[str, Any], min_cell_count: int, shareable: bool = Fa
         "required": required,
         "n_missing": sum(not r["present"] for r in required),
         "coverage": coverage,
-        "issues": _strs(ev.get("issues")),
+        "issues": [_redact_issue(i) for i in _strs(ev.get("issues"))] if shareable else _strs(ev.get("issues")),
     }
+
+
+# the vocabulary checks' issues that end with the database's error (vocab/evaluate.py): the text up
+# to the error is the project's own; the error can quote a value
+_ISSUE_WITH_ERROR = re.compile(r"(.*?(?:: coverage query failed|could not be read in schema [^:\s]+)): (.*)", re.S)
+
+
+def _redact_issue(text: str) -> str:
+    m = _ISSUE_WITH_ERROR.fullmatch(text)
+    return f"{m.group(1)}: {_redact_stored(m.group(2))}" if m else text
 
 
 def _mapping_row(name: str, ds: list[MappingDecision], include_unchecked: bool = True) -> dict[str, Any]:
@@ -1393,7 +1404,7 @@ def collect_report_data(
     from ..etl.runner import OLDER_BUILD_NOTE, built_by_older_version
 
     older_build = OLDER_BUILD_NOTE[0].upper() + OLDER_BUILD_NOTE[1:] + "." if built_by_older_version(etl_run) else ""
-    review_rows, caveats = _reviews(cfg, ws, audit, repairs, decisions)
+    review_rows, caveats = _reviews(cfg, ws, audit, repairs, decisions, shareable)
     design = _design_section(spec) if spec else None
     vocab = _vocab_section(vocab_eval, mcc, shareable) if vocab_eval is not None else None
     mapping = _mapping_section(decisions, cfg, shareable) if decisions is not None else None
