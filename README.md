@@ -465,7 +465,11 @@ on a single line, as earlier versions stored it, the withheld part starts at the
 words followed by a colon after the database's `ERROR:`, `FATAL:` or `PANIC:`, or after the name of a
 Java exception (`PSQLException:`), whichever comes first; those words may be a field label or part of
 the message itself. A failed batch's statement, which the Java driver writes with its values in it
-(`Batch entry 0 <statement> was aborted`), is withheld wherever an error is redacted.
+(`Batch entry 0 <statement> was aborted: ERROR: ...`, or the driver's Russian, Japanese or Korean
+form of it), is withheld up to the first `was aborted` outside single-quoted text, or to the end of
+the message when there is none; in a batch error, the text outside the statements is kept up to
+the first single quote not preceded by a letter (or the first `E'`), and the rest is withheld
+(docs/deferred.md, row 64).
 
 **A filter, a dedup order or a join condition may no longer read a direct identifier.** The design
 validator (and so the design gate and the validation that starts a build) and the repair agent

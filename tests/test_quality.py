@@ -2306,6 +2306,51 @@ def test_operator_errors_about_types_are_kept(message):
     "Batch entry 12 INSERT INTO t VALUES ('Zyxq Jane'), ('x') was aborted",
     "Batch entry 3 INSERT INTO t VALUES ('Zyxq Jane')",
     "Batch entry 0 UPDATE t SET a = 'Zyxq' was aborted: ERROR: x  Batch entry 1 UPDATE t SET a = 'Jane' was aborted",
+    # a value holding the end marker, or the start of another entry
+    "Batch entry 0 INSERT INTO t VALUES ('a was aborted'), ('Zyxq Jane') was aborted: ERROR: x",
+    "Batch entry 0 INSERT INTO t VALUES ('Batch entry 1 '), ('Zyxq Jane') was aborted: ERROR: x",
+    "Batch entry 0 INSERT INTO t VALUES ('a was aborted Zyxq Batch entry 1 '), ('Jane') was aborted: ERROR: x",
+    "Batch entry 0 INSERT INTO t VALUES ('a was aborted: zyxq jane  Batch entry 1 x'), ('b') was aborted: ERROR: x",
+    "Batch entry 0 INSERT INTO t VALUES ('Batch entry 9 zyxq was aborted jane Batch entry 2 k') was aborted",
+    "Batch entry 0 INSERT INTO t VALUES ('it''s was aborted: ERROR: Zyxq Jane') was aborted: ERROR: x",
+    "Batch entry 0 INSERT INTO t VALUES ('Zyxq Jane') was aborted.  Call getNextException to see the cause.",
+    "Batch entry 0 INSERT INTO t VALUES ('Zyxq Jane') was aborted: FEHLER: Wert zu lang",
+    # a cut message has no end
+    "Batch entry 3 INSERT INTO t VALUES ('a was aborted Zyxq Jane",
+    # a value in the server's message, after the statement's end
+    'Batch entry 0 <unknown> was aborted: ERROR: invalid input syntax for type integer: "a was aborted Zyxq Jane"  '
+    "Call getNextException to see other errors in the batch.",
+    'Batch entry 0 INSERT INTO t VALUES (?) was aborted: ERROR: value too long: "x was aborted: Zyxq Jane"',
+    # a server whose severity words have no case, with a value in its message holding the words
+    'Batch entry 0 <unknown> was aborted: 错误: invalid input syntax for type integer: "surgery was aborted: NOTE: Zyxq Jane"',
+    "Batch entry 0 INSERT INTO t VALUES ('surgery was aborted: 오류: Zyxq Jane') was aborted: 오류: x",
+    'Batch entry 0 INSERT INTO t VALUES (?) was aborted: შეცდომა: "a was aborted: Zyxq Jane"',
+    # the driver's own translations
+    "Пакетный запрос 0 INSERT INTO t VALUES ('Zyxq Jane') прерван: ОШИБКА: x  Вызовите getNextException",
+    "バッチ 0 INSERT INTO t VALUES ('Zyxq Jane') はアボートしました: ERROR: x",
+    "배치 항목 0 INSERT INTO t VALUES ('Zyxq Jane') 이(가) 중단되었습니다: 오류: x",
+    # the driver formats the entry's number for the JVM's locale from 1000 on
+    "Batch entry 1,000 INSERT INTO t (a) VALUES ('Zyxq Jane') was aborted: ERROR: x",
+    "Batch entry 12.345 INSERT INTO t (a) VALUES ('Zyxq Jane') was aborted: ERROR: x",
+    "Batch entry 1\u00a0000 INSERT INTO t (a) VALUES ('Zyxq Jane') was aborted: ERROR: x",
+    "Batch entry 1\u202f000 INSERT INTO t (a) VALUES ('Zyxq Jane') was aborted: ERROR: x",
+    "Batch entry 1'000 INSERT INTO t (a) VALUES ('Zyxq Jane') was aborted: ERROR: x",
+    "batch entry 0 INSERT INTO t VALUES ('Zyxq Jane') was aborted: ERROR: x",
+    "Batch\nentry 0 INSERT INTO t VALUES ('Zyxq Jane') was\naborted: ERROR: x",
+    "Batch entry 1\u2019000 INSERT INTO t (a) VALUES ('Zyxq Jane') was aborted: ERROR: x",
+    "Batch entry \u0661\u066c\u0662\u0663\u0664 INSERT INTO t (a) VALUES ('Zyxq Jane') was aborted: ERROR: x",
+    # forms of the message not recognised, in a message that is the driver's batch error
+    "Batch-Eintrag 0 INSERT INTO t VALUES ('Zyxq Jane') wurde abgebrochen: FEHLER: x  Rufen Sie getNextException auf.",
+    "Batch-Eintrag 0 INSERT INTO t VALUES ('a getNextException Zyxq Jane') wurde abgebrochen: FEHLER: x",
+    "Batch entry 0 INSERT INTO t VALUES ('a') was aborted: ERROR: x  Call getNextException to see other errors in "
+    "the batch.  Batch-Eintrag 1 INSERT INTO t VALUES ('Zyxq Jane') wurde abgebrochen: FEHLER: x",
+    "java.sql.BatchUpdateException: Batch-Eintrag 0 INSERT INTO t VALUES ('Zyxq Jane",
+    "java.sql.BatchUpdateException: Batch entry 1~234 INSERT INTO t VALUES ('a Batch entry 2 x', 'Zyxq was aborted: "
+    "Jane') was aborted: ERROR: y  Call getNextException to see other errors in the batch.",
+    "Batch-Eintrag 0 INSERT INTO t VALUES (E'Zyxq Jane') wurde abgebrochen  getNextException",
+    # SQL whose own text holds an odd number of quotes
+    "Batch entry 0 INSERT /* it's */ INTO t VALUES ('Zyxq Jane') was aborted: ERROR: x",
+    "Batch entry 0 SELECT $$it's$$, ('Zyxq Jane') was aborted: ERROR: x",
 ])
 def test_the_statement_of_a_batch_error_is_withheld(message):
     """The Java driver writes a failed batch's statement with its values in it."""
@@ -2313,13 +2358,34 @@ def test_the_statement_of_a_batch_error_is_withheld(message):
 
     out = redact_error(message)
     assert "Zyxq" not in out and "Jane" not in out, out
-    assert "Batch entry" in out and WITHHELD in out, out
+    assert WITHHELD in out, out
+
+
+@pytest.mark.parametrize("message, kept", [
+    ("Batch entry 0 INSERT INTO t VALUES ('a was aborted x') was aborted: ERROR: value too long for type "
+     "character varying(3)  Call getNextException to see other errors in the batch.",
+     " was aborted: ERROR: value too long for type character varying("),
+    ("Batch entry 0 INSERT INTO t VALUES ('x') was aborted.  Call getNextException to see the cause.",
+     " was aborted.  Call getNextException to see the cause."),
+    ("Batch entry 0 INSERT INTO t VALUES ('x') was aborted: 错误: 值太长了", " was aborted: 错误: 值太长了"),
+    ("Пакетный запрос 0 INSERT INTO t VALUES ('x') прерван: ОШИБКА: значение не умещается",
+     " прерван: ОШИБКА: значение не умещается"),
+    # apostrophes in French and Italian messages do not open a literal
+    ("Batch entry 0 INSERT INTO t VALUES ('x') was aborted: ERREUR: la valeur d'une clé dupliquée rompt la contrainte "
+     "unique  Call getNextException to see other errors in the batch.", "ERREUR: la valeur d'une clé dupliquée rompt"),
+    ("Batch entry 0 INSERT INTO t VALUES ('x') was aborted: ERRORE: annullamento dell'istruzione  "
+     "Call getNextException to see other errors in the batch.", "ERRORE: annullamento dell'istruzione"),
+])
+def test_the_servers_message_after_a_batch_statement_is_kept(message, kept):
+    """The cause after the statement is what the repair agent works from."""
+    assert kept in redact_error(message), redact_error(message)
 
 
 def test_batch_statements_are_withheld_in_linear_time():
     import time as _time
 
-    for text in ("Batch entry 1 " * 25_000, "Batch entry 1 x was aborted " * 12_000):
+    for text in ("Batch entry 1 " * 25_000, "Batch entry 1 x was aborted " * 12_000,
+                 "Batch entry 1 x' was aborted: ERROR: " * 12_000, "Batch entry 1 " + "' was aborted: x: " * 20_000):
         start = _time.perf_counter()
         redact_error(text)
         assert _time.perf_counter() - start < 1, len(text)

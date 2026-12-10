@@ -751,23 +751,74 @@ def split_joined_fields(text: str) -> str:
 
 
 _HINT_WITHHELD = " HINT: (withheld: may contain record values)"
-# the Java driver writes a failed batch's statement with its values in it: "Batch entry <n>
-# <statement> was aborted"
-_BATCH_ENTRY = re.compile(r"Batch entry \d+ ")
-_BATCH_END = " was aborted"
+# the Java driver writes a failed batch's statement with its values in it, doubling every ' inside a
+# value: "Batch entry <n> <statement> was aborted: <server message>  Call getNextException ...", or,
+# in older releases, "... was aborted.  Call getNextException ...". Its Russian, Japanese and Korean
+# translations (pgjdbc's org/postgresql/translation/messages_{ru,ja,ko}) keep the same shape.
+_BATCH_FORMS = (
+    ("Batch entry", "was aborted"),
+    ("Пакетный запрос", "прерван"),
+    ("バッチ", "はアボートしました"),
+    ("배치 항목", "이(가) 중단되었습니다"),
+)
+# words that mark a message as the driver's batch error in any language
+_BATCH_SIGNS = ("getNextException", "BatchUpdateException")
+
+
+def _words(text: str) -> str:
+    return r"\s+".join(map(re.escape, text.split()))
+
+
+# <n> is formatted for the JVM's locale: "1,000", "12.345", "1 000" (U+00A0, U+202F), "1’000"
+# (U+2019; older JDKs wrote an ASCII '), "١٬٠٠٠" (U+066C), U+2E41; the JDK 21 locales' grouping separators
+_BATCH_ENTRY = re.compile(
+    "(?i:" + "|".join(_words(a) for a, _ in _BATCH_FORMS) + ")\\s+\\d(?:[\\d,.' \u00a0\u202f\u2019\u2e41\u066c]*\\d)? "
+)
+_BATCH_SCAN = re.compile(
+    "'|\\s(?i:(?:" + "|".join(_words(b) for _, b in _BATCH_FORMS) + r")(?::|\.\s+Call getNextException|\Z))"
+)
+
+
+def _batch_statement_end(msg: str, start: int) -> int:
+    """Where the statement that starts at ``start`` ends: the first end marker outside single
+    quotes (a value can hold the words, but only inside quotes), or -1 when there is none (a cut
+    message has no end)."""
+    quoted = False
+    for m in _BATCH_SCAN.finditer(msg, start):
+        if m.group() == "'":
+            quoted = not quoted
+        elif not quoted:
+            return m.start()
+    return -1
+
+
+# a quote that can open a literal the driver writes ('x', E'x'): not an apostrophe after a letter,
+# as in French and Italian server messages ("d'une", "dell'")
+_BATCH_LITERAL = re.compile(r"(?<![^\W\d_])[Ee]?'")
 
 
 def _withhold_batch_statements(msg: str) -> str:
-    """``msg`` with each batch entry's statement withheld, to the end when it has no end."""
+    """``msg`` with each batch entry's statement withheld, to the end of ``msg`` when the
+    statement's end cannot be told apart from its values. In a batch error, the text outside the
+    statements is kept up to the first quote that can open a literal, and the rest of ``msg`` is
+    withheld: an entry in a form not recognised (another language, another number format) may
+    start there, and what follows it cannot be read."""
+    batch = any(sign in msg for sign in _BATCH_SIGNS)
     out, pos = [], 0
-    while m := _BATCH_ENTRY.search(msg, pos):
-        end = msg.find(_BATCH_END, m.end())
-        out.append(msg[pos : m.end()] + WITHHELD)
-        if end < 0:
+    while True:
+        m = _BATCH_ENTRY.search(msg, pos)
+        outside = msg[pos : m.start() if m else len(msg)]
+        literal = _BATCH_LITERAL.search(outside) if batch else None
+        if literal:
+            return "".join(out) + outside[: literal.start()] + WITHHELD
+        if not m:
+            return "".join(out) + outside
+        out.append(outside + msg[m.start() : m.end()] + WITHHELD)
+        pos = _batch_statement_end(msg, m.end())
+        if pos < 0:
             return "".join(out)
-        pos = end
-    out.append(msg[pos:])
-    return "".join(out)
+
+
 _ERROR_HINT = re.compile(r"(?<!\s)\s*(?<![\w$])(?i:hint):")
 _ERROR_HINT_SHAPE = re.compile(r"[A-Z].*\.", re.S)  # PostgreSQL's hints are sentences ending in a period
 # numbers and hex, which PostgreSQL prints unquoted for some values (chr, get_byte, encodings): a
