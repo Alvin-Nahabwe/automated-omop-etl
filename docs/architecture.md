@@ -1113,6 +1113,14 @@ own can allow http with `llm.allow_http_key`. A server whose certificate comes f
 reached with `llm.ca_file`: for a private address the client ignores the environment's
 certificate settings, so the CA has to be named in the project.
 
+Decision (2026-12-10): the app does not start on a session key it cannot use (`load_secret_key`,
+`web/security.py`): `OMOP_AGENT_WEB_SECRET` with fewer than 32 characters besides spaces, or a
+`data/secret_key` that is not a readable file of at least 32 printable ASCII characters. The file
+is never replaced, even when refused: a new key signs everyone out, and a key that was cut short or
+damaged is something the site's owner should see. A missing file is still generated, 0600.
+Whether to check the file's mode or how random a hand-written key is stays open
+(`docs/deferred.md`, row 62).
+
 `deploy/` packages it for one server: an image with the CLI and the app (non-root), and
 PostgreSQL 16 with `pg_trgm` and an application role that owns its database but is not a
 superuser. The database is not published outside the compose network. See `docs/deploy.md`.

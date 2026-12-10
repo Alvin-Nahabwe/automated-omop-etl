@@ -71,7 +71,9 @@ Edit `.env`:
 * `ATHENA_DOWNLOAD_URL`: the link Athena e-mails you, if you download the vocabulary here.
   Treat it like a password.
 * `OMOP_AGENT_WEB_SECRET`: optional. A key of at least 32 characters for signing sessions,
-  for example from `openssl rand -hex 32`. If it is empty, one is generated in `data/secret_key`.
+  for example from `openssl rand -hex 32`. If it is empty, one is generated in `data/secret_key`
+  and kept across restarts. The app does not start on a key file it cannot use (fewer than 32
+  printable characters, or not a readable file); see Troubleshooting.
 * `OMOP_AGENT_UID` and `OMOP_AGENT_GID`: the output of `id -u` and `id -g`. The app then writes
   files as you, and you can edit them.
 
@@ -335,6 +337,9 @@ approved. Things to check after an update:
   Then run `docker compose up -d` without `--build`.
 * **"Permission denied" under `projects/` or `data/`.** Set `OMOP_AGENT_UID` and
   `OMOP_AGENT_GID` in `.env` to the folders' owner, or `chown` the folders to 10001:10001.
+* **The `app` container keeps restarting.** `docker compose logs app` says why. When it names the
+  session key file, delete `data/secret_key` (a new key is generated, which signs everyone out), or
+  write a key into it as the README describes under "Upgrading".
 * **"The vocabulary database cannot be reached"** on the mappings page. Check
   `docker compose ps` and `docker compose logs db`.
 * **`init` scripts did not run** (no `omop` role). They only run when the database volume is

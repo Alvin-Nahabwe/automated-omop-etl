@@ -386,6 +386,18 @@ measures the build on synthetic sources of a million people and a full Athena vo
 
 ## Upgrading
 
+**The web app stops on a session key it cannot use.** `omop-agent serve` stops with an error that
+names the key file (`secret_key` in the data directory; `/srv/data/secret_key` in the bundle) when
+the file holds fewer than 32 characters (spaces and line ends around them aside), holds a character
+other than printable ASCII, is not a regular file (a directory, or a link to nothing), or cannot be
+read. The file is left as it is. A key the app generated is 64 printable characters, so this
+concerns only a file that was edited, cut short or damaged. In the bundle the `app` container then
+keeps restarting, and its log says why (`docker compose logs app`). To go on, delete the file, and a
+new key is generated at the next start (this signs everyone out), or write a key into it that only
+the app's account can read, for example, as that account in the data directory,
+`(umask 077; openssl rand -hex 32 > secret_key)`. `OMOP_AGENT_WEB_SECRET`, when set, is still used
+instead of the file, and now has to hold at least 32 characters besides spaces.
+
 **A person or visit key may be written only from columns, text literals, `||`, COALESCE and casts to
 text.** This covers the spec's `person_key` and `visit_key` and every mapping field of kind
 `person_id` or `visit_id`. The design validator (and so the design gate and the validation that
