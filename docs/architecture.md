@@ -149,9 +149,10 @@ truncated to `n` characters. The `cdm_source` row is generated from `cdm_source`
 
 ### Keeping direct identifiers out of the CDM
 
-A mapping may read a direct identifier to choose rows (a filter, a join condition, a person or
-visit key resolved through the id maps), but no value it loads into a CDM field may read one
-(`loading_view` in `design/validate.py`). Which columns are identifiers comes from the reviewed
+A mapping may read a direct identifier only in a person or visit key resolved through the id maps,
+and in a join condition that links two tables on it. No value it loads into a CDM field may read
+one (`loading_view` in `design/validate.py`), and neither may its filter, its dedup order or any
+other join condition (`selecting_view`; decision of 2026-12-10 below). Which columns are identifiers comes from the reviewed
 profile and `privacy.pii_columns`; the mapper and the repair agent also apply the identifier name
 rules.
 
@@ -225,6 +226,30 @@ validator sends back to the designing model is redacted as the repair agent's er
 Not done: a database role per project, which would stop by privilege what neither check names
 (`docs/deferred.md`, row 39), and reading the compiled statement instead of one built from the
 mapping (row 40).
+
+Decision (2026-12-10): a mapping's filter, dedup order and join conditions may not read a direct
+identifier either: they decide which records load, and what a model is told about a build depends
+on that. `selecting_view` and `selecting_expressions` (`design/validate.py`) give the text check
+and the database check (`pii_reads`) the filter, the dedup order (in the window the compiler writes
+it in) and every join condition. Left out is a link: an operand of a top-level AND that reads
+`a.x = b.y`, both names written bare, between flagged columns of two different staged source
+tables. The AND of a `BETWEEN` is not a top-level AND, and a condition with an `OR` at the top
+level, a `CASE` or brackets has no link left out. Which columns may link is judged by the reviewed
+flags only (the profile and `privacy.pii_columns`); the repair agent's name rules widen what counts
+as a read of an identifier, never what counts as a link. Joining records on a clinic's record
+number stays possible; comparing it with anything else does not. The check runs where the
+identifier check on loaded values runs, and now before the mapping is planned: in the design
+validator a mapping it refuses, or cannot check, is never `EXPLAIN`ed, and in the repair agent it
+runs right after the scope check, before the edit is planned or dry-run. A spec that used to pass is
+refused at its next validation; the remedy is to stage the result of the test as its own column and
+filter on that.
+
+Decision (2026-12-10): quoted text in a database error sent to a model is kept only when it is a
+real name: a CDM or ETL table or field, a profiled source table or column, or a schema
+(`redact_error(message, *, known=...)` in `quality/repair.py`, with `known_identifiers`). Words
+the model wrote (its SQL, its previous mapping, an alias, a filter value of `count_records`) no
+longer count: an error that echoed one back would confirm a guess at a record value. The cost is
+less specific errors: a hint naming `v.visit_date` comes back withheld, because `v` is an alias.
 
 ### Resuming a design that failed part-way
 

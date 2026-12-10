@@ -26,6 +26,7 @@ from omop_agent.models import (
     PlannedTable,
     SourceAnnotations,
     SourceProfile,
+    SourceTableRef,
     TablePlan,
     TableProfile,
 )
@@ -544,9 +545,13 @@ def test_direct_identifiers_are_not_loaded():
     spec = set_field(load_ref(), "person", "person_source_value", expression="i.first_name || ' ' || i.last_name")
     issues = validate_spec(spec, profile)
     assert has(issues, "person", None, "loads direct identifier column(s) individuals.first_name, individuals.last_name")
-    # identifiers in filters, join conditions and id-map keys are not loaded into the CDM
+    # a filter may not read one either: it decides which records the CDM gets
     spec = _replace(load_ref(), "death", joins=[JoinSpec(table="individuals", alias="q", on="q.individual_id = x.individual_id")],
                     where="q.phone IS NOT NULL")
+    assert has(validate_spec(spec, profile), "death", None, "selects its rows by direct identifier column(s) individuals.phone")
+    # an id-map key may (its value goes to the id map, the CDM gets the integer id)
+    spec = set_field(load_ref(), "death", "person_id", expression="x.individual_id || coalesce(q.phone, '')")
+    spec = _replace(spec, "death", joins=[JoinSpec(table="individuals", alias="q", on="q.individual_id = x.individual_id")])
     assert errors(validate_spec(spec, profile)) == []
     # privacy.pii_columns applies without a profile too
     spec = set_field(load_ref(), "person", "gender_source_value", expression="i.village")
@@ -557,6 +562,92 @@ def test_direct_identifiers_are_not_loaded():
     spec = set_field(load_ref(), "death", "cause_source_value",
                      expression="(SELECT MIN(q.phone) FROM {src}.individuals q WHERE q.individual_id = x.individual_id)")
     assert has(validate_spec(spec, profile), "death", "cause_source_value", "direct identifier column 'individuals.phone'")
+
+
+@pytest.mark.parametrize("update", [
+    {"where": "i.first_name = 'Amina'"},
+    {"where": "i.dob IS NOT NULL AND length(i.phone) > 9"},
+    {"dedup_order": "i.phone DESC"},
+    {"dedup_order": "i.dob DESC, i.last_name"},
+], ids=["where", "where-conjunct", "dedup", "dedup-second-key"])
+def test_rows_are_not_selected_by_direct_identifiers(update):
+    """A filter or the dedup order decides which source records reach the CDM: one that reads a
+    direct identifier tests its values, and the counts and checks of the build tell the result."""
+    spec = _replace(load_ref(), "person", **update)
+    assert has(validate_spec(spec, demo_profile()), "person", None, "selects its rows by direct identifier column(s)"), update
+
+
+# record numbers flagged as identifiers in two different tables, as a clinic's patient number is
+_LINKED = PrivacyConfig(pii_columns=["individuals.individual_id", "deaths.individual_id"])
+
+
+@pytest.mark.parametrize("on, refused", [
+    ("q.individual_id = x.individual_id", False),  # a link: identifier columns of two different tables
+    ("Q.INDIVIDUAL_ID = X.Individual_Id", False),
+    ("q.individual_id = x.individual_id AND x.dod > '2000-01-01'", False),
+    ("q.individual_id = x.individual_id AND x.dod BETWEEN '2000-01-01' AND '2030-01-01'", False),
+    ("q.individual_id = x.individual_id AND q.phone = '0722000000'", True),
+    ("q.individual_id = x.individual_id AND q.phone LIKE '07%'", True),
+    ("q.individual_id = x.individual_id OR x.dod IS NULL", True),  # not at the top level
+    ("q.phone = q.phone", True),  # one row: NOT NULL in disguise
+    ("q.individual_id = x.individual_id AND q.phone = q2.phone", True),  # one table: q and q2 are one row
+    ("q.individual_id = x.dod", True),  # one side is not an identifier column
+    ("x.dod IS NOT NULL AND NOT q.individual_id = x.individual_id", True),
+    ("(q.individual_id = x.individual_id)", True),
+    ("x.dod BETWEEN q.phone AND q2.phone", True),
+    # (x.dod BETWEEN '2000-01-01' AND q.individual_id) = x.individual_id: the AND belongs to the BETWEEN
+    ("x.dod IS NOT NULL AND x.dod BETWEEN '2000-01-01' AND q.individual_id = x.individual_id", True),
+    ('q."individual_id" = x.individual_id', True),  # quoted: not judged as a link
+    ("CASE WHEN TRUE AND q.individual_id = x.individual_id AND TRUE THEN FALSE ELSE TRUE END", True),
+    ("ARRAY[TRUE AND q.individual_id = x.individual_id AND TRUE] = ARRAY[FALSE]", True),
+    ("q.individual_id\u2003= x.individual_id", True),  # not a space to PostgreSQL
+], ids=lambda v: str(v))
+def test_a_join_condition_may_read_a_direct_identifier_only_to_link_on_it(on, refused):
+    joins = [JoinSpec(table="individuals", alias="q2", on="q2.individual_id = x.individual_id"),
+             JoinSpec(table="individuals", alias="q", on=on)]
+    spec = _replace(load_ref(), "death", joins=joins)
+    issues = validate_spec(spec, demo_profile(), privacy=_LINKED)
+    assert has(issues, "death", None, "selects its rows by direct identifier column(s)") is refused, (on, issues)
+
+
+@pytest.mark.parametrize("joins", [
+    # a keyword PostgreSQL reads as part of a name is not an AND
+    [JoinSpec(table="clinic_visits", alias="éand", on="TRUE"),
+     JoinSpec(table="individuals", alias="q", on="x.dod BETWEEN éand.visit_date AND q.individual_id = x.individual_id")],
+    [JoinSpec(table="individuals", alias="q",
+              on="x.dod BETWEEN x . and AND q.individual_id = x.individual_id")],
+    [JoinSpec(table="individuals", alias="q",
+              on="x.dod BETWEEN x.\vand AND q.individual_id = x.individual_id")],  # read as a space or not, never split on
+], ids=["accented-and", "dotted-and", "tab-dotted-and"])
+def test_no_link_is_read_where_the_text_could_mislead(joins):
+    spec = _replace(load_ref(), "death", joins=joins)
+    privacy = PrivacyConfig(pii_columns=[*_LINKED.pii_columns, "individuals.phone"])
+    assert has(validate_spec(spec, demo_profile(), privacy=privacy), "death", None,
+               "selects its rows by direct identifier column(s)")
+
+
+def test_aliases_that_differ_only_in_case_link_nothing():
+    """The build quotes aliases as written, so q and Q are two tables to PostgreSQL: no link is
+    read from a mapping whose aliases differ only in case."""
+    from omop_agent.design.validate import selecting_expressions
+
+    tm = load_ref().mapping_for("death").model_copy(update={
+        "source": SourceTableRef(table="individuals", alias="q"),
+        "joins": [JoinSpec(table="individuals", alias="i2", on="i2.individual_id = q.individual_id"),
+                  JoinSpec(table="deaths", alias="Q", on="q.phone = i2.phone")]})
+    assert selecting_expressions(tm, lambda t, c: c in ("phone", "individual_id"))[-1] == "q.phone = i2.phone"
+
+
+def test_only_staged_source_tables_are_linked():
+    """A link joins records of the staged source; a vocabulary or ETL column is not a record
+    number, whatever its name, so comparing an identifier with it tests the identifier's value."""
+    privacy = PrivacyConfig(pii_columns=["individuals.phone", "deaths.individual_id", "concept.concept_name",
+                                         "person_map.source_value"])
+    for table, on in [("{vocab}.concept", "c.concept_name = x.individual_id AND c.concept_id = 8507"),
+                      ("{etl}.person_map", "c.source_value = x.individual_id")]:
+        spec = _replace(load_ref(), "death", joins=[JoinSpec(table=table, alias="c", on=on)])
+        issues = validate_spec(spec, demo_profile(), privacy=privacy)
+        assert has(issues, "death", None, "selects its rows by direct identifier column(s)"), (table, issues)
 
 
 def test_correlated_subquery_aliases():
@@ -643,6 +734,63 @@ def test_identifier_reads_are_found_by_the_database(staged, expression, read):
     tm = spec.mapping_for("person")
     assert has(validate_table_mapping(tm, spec, demo_profile(), conn, schemas), "person", None, read[0]), read
 
+
+
+# Rows selected by an identifier in spellings the text check does not read: the database does.
+_SELECTING_READS = [
+    {"where": 'i."phone" IS NOT NULL'},
+    {"where": "left(i::text, 200) LIKE '%07%'"},
+    {"where": "EXISTS (SELECT 1 FROM {src}.individuals z WHERE z.\"first_name\" = 'Amina')"},
+    {"dedup_order": 'i."last_name"'},
+    {"joins": [{"table": "individuals", "alias": "q", "on": "q.individual_id = i.individual_id AND q.\"phone\" > '07'"}]},
+]
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("update", _SELECTING_READS, ids=range(len(_SELECTING_READS)))
+def test_rows_selected_by_identifiers_are_found_by_the_database(staged, update):
+    conn, schemas, _ = staged
+    spec = _replace(load_ref(), "person", **update)
+    message = "selects its rows by direct identifier column(s)"
+    issues = validate_spec(spec, demo_profile(), conn, schemas)
+    assert has(issues, "person", None, message), issues
+    tm = spec.mapping_for("person")
+    assert has(validate_table_mapping(tm, spec, demo_profile(), conn, schemas), "person", None, message)
+
+
+@pytest.mark.postgres
+def test_a_link_on_identifiers_and_a_key_that_reads_one_pass_the_database(staged):
+    conn, schemas, _ = staged
+    spec = set_field(load_ref(), "death", "person_id", expression="x.individual_id || coalesce(q.phone, '')")
+    spec = _replace(spec, "death", joins=[JoinSpec(table="individuals", alias="q", on="q.individual_id = x.individual_id")])
+    # (person loads individual_id as person_source_value, which _LINKED flags: only death is judged here)
+    assert [i for i in errors(validate_spec(spec, demo_profile(), conn, schemas, privacy=_LINKED))
+            if i.target_table == "death"] == []
+    tm = spec.mapping_for("death")
+    assert errors(validate_table_mapping(tm, spec, demo_profile(), conn, schemas, privacy=_LINKED)) == []
+    # every join condition goes to the database, a quoted name alone included
+    spec = _replace(spec, "death", joins=[JoinSpec(table="individuals", alias="q",
+                                                   on='q.individual_id = x.individual_id AND "phone" > \'07\'')])
+    assert has(validate_spec(spec, demo_profile(), conn, schemas, privacy=_LINKED), "death", None, "selects its rows")
+
+
+@pytest.mark.postgres
+def test_a_mapping_refused_for_identifiers_is_not_planned(staged, monkeypatch):
+    """The validator's EXPLAIN can report what a filter found (its row estimates, a cast error
+    on a value): a mapping that selects rows by an identifier is refused before it is planned."""
+    import omop_agent.design.validate as validate
+
+    conn, schemas, _ = staged
+    planned: list[str] = []
+    explain = validate._explain_all
+    monkeypatch.setattr(validate, "_explain_all", lambda spec, tables, *a, **k: (
+        planned.extend(tm.target_table for tm in tables), explain(spec, tables, *a, **k))[1])
+    spec = _replace(load_ref(), "person", where='i."phone" IS NOT NULL')
+    assert has(validate_spec(spec, demo_profile(), conn, schemas), "person", None, "selects its rows")
+    assert "person" not in planned and "death" in planned, planned
+    planned.clear()
+    validate_table_mapping(spec.mapping_for("person"), spec, demo_profile(), conn, schemas)
+    assert planned == [], planned
 
 
 @pytest.mark.postgres
@@ -873,14 +1021,17 @@ def test_reads_of_other_columns_pass_the_database_check(staged, expression):
 
 
 @pytest.mark.postgres
-def test_identifiers_that_only_select_rows_pass_the_database_check(staged):
-    """A filter, a join condition or a person key may read an identifier: their values are not loaded."""
+def test_a_key_may_read_an_identifier_but_a_filter_may_not(staged):
+    """A person key's value goes to the id map, not the CDM, so it may read an identifier; a filter
+    or a join condition that tests one decides which records load, so it may not."""
     conn, schemas, _ = staged
-    spec = _replace(load_ref(), "death", joins=[JoinSpec(table="individuals", alias="q", on="q.phone IS NOT NULL "
-                                                         "AND q.individual_id = x.individual_id")],
-                    where="q.first_name IS NOT NULL")
-    spec = set_field(spec, "person", "person_id", expression="COALESCE(i.individual_id, i.phone)")
+    spec = set_field(load_ref(), "person", "person_id", expression="COALESCE(i.individual_id, i.phone)")
     assert errors(validate_spec(spec, demo_profile(), conn, schemas)) == []
+    spec = _replace(spec, "death", joins=[JoinSpec(table="individuals", alias="q", on="q.phone IS NOT NULL "
+                                                   "AND q.individual_id = x.individual_id")],
+                    where="q.first_name IS NOT NULL")
+    assert has(validate_spec(spec, demo_profile(), conn, schemas), "death", None,
+               "selects its rows by direct identifier column(s) individuals.first_name, individuals.phone")
 
 
 @pytest.mark.postgres
@@ -2078,3 +2229,7 @@ def test_database_errors_reach_the_designing_model_without_record_values():
     assert issue.message.endswith('"Amina Otieno"')
     issue = SpecIssue(severity="error", target_table="person", message='column "individuals" does not exist')
     assert '"individuals"' in _revision_prompt("BASE", tm, [issue], {"individuals"})
+    # a word only the model wrote (its previous mapping) is not a known name
+    tm = set_field(load_ref(), "person", "person_source_value", expression="i.Amina").mapping_for("person")
+    issue = SpecIssue(severity="error", target_table="person", message='relation "Amina" does not exist')
+    assert '"Amina"' not in _revision_prompt("BASE", tm, [issue], {"individuals"})

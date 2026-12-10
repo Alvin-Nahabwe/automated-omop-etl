@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import re
 from datetime import datetime, timezone
@@ -457,12 +458,12 @@ def test_old_etl_results_still_load():
 
 
 def test_redact_error():
-    msg = redact_error(NOT_NULL_ERROR + " DETAIL: Failing row contains (1, 2, 9202, 2019-04-22, null).", "INSERT ...")
+    msg = redact_error(NOT_NULL_ERROR + " DETAIL: Failing row contains (1, 2, 9202, 2019-04-22, null).")
     assert msg == NOT_NULL_ERROR + " DETAIL: (withheld: may contain record values)"
-    assert redact_error('invalid input syntax for type date: "31/02/1990"', "SELECT d.dob::date") == (
+    assert redact_error('invalid input syntax for type date: "31/02/1990"', known={"dob"}) == (
         'invalid input syntax for type date: "<value withheld>"'
     )
-    assert redact_error('column "dx_code" does not exist', "SELECT d.dx_code") == 'column "dx_code" does not exist'
+    assert redact_error('column "dx_code" does not exist', known={"dx_code"}) == 'column "dx_code" does not exist'
     assert redact_error('duplicate key value violates unique constraint "xpk_person" DETAIL: Key (person_id)=(42) '
                         "already exists. HINT: h") == (
         'duplicate key value violates unique constraint "xpk_person" DETAIL: (withheld: may contain record values) HINT: h'
@@ -473,7 +474,7 @@ def test_redact_error():
     )
 
     # a value cast to regclass comes back as a relation name: only real identifiers are kept
-    assert redact_error('relation "KH000001" does not exist', "SELECT i.individual_id::regclass") == (
+    assert redact_error('relation "KH000001" does not exist', known={"individual_id"}) == (
         'relation "<value withheld>" does not exist'
     )
     assert redact_error('relation "cdm_x.person" does not exist', known={"cdm_x"}) == 'relation "cdm_x.person" does not exist'
@@ -485,12 +486,17 @@ def test_redact_error():
     assert redact_error('column "sex" does not exist', known={"sex"}) == 'column "sex" does not exist'
     assert redact_error('column "Sex" does not exist', known={"sex"}) == 'column "<value withheld>" does not exist'
     # HINT text is redacted the same way
-    assert redact_error('column "x" does not exist HINT: Perhaps you meant "KH000001".', "SELECT x") == (
+    assert redact_error('column "x" does not exist HINT: Perhaps you meant "KH000001".', known={"x"}) == (
         'column "x" does not exist HINT: Perhaps you meant "<value withheld>".'
     )
+    assert redact_error('column vx does not exist HINT: Perhaps you meant to reference the column "visit_date".',
+                        known={"visit_date"}) == (
+        'column vx does not exist HINT: Perhaps you meant to reference the column "visit_date".'
+    )
+    # an alias is a word the model wrote: "v.visit_date" is not a known name
     assert redact_error('column v.vx does not exist HINT: Perhaps you meant to reference the column "v.visit_date".',
-                        "SELECT v.vx, v.visit_date") == (
-        'column v.vx does not exist HINT: Perhaps you meant to reference the column "v.visit_date".'
+                        known={"visit_date"}) == (
+        'column v.vx does not exist HINT: Perhaps you meant to reference the column "<value withheld>".'
     )
     # value slots are always withheld, even when the value happens to be an identifier
     assert redact_error('invalid input syntax for type integer: "person"') == (
@@ -505,8 +511,8 @@ def test_redact_error():
                     'relation "person" KH000001 "visit_occurrence" does not exist'):
         out = redact_error(crafted)
         assert "KH0" not in out and "<value withheld>" in out, out
-    # literals in the SQL context are not identifiers
-    assert redact_error('relation "OPD" does not exist', "SELECT 'OPD'::regclass") == (
+    # only real names are known: no word of the SQL the model wrote counts
+    assert redact_error('relation "OPD" does not exist') == (
         'relation "<value withheld>" does not exist'
     )
 
@@ -1555,7 +1561,7 @@ def test_repair_refuses_spec_sql_outside_the_project(repair_env):
     state.conn.commit()
     try:
         tm = state.spec.mapping_for("person").model_dump(mode="json")
-        tm["dedup_order"] = (f'(SELECT MIN(o.phone) FROM "{other}".individuals o '
+        tm["dedup_order"] = (f'(SELECT MIN(o.dob) FROM "{other}".individuals o '
                              "WHERE o.individual_id = i.individual_id)")
         out = tools["replace_table_mapping"].invoke({"target_table": "person", "mapping_yaml": yaml.safe_dump(tm),
                                                      "rationale": "x"})
@@ -1576,27 +1582,92 @@ def test_repair_checks_before_it_plans_or_counts(repair_env, monkeypatch):
     scope, validate = repair.scope_issue, repair.validate_mapping
     monkeypatch.setattr(repair, "scope_issue", lambda *a, **k: (order.append("check"), scope(*a, **k))[1])
     monkeypatch.setattr(repair, "validate_mapping", lambda *a, **k: (order.append("plan"), validate(*a, **k))[1])
+    identifiers = repair.identifier_issue
+    monkeypatch.setattr(repair, "identifier_issue",
+                        lambda *a, **k: (order.append("identifiers"), identifiers(*a, **k))[1])
     tools["update_field_mapping"].invoke({"target_table": "visit_occurrence", "target_field": "visit_end_date",
                                           "kind": "expression", "expression": "v.visit_date::date",
                                           "rationale": "x"})
     assert order and order[0] == "check", order
+    assert "plan" in order and order.index("identifiers") < order.index("plan"), order
 
 
-def test_the_repair_agent_reads_quoted_names_as_columns_but_not_as_known_identifiers():
+@pytest.mark.postgres
+def test_the_repair_agent_may_not_select_rows_by_an_identifier(repair_env):
+    """The repair agent's mapping may read an identifier in a key or to link two tables on it,
+    not in a filter, the dedup order or another join condition."""
+    state, tools = repair_env
+    tm = state.spec.mapping_for("person").model_dump(mode="json")
+    # (a changed filter or inner join is refused earlier: it can only remove records)
+    q = {"table": "individuals", "alias": "q", "join_type": "left",
+         "on": "q.individual_id = i.individual_id AND q.phone = '0722000000'"}
+    for update in [{"dedup_order": "i.last_name"}, {"dedup_order": 'i."phone"'}, {"joins": [q]},
+                   {"dedup_order": "left(i::text, 200)"},  # a whole row: only the database sees it
+                   # a vocabulary column is no record number, whatever its name: this tests the name
+                   {"joins": [{"table": "{vocab}.concept", "alias": "c", "join_type": "left",
+                               "on": "i.first_name = c.concept_name AND c.concept_id = 8507"}]},
+                   {"joins": [{**q, "on": 'q.individual_id = i.individual_id AND q."phone" > \'07\''}]}]:
+        out = tools["replace_table_mapping"].invoke({"target_table": "person", "mapping_yaml": yaml.safe_dump({**tm, **update}),
+                                                     "rationale": "x"})
+        assert out.startswith("REJECTED:") and "selects its rows by direct identifier column(s)" in out, (update, out)
+        assert "may read them" not in out, out
+
+
+@pytest.mark.postgres
+def test_the_name_rules_widen_what_is_an_identifier_never_what_is_a_link(repair_env):
+    """The repair agent counts a column the name rules match as an identifier when it is read,
+    but a join links only on the columns the validator links on: the reviewed flags."""
+    import omop_agent.quality.repair as repair
+
+    state, _ = repair_env
+    for name in ("full_name", "concept_name"):  # matched by a name rule, flagged by no review
+        assert repair._identifier_test(state)("persons", name) and not repair._link_test(state)("persons", name)
+    assert repair._link_test(state)("individuals", "phone")
+    # both of the repair agent's checks judge links by it
+    source = inspect.getsource(repair)
+    assert source.count("selecting_view(tm, _link_test(state))") == 1
+    assert source.count("selecting_expressions(tm, _link_test(state))") == 1
+    assert "selecting_view(tm, _identifier_test" not in source and "selecting_expressions(tm, is_identifier" not in source
+
+
+@pytest.mark.postgres
+def test_count_records_errors_do_not_echo_filter_values(repair_env, monkeypatch):
+    """A filter value is a word the model wrote: an error that echoes it would confirm a guess."""
+    import psycopg
+
+    import omop_agent.quality.repair as repair
+
+    _, tools = repair_env
+
+    def fail(*a, **k):
+        raise psycopg.errors.UndefinedTable('relation "Wafula" does not exist')
+
+    monkeypatch.setattr(repair, "_rows", fail)
+    out = tools["count_records"].invoke({"table": "src.individuals",
+                                         "filters": [{"column": "village", "op": "=", "value": "Wafula"}]})
+    assert "Wafula" not in out and "withheld" in out, out
+
+
+def test_the_repair_agent_reads_quoted_names_as_columns():
     """Which columns a mapping reads is read from its SQL with quoted names as the names they are,
     strings and comments left out."""
-    from omop_agent.quality.repair import _context_identifiers, _tokens
+    from omop_agent.quality.repair import _tokens
 
     assert _tokens('i."First Name" || \'"x"\' /* "y" */') == {"i", "first name"}
-    # an error message is told only the names the SQL writes bare: a quoted name may be a value
-    assert "Patient Name" not in _context_identifiers('SELECT "Patient Name" FROM x')
 
 
-def test_an_error_echoing_a_value_the_sql_quotes_as_a_name_is_redacted():
-    """A quoted name in the SQL can hold any text, so an error that echoes it is redacted."""
+def test_an_error_keeps_only_real_names():
+    """A word the model wrote (bare or quoted, in its SQL or a filter value) is not a name the
+    error may keep: echoed back, it would confirm a guess at a record value."""
+    import inspect
+
     from omop_agent.quality.repair import WITHHELD, redact_error
 
-    out = redact_error('time zone "Wafula Mwangi" not recognized', context='SELECT 1 AS "Wafula Mwangi"')
-    assert "Wafula" not in out and WITHHELD in out, out
-    out = redact_error('time zone "Wafula" not recognized', context='SELECT 1 AS "Wafula"')
-    assert "Wafula" not in out and WITHHELD in out, out
+    for message in ['time zone "Wafula Mwangi" not recognized', 'relation "Wafula" does not exist',
+                    'column "KH000001" does not exist']:
+        out = redact_error(message, known={"individual_id"})
+        assert "Wafula" not in out and "KH0" not in out and WITHHELD in out, out
+    # the SQL is no longer an argument: a caller that still passes it fails loudly
+    assert [p.kind for p in inspect.signature(redact_error).parameters.values()][1:] == [inspect.Parameter.KEYWORD_ONLY]
+    with pytest.raises(TypeError):
+        redact_error('relation "Wafula" does not exist', 'SELECT 1 AS "Wafula"')

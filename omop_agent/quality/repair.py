@@ -19,13 +19,15 @@ Privacy:
   Vocabulary tables are public reference data and are not suppressed. With
   ``privacy.send_values_to_llm: false`` only ``*_concept_id`` columns (and vocabulary tables)
   can be grouped.
-* Spec edits are rejected when their SQL fails ``sqlguard.fragment_issues``, reads a direct
-  identifier (``privacy.pii_references``), reads tables outside the staged source, vocabulary
+* Spec edits are rejected when their SQL fails ``sqlguard.fragment_issues``, loads a direct
+  identifier or selects its rows by one (``privacy.pii_references``, ``pii_reads``; only a key
+  and a join's link may read one), reads tables outside the staged source, vocabulary
   and ETL schemas, or breaks the person/visit linkage (``auto_id`` person or visit keys, a
   ``person_id`` field that bypasses the person id map).
 * Database errors shown to the model (failed ETL steps, check errors) go through
-  ``redact_error``: DETAIL is dropped, and quoted text is kept only when it is exactly a known
-  identifier; every value slot is withheld. Small violated-row counts of failed checks are
+  ``redact_error``: DETAIL is dropped, and quoted text is kept only when it is exactly a real
+  name (a CDM or ETL table or field, a profiled source table or column, a schema), never a word
+  the model wrote; every value slot is withheld. Small violated-row counts of failed checks are
   shown as ``<k``.
 
 Residual risk: exact counts over model-chosen filters allow differencing ("tracker") attacks,
@@ -153,7 +155,8 @@ so a new mapping into condition_era or drug_era is refused (fix those records in
 tables are staged source table names (or {src}., {vocab}., {etl}.-qualified names). Spec SQL must be a
 single expression or condition: no statement separators, no catalog, file or session functions, and no
 direct identifiers (names, phone numbers, national ids, addresses, GPS): those are never loaded into the
-CDM.
+CDM, and a filter, dedup_order or join condition never tests one (a join may only link two tables on it,
+a.col = b.col).
 
 How to work:
 1. Diagnose the root cause of each failure before changing anything. Read the mapping and its compiled
@@ -686,9 +689,8 @@ def count_records(state: RepairState, inp: CountRecordsInput) -> str:
                 "FROM (SELECT COUNT(*) AS n {src} GROUP BY {g}) s"
             ).format(src=src, g=idents)
             st = _rows(state.conn, stats, [threshold, threshold, *params])[0]
-    except psycopg.Error as e:
-        values = {str(v) for f in inp.filters for v in [f.value, *f.values] if v is not None}
-        return f"ERROR: {redact_error(short_error(e), known=state.known_identifiers() | values)}"
+    except psycopg.Error as e:  # a filter value is a word the model wrote, not a name
+        return f"ERROR: {redact_error(short_error(e), known=state.known_identifiers())}"
 
     shown, withheld = int(st["shown"]), int(st["withheld"])
     lines = [label]
@@ -752,16 +754,6 @@ def known_identifiers(profile: SourceProfile | None, schemas: Schemas | None) ->
     return known
 
 
-def _context_identifiers(context: str | None) -> set[str]:
-    """Identifiers written bare in the SQL (as written and as PostgreSQL folds them). Strings,
-    comments and quoted names are left out: a quoted name can hold any text, a record value
-    included, and an error that echoes it must not pass for an identifier."""
-    out: set[str] = set()
-    for word in _IDENT.findall(strip_literals(context or "")):
-        out |= {word, word.lower()}
-    return out
-
-
 def _redact_segment(seg: str, known: set[str]) -> str:
     """Keep quoted text only when it is exactly a known identifier in an identifier slot.
 
@@ -788,18 +780,20 @@ def _redact_segment(seg: str, known: set[str]) -> str:
     return seg[:start] + f'"{WITHHELD}"' + (seg[last + 1 :] if last > start else "")
 
 
-def redact_error(message: str | None, context: str | None = "", known: Iterable[str] | None = None) -> str:
+def redact_error(message: str | None, *, known: Iterable[str] | None = None) -> str:
     """A database error message with record values removed, fit for a prompt.
 
     PostgreSQL errors can quote data: ``DETAIL: Failing row contains (...)``, ``Key (id)=(42)``,
     ``invalid input syntax for type date: "31/02/1990"``, ``relation "<value>" does not exist``
     (a value cast to ``regclass``). DETAIL sections are dropped. Quoted text (in the message and
-    in HINT) is kept only when it is exactly a known identifier - a CDM table/field name, a staged
-    source table/column, a schema name (``known``) or an identifier written in ``context`` (the
-    SQL) - and does not sit in a value slot; everything else becomes ``"<value withheld>"``.
+    in HINT) is kept only when it is exactly a real name - a CDM or ETL table or field name, or one
+    of ``known`` (``known_identifiers``: the profiled source tables and columns, the schema names) -
+    and does not sit in a value slot; everything else becomes ``"<value withheld>"``. A word the
+    model wrote (in its SQL, an alias, a filter value) is never a name here: echoed back, it would
+    confirm a guess at a record value.
     """
     msg = _ERROR_DETAIL.sub(" DETAIL: (withheld: may contain record values)", message or "")
-    names = set(_static_identifiers()) | _context_identifiers(context) | set(known or ())
+    names = set(_static_identifiers()) | set(known or ())
     parts = _ERROR_HINT.split(msg)  # [message, " HINT:", hint, ...]
     msg = "".join(p if i % 2 else _redact_segment(p, names) for i, p in enumerate(parts))
     return _ERROR_OUT_OF_RANGE.sub(rf"\1{WITHHELD}", msg)
@@ -847,6 +841,14 @@ def _pii_tokens(state: RepairState, tm: TableMapping) -> list[str]:
     return hits
 
 
+def _link_test(state: RepairState):
+    """``(table, column) -> bool``: a column a join may link on (``selecting_view``), as the
+    validator judges one: flagged by the reviewed profile or ``privacy.pii_columns``. The name
+    rules widen what counts as a read of an identifier, so they never widen what counts as a link."""
+    pii = pii_columns(state.profile, state.cfg.privacy)
+    return lambda table, column: column in pii.get(table, set())
+
+
 def _identifier_test(state: RepairState):
     """``(table, column) -> bool``: a direct identifier, as ``_pii_tokens`` judges one."""
     pii = pii_columns(state.profile, state.cfg.privacy)
@@ -866,7 +868,7 @@ _ID_MAP_KEYS = {
 
 def mapping_issues(state: RepairState, tm: TableMapping) -> list[str]:
     """Why ``tm`` may not be applied (empty when it may); checked before compiling."""
-    from ..design.validate import loading_view
+    from ..design.validate import SELECTS_BY_IDENTIFIERS, loading_view, selecting_view
 
     issues: list[str] = []
     for fm in tm.fields:
@@ -889,17 +891,22 @@ def mapping_issues(state: RepairState, tm: TableMapping) -> list[str]:
             issue = _table_ref_issue(state, ref)
             if issue:
                 issues.append(issue)
-        # what the mapping loads, as the validator judges it: a person or visit key resolved through the
-        # id maps, a filter, a join condition or the dedup_order may read an identifier (a clinic's
-        # patient_no keys its patients), a value field may not
+        # as the validator judges it: a person or visit key resolved through the id maps may read an
+        # identifier (a clinic's patient_no keys its patients), and a join may link two tables on one;
+        # a value field, a filter, the dedup_order or another join condition may not
         loading = loading_view(tm)
         pii = list(dict.fromkeys(pii_references(loading, state.profile, state.cfg.privacy)
                                  + _pii_tokens(state, loading)))
+        selecting = selecting_view(tm, _link_test(state))
+        selecting_pii = list(dict.fromkeys(pii_references(selecting, state.profile, state.cfg.privacy)
+                                           + _pii_tokens(state, selecting)))
     if pii:
         issues.append(
             f"loads direct-identifier (PII) column(s) {', '.join(pii)} into a CDM field; direct identifiers must never "
-            "be loaded into the CDM (a person_id or visit_id key, a filter or a join may read them)"
+            "be loaded into the CDM (only a person_id or visit_id key may read one)"
         )
+    if selecting_pii:
+        issues.append(f"selects its rows by direct identifier column(s) {', '.join(selecting_pii)}; {SELECTS_BY_IDENTIFIERS}")
     target = tm.target_table.lower()
     for fm in tm.fields:
         name = fm.target_field.lower()
@@ -911,24 +918,30 @@ def mapping_issues(state: RepairState, tm: TableMapping) -> list[str]:
     return issues
 
 
-def loaded_identifier_issue(state: RepairState, tm: TableMapping) -> str | None:
-    """Why ``tm`` may not be applied because of the direct identifiers its values read, as the
-    database records the columns they read (``pii_reads``): it also finds the spellings
-    ``mapping_issues`` cannot see in the text (a whole row, a column alias list). Run once the
-    mapping EXPLAINs cleanly; a mapping that cannot be checked is refused."""
-    from ..design.validate import loaded_expressions
+def identifier_issue(state: RepairState, tm: TableMapping) -> str | None:
+    """Why ``tm`` may not be applied because of the direct identifiers its values read, or its
+    filter, dedup order or join conditions test, as the database records the columns they read
+    (``pii_reads``): it also finds the spellings ``mapping_issues`` cannot see in the text (a whole
+    row, a quoted name). Run right after ``scope_issue``, before anything plans or counts the
+    mapping; a mapping that cannot be checked is refused."""
+    from ..design.validate import SELECTS_BY_IDENTIFIERS, loaded_expressions, selecting_expressions
 
-    exprs = loaded_expressions(tm)
+    is_identifier = _identifier_test(state)
+    profiled = [t.name for t in state.profile.tables] if state.profile else None
     try:
-        pii = identifier_reads(state.conn, state.schemas, tm, exprs, _identifier_test(state), state.cfg,
-                               profiled=[t.name for t in state.profile.tables] if state.profile else None)
+        pii = identifier_reads(state.conn, state.schemas, tm, loaded_expressions(tm), is_identifier, state.cfg,
+                               profiled=profiled)
+        selecting = identifier_reads(state.conn, state.schemas, tm, selecting_expressions(tm, _link_test(state)),
+                                     is_identifier, state.cfg, profiled=profiled)
     except IdentifierCheckError as e:
-        why = redact_error(str(e), "\n".join(exprs), state.known_identifiers())
-        return (f"could not check which source columns its values read ({why}); a mapping that may load a direct "
-                "identifier cannot be applied until the check can run")
+        why = redact_error(str(e), known=state.known_identifiers())
+        return (f"could not check which source columns its SQL reads ({why}); a mapping that may load a direct "
+                "identifier, or select its rows by one, cannot be applied until the check can run")
     if pii:
         return (f"loads direct-identifier (PII) column(s) {', '.join(pii)} into a CDM field; direct identifiers must "
-                "never be loaded into the CDM (a person_id or visit_id key, a filter or a join may read them)")
+                "never be loaded into the CDM (only a person_id or visit_id key may read one)")
+    if selecting:
+        return f"selects its rows by direct identifier column(s) {', '.join(selecting)}; {SELECTS_BY_IDENTIFIERS}"
     return None
 
 
@@ -939,10 +952,7 @@ def scope_issue(state: RepairState, tm: TableMapping) -> str | None:
     try:
         mapping_scope(state.conn, state.schemas, tm, state.cfg)
     except SQLScopeError as e:
-        from ..design.validate import loaded_expressions
-
-        written = [*loaded_expressions(tm), tm.where or "", tm.dedup_order or "", *(j.on for j in tm.joins)]
-        reason = redact_error(e.detail, "\n".join(written), state.known_identifiers())
+        reason = redact_error(e.detail, known=state.known_identifiers())
         return f"{SCOPE_REFUSED if e.refused else SQL_UNREADABLE}: {reason}"
     return None
 
@@ -954,9 +964,11 @@ def validate_mapping(
     schemas: Schemas,
     cfg: ProjectConfig | None = None,
     old: TableMapping | None = None,
+    known: set[str] | None = None,
 ) -> str | None:
     """None if ``tm`` compiles and its INSERT EXPLAINs cleanly (under the build's session
-    settings), else the error. With ``old`` (the mapping ``tm`` replaces) the edit is also
+    settings), else the error, with only the names in ``known`` (``known_identifiers``) and the
+    CDM's kept in it. With ``old`` (the mapping ``tm`` replaces) the edit is also
     dry-run: a change that makes a required field whose NULL drops the row (a start date,
     year_of_birth, death_date) NULL for rows where it was not would drop those records, one that
     makes a record's visit key NULL would hide the records that lose their visit, and one that
@@ -976,7 +988,7 @@ def validate_mapping(
             apply_session(conn, cfg)
             execute(conn, "EXPLAIN\n" + sql.rstrip().rstrip(";"))
     except psycopg.Error as e:
-        return f"EXPLAIN failed: {redact_error(short_error(e), sql, known_identifiers(None, schemas))}"
+        return f"EXPLAIN failed: {redact_error(short_error(e), known=known or known_identifiers(None, schemas))}"
     return drop_guard(old, tm, spec, conn, schemas, cfg) if old is not None else None
 
 
@@ -1313,13 +1325,13 @@ def _apply(
     if issues:
         return "REJECTED: " + "; ".join(issues)
     # before anything plans or runs the new SQL: an EXPLAIN evaluates some functions, and its
-    # errors and the guards' counts are told to the model
-    error = scope_issue(state, new_tm)
+    # errors, estimates and the guards' counts are told to the model
+    error = scope_issue(state, new_tm) or identifier_issue(state, new_tm)
     if error:
         return f"REJECTED: {error}"
     identity = identity_issues(old_tm, new_tm)
     if identity and old_tm is not None and validate_mapping(old_tm, state.spec, state.conn, state.schemas,
-                                                            state.cfg) is not None:
+                                                            state.cfg, known=state.known_identifiers()) is not None:
         identity = identity_issues(old_tm, new_tm, old_runs=False)  # it never loaded a record
     if identity:
         return (
@@ -1327,10 +1339,8 @@ def _apply(
             "by people: leave the spec as it is and describe the change you would make in your summary, for a "
             "person to decide."
         )
-    error = validate_mapping(new_tm, new_spec, state.conn, state.schemas, state.cfg, old=old_tm)
-    if error:
-        return f"REJECTED: {error}"
-    error = loaded_identifier_issue(state, new_tm)
+    error = validate_mapping(new_tm, new_spec, state.conn, state.schemas, state.cfg, old=old_tm,
+                             known=state.known_identifiers())
     if error:
         return f"REJECTED: {error}"
     state.spec = new_spec
@@ -1615,7 +1625,7 @@ def build_repair_prompt(
         lines.append(f"The last ETL build failed: {len(etl_errors)} step(s) raised an error.\n\nFAILED ETL STEPS")
         for i, s in enumerate(etl_errors, 1):
             lines.append(f"{i}. step {s.step} (target table {s.target_table})")
-            lines.append(f"   error: {redact_error(s.error, s.sql, known)}")
+            lines.append(f"   error: {redact_error(s.error, known=known)}")
             if s.source_rows is not None:
                 lines.append(f"   source rows: {_small_count(s.source_rows, k)}")
             if s.sql:
@@ -1630,8 +1640,8 @@ def build_repair_prompt(
         )
         for i, r in enumerate(checks[:MAX_FAILURES_IN_PROMPT], 1):
             if r.error:  # the description of an errored check can repeat the error text
-                head = f"{r.key} ({r.severity}): ERROR {redact_error(r.error, r.sql, known)}"
-                description = redact_error(r.description, r.sql, known)
+                head = f"{r.key} ({r.severity}): ERROR {redact_error(r.error, known=known)}"
+                description = redact_error(r.description, known=known)
             else:
                 head, description = _check_summary(r, k)
             lines.append(f"{i}. {head}")

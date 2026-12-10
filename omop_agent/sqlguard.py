@@ -165,6 +165,19 @@ def _replace_segments(sql: str, segments: list[tuple[str, int, int]], names: str
     return "".join(parts)
 
 
+def blank_quoted(sql: str) -> str | None:
+    """``sql`` with its strings, comments, quoted names and dollar quotes replaced by as many
+    spaces, so offsets in it are offsets in ``sql``; None when one is left open or a string is
+    continued on another line (the text cannot be read on its own)."""
+    segments, problem = _scan(sql)
+    if problem:
+        return None
+    chars = list(sql)
+    for _, start, end in segments:
+        chars[start:end] = " " * (end - start)
+    return "".join(chars)
+
+
 def strip_literals(sql: str) -> str:
     """``sql`` without its strings, comments and quoted names."""
     return _replace_segments(sql, _scan(sql)[0], "blank")

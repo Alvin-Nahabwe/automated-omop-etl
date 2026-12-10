@@ -162,6 +162,9 @@ DML, no functions that read server files or settings. The validator rejects them
 - Never load direct identifiers (columns marked PII in the profile: names, phone numbers, \
 national ids, addresses, GPS) into any CDM field. A patient key column may still be used with \
 kind person_id, because only the resulting integer person_id is stored.
+- A where, dedup_order or join condition never reads a direct identifier either. A join may \
+link two different source tables on one with a condition of its own, a.col = b.col, both \
+identifier columns written bare; for any other test, ask for the result to be staged as its own column.
 - Constant concept ids must come from the reference concept list, or be 0.
 - Use kind concept_map for local codes, labels and free-text categories. Name the \
 vocabulary 'SRC_<NAME>' (for example 'SRC_DRUG') and set target_domain to the OMOP domain of \
@@ -494,7 +497,8 @@ def _revision_prompt(base_prompt: str, previous: TableMapping, issues: list[Spec
     prev = yaml.safe_dump(previous.model_dump(mode="json"), sort_keys=False, allow_unicode=True, width=110)
     # a database error can quote a record value (an EXPLAIN folds constants and estimates filters):
     # what reaches the model keeps the identifiers and withholds the rest, as the repair agent's does
-    issues = [i.model_copy(update={"message": redact_error(i.message, prev, known)}) for i in issues]
+    # (a word of its previous mapping is not a name: echoed back, it would confirm a guess at a value)
+    issues = [i.model_copy(update={"message": redact_error(i.message, known=known)}) for i in issues]
     return f"""{base_prompt}
 YOUR PREVIOUS MAPPING FOR THIS TABLE
 {prev}

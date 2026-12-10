@@ -62,7 +62,7 @@ data-quality stage.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Literal
 
 import psycopg
@@ -97,7 +97,7 @@ from ..pii_reads import (
 )
 from ..privacy import pii_columns, pii_references
 from ..profiling.profiler import EXCEL_NOTE
-from ..sqlguard import fragment_issues, strip_literals
+from ..sqlguard import blank_quoted, fragment_issues, strip_literals
 
 # Qualifiers that are schemas, not table aliases (e.g. pg_catalog.to_char(...)::pg_catalog.text).
 # (Both are also refused by the SQL guard; ``public`` is not listed, so ``public.t`` is an
@@ -365,7 +365,7 @@ def _check_source_table(cat: _SourceCatalog, table: str, tt: str | None, what: s
 def loading_view(tm: TableMapping) -> TableMapping:
     """The parts of a mapping whose values go into the CDM: fields of kind person_id / visit_id only
     resolve the key through the id maps (the CDM gets the integer id), and join conditions,
-    filters and the dedup_order only select rows, so they are left out."""
+    filters and the dedup_order select rows (``selecting_view`` covers them), so they are left out."""
     return tm.model_copy(
         update={
             "fields": [f for f in tm.fields if f.kind not in ("person_id", "visit_id")],
@@ -376,9 +376,121 @@ def loading_view(tm: TableMapping) -> TableMapping:
     )
 
 
+_BARE = r"[A-Za-z_][A-Za-z0-9_$]*"
+# ASCII only: PostgreSQL's lexer reads other spaces and letters as part of a name
+_LINK = re.compile(rf"[ \t\n\r\f]*({_BARE})\.({_BARE})[ \t\n\r\f]*=[ \t\n\r\f]*({_BARE})\.({_BARE})[ \t\n\r\f]*",
+                   re.A)
+_JOINERS = re.compile(r"[()]|(?<![\w$])(?:and|or|between)(?![\w$])", re.I | re.A)
+# where the split above could misread the text: nesting that parentheses do not show (a CASE's
+# branches, an ARRAY[...] or a subscript), a keyword PostgreSQL reads as a name after a dot, and any
+# letter outside ASCII (PostgreSQL reads it as part of a name, next to a keyword too); a vertical
+# tab counts as a space there, whichever way a PostgreSQL release reads it
+_UNSPLIT = re.compile(r"[\[\]]|[^\x00-\x7f]|(?<![\w$])case(?![\w$])"
+                      r"|\.[ \t\n\r\f\v]*(?:and|or|between|case)(?![A-Za-z0-9_$])", re.I | re.A)
+_STAGED_REF = re.compile(r"[ \t\n\r\f]*(?:\{src\}\.)?(?:([A-Za-z_][A-Za-z0-9_$]*)|\"([^\"]+)\")[ \t\n\r\f]*", re.A)
+
+IdentifierTest = Callable[[str, str], bool]
+
+
+def _conjuncts(text: str) -> list[tuple[int, int]] | None:
+    """Offsets of the operands of the top-level ANDs of ``text`` (the AND of a BETWEEN is not
+    one), read with strings, comments and quoted names blanked; None when an OR is at the top level,
+    when a CASE or brackets could hide the nesting, or when the text cannot be read on its own."""
+    masked = blank_quoted(text)
+    if masked is None or _UNSPLIT.search(masked):
+        return None
+    spans, start, depth, between = [], 0, 0, False
+    for m in _JOINERS.finditer(masked):
+        word = m.group(0).lower()
+        if word == "(":
+            depth += 1
+        elif word == ")":
+            depth -= 1
+        elif depth:
+            continue
+        elif word == "or":
+            return None
+        elif word == "between":
+            between = True
+        elif between:
+            between = False
+        else:
+            spans.append((start, m.start()))
+            start = m.end()
+    spans.append((start, len(text)))
+    return spans
+
+
+def _without_links(on: str, aliases: dict[str, str], is_identifier: IdentifierTest) -> str:
+    """``on`` with each link replaced by TRUE: a top-level AND operand ``a.x = b.y`` that compares
+    direct-identifier columns of two different staged source tables of the mapping (``aliases``),
+    both names written bare (it joins records on a record number; any other test of an identifier
+    reads its value)."""
+    spans = _conjuncts(on)
+    if spans is None:
+        return on
+    out = on
+    for start, end in reversed(spans):
+        m = _LINK.fullmatch(on[start:end])
+        if m is None:
+            continue
+        a, x, b, y = (g.lower() for g in m.groups())
+        ta, tb = aliases.get(a), aliases.get(b)
+        if ta and tb and ta != tb and is_identifier(ta, x) and is_identifier(tb, y):
+            out = out[:start] + " TRUE " + out[end:]
+    return out
+
+
+def _staged_table(ref: str) -> str | None:
+    """The staged source table ``ref`` names (bare or ``{src}.``-qualified), lower case; None for
+    a vocabulary or ETL table."""
+    m = _STAGED_REF.fullmatch(ref)
+    return (m.group(1) or m.group(2)).lower() if m else None
+
+
+def selecting_view(tm: TableMapping, is_link_column: IdentifierTest) -> TableMapping:
+    """The parts of a mapping that decide which source rows reach the CDM, with no value: the
+    filter, the dedup order and the join conditions without their links (``_without_links``,
+    judged by ``is_link_column``: the reviewed identifier flags, never a name rule). A direct
+    identifier they read decides which records load, so none may."""
+    declared = [tm.source.alias.lower()] + [j.alias.lower() for j in tm.joins]
+    aliases = {a.lower(): t for a, t in [(tm.source.alias, _staged_table(tm.source.table))]
+               + [(j.alias, _staged_table(j.table)) for j in tm.joins] if t}
+    if len(set(declared)) != len(declared):  # q and Q are two tables to the build: judge no link
+        aliases = {}
+    return tm.model_copy(update={
+        "fields": [],
+        "joins": [j.model_copy(update={"on": _without_links(j.on, aliases, is_link_column)}) for j in tm.joins],
+    })
+
+
+def selecting_expressions(tm: TableMapping, is_link_column: IdentifierTest) -> list[str]:
+    """The SQL of ``selecting_view``: the filter, the dedup order in the window the compiler
+    writes it in, and every join condition (a link left out reads as TRUE)."""
+    view = selecting_view(tm, is_link_column)
+    out = [view.where] if view.where and view.where.strip() else []
+    if view.dedup_order and view.dedup_order.strip():
+        out.append(f"RANK() OVER (ORDER BY {view.dedup_order}\n)")  # \n: a trailing -- comment
+    return out + [j.on for j in view.joins]
+
+
+SELECTS_BY_IDENTIFIERS = (
+    "a filter, the dedup_order or a join condition may not read a direct identifier. A join may link two staged "
+    "source tables on one: a.col = b.col, both direct-identifier columns of different tables, names written "
+    "bare (no cast, quotes or parentheses), as its own condition joined to the rest by AND and outside any CASE. "
+    "Any other test needs its result staged as a column of its own, which only a person can do"
+)
+
+
 def _pii_loaded(tm: TableMapping, profile: SourceProfile | None, privacy: PrivacyConfig) -> list[str]:
     """Direct-identifier columns whose values a mapping loads into the CDM (``loading_view``)."""
     return pii_references(loading_view(tm), profile, privacy)
+
+
+def _pii_selecting(tm: TableMapping, profile: SourceProfile | None, privacy: PrivacyConfig) -> list[str]:
+    """Direct-identifier columns that decide which rows a mapping loads (``selecting_view``)."""
+    pii = pii_columns(profile, privacy)
+    return pii_references(selecting_view(tm, lambda t, c: c in pii.get(t, set())), profile, privacy)
 
 
 def loaded_expressions(tm: TableMapping) -> list[str]:
@@ -388,33 +500,42 @@ def loaded_expressions(tm: TableMapping) -> list[str]:
 
 def _pii_loaded_db(
     tables: list[TableMapping], profile: SourceProfile | None, privacy: PrivacyConfig | None,
-    conn: psycopg.Connection, schemas: Schemas, prior: list[SpecIssue], cfg: ProjectConfig | None = None,
-) -> list[SpecIssue]:
-    """Direct-identifier columns that the mappings load into the CDM, as the database records
-    what their values read (``pii_reads``): it also finds the reads that ``_pii_loaded`` cannot
-    see in the text. A mapping that cannot be checked is refused. Mappings of a target table
-    that already has an error are left until it is fixed."""
+    conn: psycopg.Connection, schemas: Schemas, cfg: ProjectConfig | None = None,
+) -> tuple[list[SpecIssue], list[TableMapping]]:
+    """Direct-identifier columns that the mappings load into the CDM or select their rows by, as
+    the database records what their SQL reads (``pii_reads``): it also finds the reads that
+    ``_pii_loaded`` and ``_pii_selecting`` cannot see in the text. A mapping that cannot be
+    checked is refused. Returns the issues and the refused mappings, which nothing may plan."""
     pii = pii_columns(profile, privacy or PrivacyConfig())
-    failed = {i.target_table for i in prior if i.severity == "error"}
+
+    def is_identifier(table: str, column: str) -> bool:
+        return column in pii.get(table, set())
+
+    profiled = [t.name for t in profile.tables] if profile else None
     out: list[SpecIssue] = []
+    refused: list[TableMapping] = []
     for tm in tables:
-        if tm.target_table in failed:
-            continue
         try:
-            read = identifier_reads(conn, schemas, tm, loaded_expressions(tm),
-                                    lambda table, column: column in pii.get(table, set()), cfg,
-                                    profiled=[t.name for t in profile.tables] if profile else None)
+            read = identifier_reads(conn, schemas, tm, loaded_expressions(tm), is_identifier, cfg, profiled=profiled)
+            selecting = identifier_reads(conn, schemas, tm, selecting_expressions(tm, is_identifier), is_identifier,
+                                         cfg, profiled=profiled)
         except IdentifierCheckError as e:
             _stop_on_lock_wait(e.__cause__)
             out.append(SpecIssue(severity="error", target_table=tm.target_table, message=(
-                f"could not check which source columns its values read ({e}); a mapping that may load a direct "
-                "identifier is refused until the check can run")))
+                f"could not check which source columns its SQL reads ({e}); a mapping that may load a direct "
+                "identifier, or select its rows by one, is refused until the check can run")))
+            refused.append(tm)
             continue
         if read:
             out.append(SpecIssue(severity="error", target_table=tm.target_table, message=(
                 f"loads direct identifier column(s) {', '.join(read)} into the CDM; direct identifiers must never be "
                 "loaded (leave these fields unmapped or NULL)")))
-    return out
+        if selecting:
+            out.append(SpecIssue(severity="error", target_table=tm.target_table, message=(
+                f"selects its rows by direct identifier column(s) {', '.join(selecting)}; {SELECTS_BY_IDENTIFIERS}")))
+        if read or selecting:
+            refused.append(tm)
+    return out, refused
 
 
 def _scope_db(
@@ -787,6 +908,9 @@ def _static_mapping(
             f"loads direct identifier column(s) {', '.join(pii)} into the CDM; direct identifiers must never be "
             "loaded (leave these fields unmapped or NULL)"
         )
+    selecting = _pii_selecting(tm, cat.profile, privacy)
+    if selecting:
+        err(f"selects its rows by direct identifier column(s) {', '.join(selecting)}; {SELECTS_BY_IDENTIFIERS}")
 
     # tables and aliases
     aliases: dict[str, str] = {tm.source.alias.lower(): tm.source.table}
@@ -1378,9 +1502,11 @@ def validate_table_mapping(
         if not any(i.severity == "error" for i in issues):
             scope, _, _ = _scope_db([tm], [], conn, schemas, cfg)
             issues += scope
-            if not scope:
-                issues += _explain_all(spec, [tm], [], conn, schemas, keys=False, cfg=cfg)
-                issues += _pii_loaded_db([tm], profile, privacy, conn, schemas, issues, cfg)
+            if not scope:  # then the identifiers: an EXPLAIN's errors and estimates can tell what a filter found
+                identifiers, refused = _pii_loaded_db([tm], profile, privacy, conn, schemas, cfg)
+                issues += identifiers
+                if not refused:
+                    issues += _explain_all(spec, [tm], [], conn, schemas, keys=False, cfg=cfg)
     return issues
 
 
@@ -1421,6 +1547,9 @@ def validate_spec(
         scope, refused_tables, refused_keys = _scope_db(clean, keys, conn, schemas, cfg)
         issues += scope
         clean = [tm for tm in clean if not any(tm is r for r in refused_tables)]
+        # then the identifiers: an EXPLAIN's errors and estimates can tell what a filter found
+        identifiers, refused_tables = _pii_loaded_db(clean, profile, privacy, conn, schemas, cfg)
+        issues += identifiers
+        clean = [tm for tm in clean if not any(tm is r for r in refused_tables)]
         issues += _explain_all(spec, clean, customs, conn, schemas, cfg=cfg, refused_keys=refused_keys)
-        issues += _pii_loaded_db(clean, profile, privacy, conn, schemas, issues, cfg)
     return issues

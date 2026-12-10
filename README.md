@@ -386,6 +386,22 @@ measures the build on synthetic sources of a million people and a full Athena vo
 
 ## Upgrading
 
+**A filter, a dedup order or a join condition may no longer read a direct identifier.** The design
+validator (and so the design gate and the validation that starts a build) and the repair agent
+refuse a mapping whose `where`, `dedup_order` or join condition reads a column flagged as a direct
+identifier (by the reviewed profile or `privacy.pii_columns`; the repair agent also applies the
+name rules), as PostgreSQL records what that SQL reads (docs/architecture.md, "Keeping direct
+identifiers out of the CDM"). Two uses stay allowed: a person or visit key, whose value goes only to
+the id map, and a link: a join condition `a.col = b.col` written as its own condition (joined to the
+rest by AND, outside any CASE), both names bare, between flagged columns of two different staged
+source tables (a record number flagged in one table only can be flagged in the other with
+`privacy.pii_columns`). A spec that built before and filters on an identifier is refused at its next
+validation with "selects its rows by direct identifier column(s)". To keep such a filter, add the
+result of the test to the source extract as its own column (a flag, say) and filter on that.
+Database errors sent to a model now keep quoted names only when they are real names (CDM and ETL
+tables and fields, profiled source tables and columns, schemas): an alias or a name the model
+mistyped comes back as `"<value withheld>"`.
+
 **A spec's SQL may use only its project's own tables, and functions that act on the row.** The
 design validator, the repair agent, the build and the coverage measure now ask PostgreSQL what all
 of a mapping's SQL uses (every field, join, filter and dedup order, and the person and visit keys),
