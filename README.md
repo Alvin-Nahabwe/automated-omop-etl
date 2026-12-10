@@ -388,6 +388,19 @@ measures the build on synthetic sources of a million people and a full Athena vo
 
 ## Upgrading
 
+**A suggested concept approved in the web app stays approved in a vocabulary whose fields expect
+different domains.** In such a vocabulary no concept is approved automatically. Before, a suggestion
+a reviewer approved in the web app was also turned back to UNCHECKED the next time the mappings were
+read (`recheck`, `omop_agent/vocab/review.py`), because approving it there leaves its method as the
+model's: the web page then showed it unchecked, and with `mapping.use_unchecked_in_etl: false` its
+records were not mapped. It now stays APPROVED, as a concept a reviewer entered always did, and the
+mapping memory records it as a reviewer's choice. The web app's `reviewed_at` stamp is what marks
+it: a status changed to APPROVED in a mapping spreadsheet carries no stamp and is still turned back.
+An approval lowered by a `map` or `run` before the upgrade was saved as UNCHECKED and stays so: on
+the Mappings page it is unchecked but shows "Reviewed" with its reviewer's name. Approve it again to
+keep it (docs/deferred.md row 65). Not run: an upgrade of an existing install; checked with the test
+suite.
+
 **Viewers no longer see what can quote a value from the source data.** That is a run's log and error
 messages (a database error's message and DETAIL), the messages of the design checks, reviewers' and
 approvers' notes, source codes and terms seen fewer than `privacy.min_cell_count` times (the
