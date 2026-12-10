@@ -14,7 +14,9 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
+from collections.abc import Iterable
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,8 @@ from psycopg.conninfo import conninfo_to_dict
 
 from ..config import ProjectConfig
 from ..db import normalize_url
+from ..fsutil import atomic_write_text
+from ..textclip import clip
 from ..models import CheckResult, DQReport
 from ..workspace import Workspace, utcnow
 from .checks import FIELD_SUMMARY, NOT_IMPLEMENTED, check_catalog, gate
@@ -157,11 +161,11 @@ def parse_dqd_json(path: Path, cfg: ProjectConfig) -> list[CheckResult]:
     """
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     rows = data.get("CheckResults") if isinstance(data, dict) else data
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        raise ValueError("CheckResults is not a list of checks")
     catalog = check_catalog()
     out: list[CheckResult] = []
-    for r in rows or []:
-        if not isinstance(r, dict):
-            continue
+    for r in rows:
         name = _text(r.get("checkName")) or "unknown"
         level = _text(r.get("checkLevel")).upper()
         if level not in {"TABLE", "FIELD", "CONCEPT"}:
@@ -198,58 +202,235 @@ def parse_dqd_json(path: Path, cfg: ProjectConfig) -> list[CheckResult]:
     return out
 
 
-def run_r_dqd(cfg: ProjectConfig, ws: Workspace, timeout: int = 7200) -> DQReport | None:
-    """Run Achilles + DQD through Rscript. Returns None when R is unavailable or the run fails."""
-    if not r_available(cfg):
+R_LOG = "rscript.log"  # R's standard output, then its stderr
+STDERR_LOG = "rscript.stderr"  # R's stderr alone, besides rscript.log
+JVM_ENGLISH = "-Duser.language=en -Duser.country=US -Duser.language.display=en -Duser.country.display=US"
+
+
+def _keep(path: Path, text: str) -> str | None:
+    """Write one of the run's files whole or not at all: None, or why it was not written."""
+    try:
+        atomic_write_text(path, text)
         return None
-    script = write_r_script(cfg, ws)
-    results = dqd_results_path(ws)
-    if results.exists():
-        results.unlink()
+    except (OSError, ValueError) as e:
+        return f"{type(e).__name__}" + (f" [Errno {e.errno}]" if isinstance(e, OSError) and e.errno else "")
+
+
+def _keep_all(ws: Workspace, files: list[tuple[Path, str]]) -> None:
+    unwritten = {path.name: why for path, text in files if (why := _keep(path, text))}
+    if unwritten:
+        ws.audit("dqd_r_log_unwritten", files=unwritten, note="the run's logs could not be written")
+
+
+# the JVM prints the options it picked up from the environment on stderr when it starts
+_JVM_BANNER = re.compile(r"(?:NOTE: )?Picked up (?:JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS):")
+
+
+def _own_lines(text: str) -> list[str]:
+    """R's error output without blank lines and the JVM's start-up lines."""
+    return [ln for ln in text.splitlines() if ln.strip() and not _JVM_BANNER.match(ln)]
+
+
+R_UNAVAILABLE = "Error: R, or one of the R packages it needs, was not available for this run\n"
+# the last line of a failed run's error output when this program has no cause to give: every failed
+# run's output ends with a line of this program's, so R's own last line is never read as a cause
+R_OUTPUT_END = "(end of R's output)"
+# the lines this program writes, after R's own output, to say why a run failed: they hold no value
+# (in words, a signal's or an exception's name, the timeout's seconds), so they are shown unredacted
+_CAUSE_LINE = re.compile(
+    r"Error: (?:R, or one of the R packages it needs, was not available for this run|Rscript was stopped by "
+    r"(?:SIG[A-Z0-9]+|a signal)|Rscript exited with an error status and wrote no error \(the status is in the "
+    rf"audit log\)|timed out after \d+ s|Rscript exited without writing {re.escape(RESULTS_FILE)}|"
+    rf"{re.escape(RESULTS_FILE)} (?:holds no checks|could not be read \(\w+\))|Rscript could not be started "
+    r"\(\w+\)|the R script could not be written \(\w+\))")
+
+
+def _split_cause(text: str) -> tuple[str, str]:
+    """R's output and the line this program wrote after it to say why the run failed ("" if none)."""
+    body = text.rstrip()
+    head, _, last = body.rpartition("\n")
+    if last == R_OUTPUT_END:
+        return head, ""
+    return (head, last) if _CAUSE_LINE.fullmatch(last) else (text, "")
+
+
+def _signal_name(number: int) -> str:
+    try:
+        return signal.Signals(number).name
+    except ValueError:
+        return "a signal"
+
+
+class RunNotStarted(Exception):
+    """The run's folder could not be made, or an earlier run's files in it removed: no run is made,
+    so none of them is read as its own."""
+
+
+def _start_run(ws: Workspace) -> tuple[Path, Path, Path]:
+    """Remove an earlier run's results and logs, so nothing of it is read as this run's."""
+    out_dir = dqd_output_dir(ws)
+    files = dqd_results_path(ws), out_dir / R_LOG, out_dir / STDERR_LOG
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise RunNotStarted(f"{out_dir.name}/ could not be created ({type(e).__name__})") from e
+    try:
+        for f in files:
+            f.unlink(missing_ok=True)
+    except OSError as e:
+        raise RunNotStarted(f"{out_dir.name}/ could not be cleared of an earlier run's files ({type(e).__name__})") from e
+    return files
+
+
+def mark_r_unavailable(ws: Workspace) -> None:
+    """For a run that found R missing before ``run_r_dqd``: its files say so, not an earlier run's.
+    Raises ``RunNotStarted`` when they cannot be removed."""
+    _keep_all(ws, [(_start_run(ws)[2], R_UNAVAILABLE)])
+
+
+def run_r_dqd(
+    cfg: ProjectConfig, ws: Workspace, timeout: int = 7200, *, outcome: dict[str, str] | None = None
+) -> DQReport | None:
+    """Run Achilles + DQD through Rscript. Returns None when R is unavailable or the run fails.
+
+    An earlier run's files are removed first (``RunNotStarted`` when they cannot be), so
+    ``r_failure_summary`` is always about this run. Every failure is audited (``dqd_r_failed``) and
+    leaves its cause in ``dqd/rscript.stderr``, after R's own output (``R_OUTPUT_END`` when it has none). When ``outcome`` is given it
+    holds R's error output (``stderr``), the cause (``cause``) and whether R's output was kept in
+    ``dqd/rscript.log`` (``log``: written, unwritten, or none when Rscript did not run); a file that
+    cannot be written is audited with why (``dqd_r_log_unwritten``) and is then absent. A fault in this program while reading the results is raised, after the logs are kept."""
+    results, log, err_log = _start_run(ws)
+    out_dir = log.parent
+
+    def end(returncode: int | str, err: str, out: str | None = None, note: str = "", cause: str = "") -> None:
+        """Keep the logs of a run that ended (``note`` goes to rscript.log only; ``cause``, this
+        program's line saying why the run failed, follows R's output in both), and audit a failure."""
+        own = cause or (R_OUTPUT_END if returncode != 0 else "")
+        err_kept = err + (f"\n{own}\n" if own else "")
+        _keep_all(ws, [(err_log, err_kept)] + ([] if out is None else [(log, out + "\n--- stderr ---\n" + err_kept + note)]))
+        if outcome is not None:
+            outcome.update(stderr=err, cause=cause, log="none" if out is None else "written" if log.exists() else "unwritten")
+        if returncode != 0:
+            written = {"log": str(log.relative_to(ws.root))} if log.exists() else {}
+            ws.audit("dqd_r_failed", returncode=returncode, **written)
+
+    if not r_available(cfg):
+        end("R not available", "", cause=R_UNAVAILABLE.strip())
+        return None
+    try:
+        script = write_r_script(cfg, ws)
+    except OSError as e:
+        end("script unwritten", "", cause=f"Error: the R script could not be written ({type(e).__name__})")
+        return None
     env = dict(os.environ)
+    # the Java driver writes its error fields with labels in the JVM's language, which redact_error
+    # reads in every language the driver ships; English keeps them as PostgreSQL's own (the later
+    # setting wins over one the site gives)
+    env["JAVA_TOOL_OPTIONS"] = " ".join(filter(None, [env.get("JAVA_TOOL_OPTIONS"), JVM_ENGLISH]))
     password = _connection(cfg).get("password") or os.environ.get("PGPASSWORD", "")
     env[PASSWORD_ENV] = password
-    log = dqd_output_dir(ws) / "rscript.log"
     ws.audit("dqd_r_start", script=str(script.relative_to(ws.root)))
     try:
         proc = subprocess.run(
             [shutil.which(cfg.quality.rscript) or cfg.quality.rscript, str(script)],
-            cwd=dqd_output_dir(ws),  # DatabaseConnector writes errorReportSql.txt into the working directory
+            cwd=out_dir,  # DatabaseConnector writes errorReportSql.txt into the working directory
             env=env,
             capture_output=True,
             text=True,
+            errors="replace",  # R prints in the locale's encoding
             timeout=timeout,
         )
-        log.write_text(proc.stdout + "\n--- stderr ---\n" + proc.stderr)
-        returncode: int | str = proc.returncode
+        out, err, returncode = proc.stdout, proc.stderr, proc.returncode
     except subprocess.TimeoutExpired as e:
         out, err = (x.decode(errors="replace") if isinstance(x, bytes) else (x or "") for x in (e.stdout, e.stderr))
-        log.write_text(out + "\n--- stderr ---\n" + err + f"\nError: timed out after {timeout} s\n")
-        returncode = "timeout"
+        returncode, cause = f"timeout after {timeout} s", f"Error: timed out after {timeout} s"
     except OSError as e:
-        returncode = f"failed to start: {e}"
-    if returncode != 0 or not results.exists():
-        ws.audit("dqd_r_failed", returncode=returncode, log=str(log.relative_to(ws.root)))
+        out, err, returncode = None, "", f"failed to start: {e}"
+        cause = f"Error: Rscript could not be started ({type(e).__name__})"
+    else:
+        cause = ""
+    checks: list[CheckResult] = []
+    note = ""
+    # in words: a number in R's output is withheld by the summary, and a signal's is no help
+    if isinstance(returncode, int) and returncode < 0:  # e.g. killed for memory: what R printed is not why
+        cause = f"Error: Rscript was stopped by {_signal_name(-returncode)}"
+    elif isinstance(returncode, int) and returncode != 0 and not _own_lines(err):
+        cause = "Error: Rscript exited with an error status and wrote no error (the status is in the audit log)"
+    elif returncode == 0 and not results.exists():
+        returncode, cause = "no results", f"Error: Rscript exited without writing {RESULTS_FILE}"
+    elif returncode == 0:
+        try:
+            checks = parse_dqd_json(results, cfg)
+        except (OSError, ValueError, OverflowError, RecursionError) as e:  # a file DQD did not write this way
+            returncode, cause = "unreadable results", f"Error: {RESULTS_FILE} could not be read ({type(e).__name__})"
+            note = f"\n{type(e).__name__}: {e}\n"
+        except Exception as e:  # a fault in this program: raised, with R's output kept
+            end(f"fault reading results: {type(e).__name__}", err, out, f"\n{type(e).__name__}: {e}\n")
+            raise
+        else:
+            if not checks:
+                returncode, cause = "no checks", f"Error: {RESULTS_FILE} holds no checks"
+    end(returncode, err, out, note, cause)
+    if returncode != 0:
         return None
-    checks = parse_dqd_json(results, cfg)
     passed, blocking = gate(checks, cfg)
     ws.audit("dqd_r_done", checks=len(checks), failed=sum(c.failed for c in checks), passed=passed)
     return DQReport(run_at=utcnow(), engine="dqd", results=checks, passed=passed, blocking_failures=blocking)
 
 
-def r_failure_summary(ws: Workspace, max_lines: int = 3) -> str:
-    """The last R error in ``<workdir>/dqd/rscript.log`` (a few lines joined), for the pipeline log."""
-    log = dqd_output_dir(ws) / "rscript.log"
-    if not log.exists():
-        return "no rscript.log was written"
-    text = log.read_text(errors="replace").split("\n--- stderr ---\n")[-1]
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith("Picked up JAVA_TOOL_OPTIONS")]
-    starts = [i for i, ln in enumerate(lines) if ln.startswith("Error")]
-    picked = lines[starts[-1] : starts[-1] + max_lines] if starts else lines[-max_lines:]
-    return " ".join(picked)[:500]
+def r_failure_summary(
+    ws: Workspace, max_lines: int = 3, *, known: Iterable[str] | None = None, stderr: str | None = None,
+    cause: str | None = None,
+) -> str:
+    """Why this run failed and the first few lines of R's last error, from ``<workdir>/dqd/
+    rscript.stderr``, for the report, ``dq_results.json`` and the run's log (the web app's job log).
 
+    The cause this program wrote after R's output comes first, as written: it holds no value. R's own
+    output goes whole through ``redact_error`` (keeping the names in ``known``) before any line is
+    picked: a value can span lines (the server prints its line breaks as they are), so a cut made
+    first could start inside one. Redaction withholds a doubtful value to the end of the text when
+    the text was cut, so when earlier output holds such text, R's part of the summary is the part
+    before it, not the last error. The full error is in ``dqd/rscript.log``. The lines keep their
+    indentation, the first is never an indented line (it would follow the caller's text, not a line
+    break), and lines left out after them are marked with "…". With a cause, R's part is shown only
+    when R wrote an error line. ``stderr`` and ``cause`` are the run's error output and cause as
+    ``run_r_dqd`` gave them in ``outcome``, which holds them even when the file could not be written."""
+    if stderr is None:
+        err_log = dqd_output_dir(ws) / STDERR_LOG
+        if not err_log.exists():  # never rscript.log: its first part is R's output, not an error
+            return f"R's error output was not kept (no dqd/{STDERR_LOG}; see the audit log)"
+        stderr, cause = _split_cause(err_log.read_text(encoding="utf-8", errors="replace"))
+    r_part = _r_error_lines(stderr, max_lines, known, need_error=bool(cause))
+    if cause:
+        return clip(cause + (f"\n{r_part}" if r_part else ""), 500)
+    return r_part or "R wrote no error of its own (see dqd/rscript.log and the audit log)"
+
+
+def _r_error_lines(stderr: str, max_lines: int, known: Iterable[str] | None, *, need_error: bool) -> str:
+    kept = _own_lines(stderr)
+    if not kept:
+        return ""
+    # one line break, and a line break before the first line, so every field line follows "\n"
+    text = "\n" + "\n".join(kept)
+    from .repair import redact_error  # repair imports this module
+
+    # always a cut: R cuts a long message (R_WarnLength) and marks it in its own language, and a
+    # dropped line could be one of a value's; so a doubtful value is withheld to the end
+    text = redact_error(text, known=known, cut=True)
+    lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
+    starts = [i for i, ln in enumerate(lines) if ln.startswith("Error")]
+    if need_error and not starts:
+        return ""
+    first = starts[-1] if starts else max(len(lines) - max_lines, 0)
+    while first > 0 and lines[first][:1].isspace():  # an R in another language writes no "Error" line
+        first -= 1
+    picked = lines[first : first + max_lines]
+    head = "…\n" if picked and picked[0][:1].isspace() else ""
+    return clip(head + "\n".join(picked) + ("\n…" if first + max_lines < len(lines) else ""), 500)
 
 R_RUN_CHECK = "officialDqdRun"
+# how a failed run's summary is introduced wherever it is stored (the report reads it as cut text)
+R_RUN_FAILED = "the R run failed: "
 
 
 def r_missing_result(problem: str) -> CheckResult:
@@ -265,7 +446,7 @@ def r_missing_result(problem: str) -> CheckResult:
         subcategory="Completeness of checks",
         severity="fatal",
         failed=True,
-        error=problem[:1000],
+        error=clip(problem, 1000),
     )
 
 

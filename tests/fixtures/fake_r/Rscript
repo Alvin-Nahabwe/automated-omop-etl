@@ -3,7 +3,8 @@
 
 `Rscript -e <probe>` succeeds (all packages "installed"). `Rscript <script.R>` reads outputFolder and
 resultsFile from the generated script and, depending on FAKE_R_MODE, writes a small DQD results file
-(ok, fatal) or fails like the real SIGPIPE error (fail). Each run appends a line to FAKE_R_CALLS.
+(ok, fatal) or fails like the real SIGPIPE error (fail) or with a
+record value in the error (value). Each run appends a line to FAKE_R_CALLS.
 """
 import json
 import os
@@ -19,6 +20,12 @@ if calls:
     with open(calls, "a") as fh:
         fh.write("run\n")
 mode = os.environ.get("FAKE_R_MODE", "ok")
+if mode == "value":  # a record value that spans lines, as PostgreSQL and the Java driver print it
+    print("Error in .createErrorReport(dbms(connection), err$message, sql, errorReportFile) : \n  Error executing SQL:\n"
+          "java.sql.SQLException: ERROR: null value in column \"person_id\" of relation \"clinic_visits\" violates not-null constraint\n"
+          "  Detail: Failing row contains (12, note\nError in chart: Jane Doe HIV positive, null).\n"
+          "Execution halted", file=sys.stderr)
+    sys.exit(1)
 if mode == "fail":
     print("Connecting using PostgreSQL driver")
     print('Error in rJava::.jcall(connection@jConnection, "V", "close") : \n  ignoring SIGPIPE signal', file=sys.stderr)

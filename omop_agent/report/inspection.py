@@ -34,6 +34,7 @@ from pydantic import BaseModel
 from ..cdm.spec import DERIVED_ERAS, LOAD_ORDER, load_cdm_spec
 from ..config import ProjectConfig
 from ..db import Schemas, fetch_all, qi, short_error
+from ..textclip import clip
 from ..design.render import build_rules, eras_text
 from ..etl.compiler import derived_era_tables, era_status, key_sources, step_label
 from ..etl.policies import ROW_SITE, WHERE_SITE
@@ -230,7 +231,7 @@ def _load(path: Path, parse: Callable[[str], T], problems: list[str]) -> T | Non
         return parse(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError, yaml.YAMLError) as e:
         msg = " ".join(str(e).split())
-        problems.append(f"{path.name}: {type(e).__name__}: {msg[:300]}")
+        problems.append(f"{path.name}: {type(e).__name__}: {clip(msg, 300)}")
         return None
 
 
@@ -1451,21 +1452,37 @@ def collect_report_data(
 # Report fields that can carry database error text, which may quote record values.
 _ERROR_KEYS = {"error", "detail", "details", "cdm_note"}
 _ERROR_LIST_KEYS = {"blocking_failures", "verdict_reasons", "reasons", "failures"}
+# earlier versions stored errors cut with a bare slice of 200 characters or more, with no mark (…):
+# an error that long is redacted as cut, so a value that ran into the slice is withheld to the end.
+# A failed R run's summary is read as cut, as it is when made; on one line, it is an earlier
+# version's, which joined R's lines with spaces, so the driver's field labels go back on lines of
+# their own (a translated one is found only at the start of a line).
+_UNMARKED_CUT_MIN = 200
+
+
+def _redact_stored(text: str) -> str:
+    from ..quality.dqd_r import R_RUN_FAILED
+    from ..quality.repair import redact_error, split_joined_fields
+
+    r_summary = R_RUN_FAILED in text
+    if r_summary and "\n" not in text:
+        text = split_joined_fields(text)
+    return redact_error(text, cut=r_summary or len(text) >= _UNMARKED_CUT_MIN)
 
 
 def _redact_errors(obj: Any, key: str | None = None) -> Any:
     """For the shareable report: database error messages with record values removed (the same
     redaction as for prompts; PostgreSQL's DETAIL can quote a whole failing row)."""
-    from ..quality.repair import redact_error
-
     if isinstance(obj, dict):
         return {k: _redact_errors(v, k) for k, v in obj.items()}
     if isinstance(obj, list):
+        if key == "problems":  # "file: error type: message", where the parser's message can quote the file
+            return [": ".join(x.split(": ")[:2]) if isinstance(x, str) else x for x in obj]
         if key in _ERROR_LIST_KEYS:
-            return [redact_error(x) if isinstance(x, str) else _redact_errors(x) for x in obj]
+            return [_redact_stored(x) if isinstance(x, str) else _redact_errors(x) for x in obj]
         return [_redact_errors(x) for x in obj]
     if isinstance(obj, str) and key in _ERROR_KEYS and obj:
-        return redact_error(obj)
+        return _redact_stored(obj)
     return obj
 
 

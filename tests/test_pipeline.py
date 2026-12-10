@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 
 import pytest
+
+from omop_agent.quality import dqd_r
 from typer.testing import CliRunner
 
 from omop_agent.cli import app
@@ -633,12 +635,73 @@ def test_official_dqd_runs_once_after_repairs_and_failures_are_visible(demo_proj
     p = Pipeline(cfg, log=logs.append)
     report = p.check()
     assert report.passed and report.engine == "builtin"
-    assert any("✗ R Achilles/DataQualityDashboard failed" in m and "SIGPIPE" in m for m in logs)
+    assert any("✗ R Achilles/DataQualityDashboard failed" in m and "Error in rJava" in m for m in logs)
+
+    real_write = dqd_r.atomic_write_text  # R's logs cannot be written: its error is still shown, from memory
+
+    def refuse(path, *a, **k):
+        if path.name in ("rscript.log", dqd_r.STDERR_LOG):
+            raise OSError(28, "No space left on device")
+        return real_write(path, *a, **k)
+
+    monkeypatch.setattr(dqd_r, "atomic_write_text", refuse)
+    logs.clear()
+    assert Pipeline(cfg, log=logs.append).check().engine == "builtin"
+    assert any("Error in rJava" in m and "could not be written" in m for m in logs), logs
+    monkeypatch.setattr(dqd_r, "atomic_write_text", real_write)
+
+    def no_script(*a, **k):  # nothing ran: the log line points at no output and no audit entry
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(dqd_r, "write_r_script", no_script)
+    logs.clear()
+    assert Pipeline(cfg, log=logs.append).check().engine == "builtin"
+    line = next(m for m in logs if "R Achilles/DataQualityDashboard failed" in m)
+    assert "the R script could not be written (PermissionError)" in line and "could not be written;" not in line, line
+    assert "full error in" not in line, line
+    monkeypatch.undo()
+    monkeypatch.setenv("FAKE_R_CALLS", str(calls))
+    monkeypatch.setenv("FAKE_R_MODE", "fail")
 
     cfg.quality.require_r_dqd = True
     p = Pipeline(cfg, log=logs.append)
     report = p.check()
     assert not report.passed and any(b.startswith("officialDqdRun") for b in report.blocking_failures)
+
+    monkeypatch.setenv("FAKE_R_MODE", "value")  # what reaches the model and the report is redacted
+    logs.clear()
+    report = Pipeline(cfg, log=logs.append).check()
+    r_run = next(r for r in report.results if r.check_name == "officialDqdRun")
+    assert "Jane Doe" not in (r_run.error or "") + r_run.description and '"clinic_visits"' in (r_run.error or "")  # a source name
+    assert "Jane Doe" not in p.ws.audit_log.read_text()
+    assert not any("Jane Doe" in m for m in logs)  # the run's log is the web app's job log
+    assert "Jane Doe" in (p.ws.root / "dqd" / "rscript.log").read_text()  # the full error stays here
+
+    profile = p.ws.profile_json.read_text()  # a profile that cannot be read: fewer names kept, no other change
+    p.ws.profile_json.write_text("{not json")
+    logs.clear()
+    report = Pipeline(cfg, log=logs.append).check()
+    r_run = next(r for r in report.results if r.check_name == "officialDqdRun")
+    assert "Jane Doe" not in (r_run.error or "") and "not json" not in (r_run.error or "")
+    assert '"clinic_visits"' not in (r_run.error or "")  # a source name is kept only through the profile
+    assert any("profile.json could not be read" in m for m in logs)
+    p.ws.profile_json.write_text(profile)
+
+    cfg.quality.rscript = str(tmp_path / "no-such-rscript")  # R missing: no earlier run's file stays behind
+    Pipeline(cfg, log=logs.append).check()
+    assert not (p.ws.root / "dqd" / "rscript.log").exists()
+    assert "not available" in (p.ws.root / "dqd" / "rscript.stderr").read_text()
+    stuck = p.ws.root / "dqd" / "rscript.stderr"  # an earlier run's file that cannot be removed
+    stuck.unlink()
+    stuck.mkdir()
+    logs.clear()
+    assert Pipeline(cfg, log=logs.append).check().engine == "builtin"  # R missing: built-in checks, as before
+    assert any("could not be cleared" in m for m in logs)
+    cfg.quality.rscript = str(FAKE_R)
+    logs.clear()
+    assert Pipeline(cfg, log=logs.append).check().engine == "builtin"  # R present: no run, and no earlier error
+    assert any("✗ R Achilles/DataQualityDashboard" in m and "could not be cleared" in m for m in logs), logs
+    stuck.rmdir()
 
     monkeypatch.setenv("FAKE_R_MODE", "fatal")
     cfg.quality.require_r_dqd = False

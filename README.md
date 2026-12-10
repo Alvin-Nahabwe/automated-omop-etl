@@ -386,6 +386,75 @@ measures the build on synthetic sources of a million people and a full Athena vo
 
 ## Upgrading
 
+**A person or visit key may be written only from columns, text literals, `||`, COALESCE and casts to
+text.** This covers the spec's `person_key` and `visit_key` and every mapping field of kind
+`person_id` or `visit_id`. The design validator (and so the design gate and the validation that
+starts a build) and the repair agent refuse any other key with "a key is written only from columns,
+text literals, ||, COALESCE and casts to text". That includes CASE, comparisons, NULLIF and other
+functions, subqueries, numbers, comments and special string forms (`E''`, dollar quoting). A cast
+may be to `text` or `varchar`, without a length. Every name must be a column of the source: in a
+mapping it is written `alias.column` of a declared alias, and in `person_key` and `visit_key` it is
+a bare column of the key table (`individual_id`, not `individuals.individual_id`), which is a staged
+source table. A key reads only columns of the staged source tables, never of a vocabulary or ETL
+table, whether joined in or named as the key table. A key must be NULL wherever every column it
+reads is NULL: `'EMR:'` alone, or `COALESCE('EMR:', x.id)`, gives every record the same key, and
+`COALESCE(x.id, 'UNKNOWN')` gives every record without `x.id` the same key (people merged into one),
+so all three are refused. A COALESCE falls back to another column (`COALESCE(x.id, 'EMR:' ||
+x.patient_no)`), never to a literal, and that holds inside `||` too: `x.site || COALESCE(x.id,
+'UNKNOWN')` and `x.id || COALESCE(x.phone, '')` are refused. A whole row, a system column (`ctid`)
+and a function written as a column (`x.row_to_json`, `x."to_jsonb"`) are refused. A key names a
+record: the build joins it to the id map, and fills the map only with keys that are not NULL, so a
+key that is NULL for some values drops those records as a filter would. Functions that only
+normalise a key (`upper`, `trim`) and the `{etl}.try_*` functions are refused too, because the rule
+is a list of what is allowed. Every key of the shipped demo and HDSS specs already follows the rule.
+Where a key used to turn a placeholder such as `NA` into no key, list the placeholder in `source.na_values`, which stages it
+as NULL. To keep a key that normalises or tests a value, add the key you need to the source extract
+as its own column and key on that.
+
+**Database errors sent to the model, and those in the shareable report, withhold more.** Everything
+from a `DETAIL:` on is withheld, a hint after it included, and so is a hint whose start cannot be
+told from a value or that follows a message cut at its 2000-character limit. Numbers and hex outside
+quoted names are withheld as well (`0xfc`, and a code point printed as `ABCDEF`), so an error such
+as `value too long for type character varying(50)` reaches the model as `character varying(<value
+withheld>)`. This covers the errors the R checks record too: the Java driver writes its fields on
+indented lines of their own, with labels in the JVM's language (`Detail:`, `Détail :`), and
+everything from the first such line on is withheld, in each of the languages the driver ships; a
+hint in an error of more than one line is withheld as well. The summary of a failed R run is taken
+from R's error output after the whole of it is redacted (keeping the project's own table and column
+names), since a value can span lines. The R checks
+now run with `-Duser.language=en -Duser.country=US -Duser.language.display=en
+-Duser.country.display=US` added to `JAVA_TOOL_OPTIONS` (after any value already set), so the driver
+writes its labels in English unless the JVM's language is set elsewhere; the redaction does not
+depend on it. Error text that is cut to fit (in the report, a step
+result, a job message, the lines of the R log) now ends with "…". The validator's own messages sent
+back to the designing model lose their numbers the same way ("longer than <value withheld>
+characters"). On a server whose `lc_messages` is not English, everything from the first translated
+quotation mark on is withheld. The full error is still written to the run's own files as before; for a
+failed R run that is `dqd/rscript.log`. The run's log, which the web app shows as the job log, now
+carries the redacted summary, as the report does. An R run also writes R's error output alone to
+`dqd/rscript.stderr`, followed by a line of omop-agent's own (the summary is made from the same
+output, kept in memory); both files are removed when the next R run
+starts, and a run that fails before R prints anything (R missing, Rscript not starting, no results
+written, results that cannot be read or hold no checks, Rscript stopped by a signal or without a word) writes its
+cause there. A failed run with no such cause ends the file with `(end of R's output)`, so R's own last
+line is never taken for omop-agent's. Results with no checks now fail the run (they used to count as a passed run, even with
+`quality.require_r_dqd`). When `dqd/` cannot be made or an earlier run's files in it removed, or the
+R script cannot be written, no R run is made and the checks fall back to the built-in engine,
+saying why. R's error output is redacted as text that may have been cut (R cuts
+long messages itself), so with older DatabaseConnector versions the summary can stop at R's call
+line; the full error is in `dqd/rscript.log`. An operator error is kept only when it names an
+operator between types (`operator does not exist: integer = text`); any other operator name,
+which PostgreSQL prints without quotes (a value such as `+++` included), is withheld to the end of
+the message. The summary of a failed R run now starts with omop-agent's own line saying why it
+failed, as written, before R's redacted error (the shareable report withholds its numbers too). In
+the shareable report, a stored error of 200 characters or more is redacted as cut text, since
+earlier versions cut stored errors without a mark, and so is a failed R run's summary; in one stored
+on a single line, as earlier versions stored it, the withheld part starts at the first word or
+words followed by a colon after the database's `ERROR:`, `FATAL:` or `PANIC:`, or after the name of a
+Java exception (`PSQLException:`), whichever comes first; those words may be a field label or part of
+the message itself. A failed batch's statement, which the Java driver writes with its values in it
+(`Batch entry 0 <statement> was aborted`), is withheld wherever an error is redacted.
+
 **A filter, a dedup order or a join condition may no longer read a direct identifier.** The design
 validator (and so the design gate and the validation that starts a build) and the repair agent
 refuse a mapping whose `where`, `dedup_order` or join condition reads a column flagged as a direct

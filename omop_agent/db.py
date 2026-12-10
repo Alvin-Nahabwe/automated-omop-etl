@@ -12,6 +12,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from .config import TargetConfig
+from .textclip import clip
 
 _SIMPLE_IDENT = re.compile(r"^[a-z_][a-z0-9_]*$")
 
@@ -193,6 +194,9 @@ def error_trace(e: BaseException) -> str:
     return "\nThe above exception led to the following one:\n\n".join(blocks)
 
 
+SHORT_ERROR_LIMIT = 2000  # characters short_error keeps
+
+
 def short_error(e: BaseException) -> str:
     msg = str(e).strip()
     diag = getattr(e, "diag", None)
@@ -202,4 +206,4 @@ def short_error(e: BaseException) -> str:
             msg += f" DETAIL: {diag.message_detail}"
         if diag.message_hint:
             msg += f" HINT: {diag.message_hint}"
-    return msg[:2000]
+    return clip(msg, SHORT_ERROR_LIMIT)

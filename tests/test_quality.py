@@ -464,9 +464,10 @@ def test_redact_error():
         'invalid input syntax for type date: "<value withheld>"'
     )
     assert redact_error('column "dx_code" does not exist', known={"dx_code"}) == 'column "dx_code" does not exist'
+    # a value may hold the text "HINT:", so a HINT after a DETAIL is withheld with it
     assert redact_error('duplicate key value violates unique constraint "xpk_person" DETAIL: Key (person_id)=(42) '
                         "already exists. HINT: h") == (
-        'duplicate key value violates unique constraint "xpk_person" DETAIL: (withheld: may contain record values) HINT: h'
+        'duplicate key value violates unique constraint "xpk_person" DETAIL: (withheld: may contain record values)'
     )
     assert redact_error("date field value out of range: 1800-13-01") == "date field value out of range: <value withheld>"
     assert redact_error('date/time field value out of range: "1800-13-01"') == (
@@ -1483,14 +1484,15 @@ def test_r_missing_result_blocks_the_gate(tmp_path):
 
 def test_r_failure_summary_picks_the_last_error(tmp_path):
     ws = Workspace(tmp_path / "work")
-    assert dqd_r.r_failure_summary(ws) == "no rscript.log was written"
+    assert dqd_r.r_failure_summary(ws).startswith("R's error output was not kept")
     (ws.root / "dqd").mkdir()
-    (ws.root / "dqd" / "rscript.log").write_text(
-        "Connecting\n--- stderr ---\nPicked up JAVA_TOOL_OPTIONS: x\nWarning: y\n"
+    (ws.root / "dqd" / dqd_r.STDERR_LOG).write_text(
+        "Picked up JAVA_TOOL_OPTIONS: x\nWarning: y\n"
         'Error in rJava::.jcall(connection@jConnection, "V", "close") : \n  ignoring SIGPIPE signal\nExecution halted\n'
     )
     summary = dqd_r.r_failure_summary(ws)
-    assert summary.startswith("Error in rJava") and "SIGPIPE" in summary and "JAVA_TOOL" not in summary
+    # R's output is always read as cut, so text after a quoted literal of R's call is withheld
+    assert summary.startswith("Error in rJava") and "JAVA_TOOL" not in summary and "Warning" not in summary, summary
 
 
 def test_r_script_ignores_sigpipe_and_finds_cohort_tables(tmp_path):
@@ -1613,6 +1615,55 @@ def test_the_repair_agent_may_not_select_rows_by_an_identifier(repair_env):
         assert "may read them" not in out, out
 
 
+@pytest.mark.parametrize("message, value", [
+    # a record value holding " HINT:" must not end the withheld DETAIL early
+    ("null value in column \"dod\" of relation \"death\" violates not-null constraint "
+     "DETAIL: Failing row contains (1, Jane HINT: Doe 0712, null).", "Doe 0712"),
+    # ... nor split a quoted value in the message
+    ('invalid input syntax for type integer: "abc HINT: Jane Doe"', "Jane Doe"),
+    ('invalid input syntax for type integer: "abc DETAIL: Jane Doe"', "Jane Doe"),
+    # PostgreSQL messages that print a value without quotes
+    ("requested character too large for encoding: 2000000", "2000000"),
+    ("index 98765 out of valid range, 0..1", "98765"),
+    ('invalid byte sequence for encoding "UTF8": 0xe9 0x20', ("0xe9", "0x20")),
+    ('invalid byte sequence for encoding "UTF8": 0xfc 0xbb', ("0xfc", "0xbb")),  # hex with no decimal digit
+    ("invalid Unicode code point: 12AB34", "12AB34"),
+    ("invalid Unicode code point: ABCDEF", "ABCDEF"),  # printed as %04X: hex letters only
+    # a server whose lc_messages is not English quotes values with its own marks
+    ("ung\u00fcltige Eingabesyntax f\u00fcr Typ integer: \u00bbJane Doe\u00ab", "Jane Doe"),
+    ("syntaxe en entr\u00e9e invalide pour le type integer : \u00ab Jane Doe \u00bb", "Jane Doe"),
+    # a value long enough that the message is cut (short_error keeps 2000 characters) loses its
+    # closing quote, and what follows its own " HINT:" looks like PostgreSQL's hint
+    (('invalid input syntax for type integer: "" HINT: A Jane Doe ' + "." * 3000)[:2000], "Jane Doe"),
+    (('invalid input syntax for type integer: "Jane Doe ' + "x" * 3000)[:2000], "Jane Doe"),
+], ids=["hint-in-detail", "hint-in-quoted-value", "detail-in-quoted-value", "chr", "get-byte", "byte-sequence",
+        "byte-sequence-letters", "unistr-hex", "unistr-hex-letters", "german-quotes", "french-quotes", "cut-hint", "cut-quote"])
+def test_an_error_never_carries_a_record_value(message, value):
+    out = redact_error(message, known={"death", "dod"})
+    for v in (value,) if isinstance(value, str) else value:
+        assert v not in out, out
+
+
+@pytest.mark.postgres
+def test_the_repair_agent_may_not_test_a_value_in_a_key(repair_env):
+    """A key the repair agent writes is built only from columns, text, ||, COALESCE and casts to
+    text, as the validator requires: a key that is NULL for some values drops those records."""
+    state, tools = repair_env
+    for expression in ["CASE WHEN p.visit_id LIKE 'V%' THEN p.visit_id END",
+                       "NULLIF(p.visit_id, '')", "p", "p.ctid", "'x'", "visit_id"]:
+        out = tools["update_field_mapping"].invoke({"target_table": "drug_exposure",
+                                                    "target_field": "visit_occurrence_id", "kind": "visit_id",
+                                                    "expression": expression, "rationale": "x"})
+        assert out.startswith("REJECTED:") and "a key is written only from columns" in out, (expression, out)
+    # a name that is no column of the table: a function in attribute notation, over the whole row
+    for expression in ["p.row_to_json", "p.to_json"]:
+        out = tools["update_field_mapping"].invoke({"target_table": "drug_exposure",
+                                                    "target_field": "visit_occurrence_id", "kind": "visit_id",
+                                                    "expression": expression, "rationale": "x"})
+        assert out.startswith("REJECTED:") and "is not a column of its table" in out, (expression, out)
+    assert state.actions == []
+
+
 @pytest.mark.postgres
 def test_the_name_rules_widen_what_is_an_identifier_never_what_is_a_link(repair_env):
     """The repair agent counts a column the name rules match as an identifier when it is read,
@@ -1668,6 +1719,895 @@ def test_an_error_keeps_only_real_names():
         out = redact_error(message, known={"individual_id"})
         assert "Wafula" not in out and "KH0" not in out and WITHHELD in out, out
     # the SQL is no longer an argument: a caller that still passes it fails loudly
-    assert [p.kind for p in inspect.signature(redact_error).parameters.values()][1:] == [inspect.Parameter.KEYWORD_ONLY]
+    after = list(inspect.signature(redact_error).parameters.values())[1:]
+    assert {p.name for p in after} == {"known", "cut"} and all(p.kind == inspect.Parameter.KEYWORD_ONLY for p in after)
     with pytest.raises(TypeError):
         redact_error('relation "Wafula" does not exist', 'SELECT 1 AS "Wafula"')
+
+
+def test_an_error_in_the_java_drivers_format_is_redacted():
+    """The R data-quality checks record errors as the PostgreSQL Java driver writes them
+    (``Detail:``, ``Hint:``, ``Where:``), not as psycopg's ``DETAIL:``."""
+    message = ('org.postgresql.util.PSQLException: ERROR: null value in column "person_id" of relation '
+               '"condition_occurrence" violates not-null constraint\n  Detail: Failing row contains '
+               '(Jane Doe, HIV positive, null).\n  Where: SQL statement abc')
+    out = redact_error(message, known={"person_id", "condition_occurrence"})
+    assert "Jane Doe" not in out and "HIV positive" not in out, out
+
+
+# The field labels of the Java driver (pgjdbc 42.7.4) in every language it ships, as it rendered
+# them in a JVM of that locale: Detail, Hint, Position, Where.
+JDBC_LABELS = {
+    "en": ["Detail:", "Hint:", "Position:", "Where:"],
+    "bg": ["Подробност:", "Забележка:", "Позиция:", "Където:"],
+    "cs": ["Detail:", "Rada:", "Pozice:", "Kde:"],
+    "de": ["Detail:", "Hinweis:", "Position:", "Wobei:"],
+    "fr": ["Détail\u00a0:", "Indice\u00a0:", "Position\u00a0:", "Où\u00a0:"],
+    "it": ["Dettaglio:", "Suggerimento:", "Posizione:", "Dove:"],
+    "ja": ["詳細:", "ヒント:", "位置:", "場所:"],
+    "pl": ["Szczegóły:", "Wskazówka:", "Pozycja:", "Gdzie:"],
+    "pt_BR": ["Detalhe:", "Dica:", "Posição:", "Onde:"],
+    "ru": ["Подробности:", "Подсказка:", "Позиция:", "Где:"],
+    "sr": ["Detalji:", "Nagovest:", "Pozicija:", "Gde:"],
+    "tr": ["Ayrıntı:", "İpucu:", "Position:", "Where:"],
+    "zh_CN": ["详细：", "建议：", "位置：", "在位置："],
+    "zh_TW": ["詳細：", "建議：", "位置：", "在位置："],
+    "multi-word": ["Internal Query:", "Server SQLState:", "Internal Position:", "Routine:"],
+    # separators and label shapes the driver does not print today
+    "other-spaces": ["Detail\t:", "Hint\u200b:", "Where\u3000:", "Position\u2009:"],
+    "other-words": ["Más-detalle:", "Server's hint:", "Internal Query Text:", "Detail\ufeff:"],
+}
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize("labels", JDBC_LABELS.values(), ids=JDBC_LABELS.keys())
+def test_the_java_drivers_field_lines_are_withheld_in_any_language(labels, newline):
+    """The Java driver translates its field labels to the JVM's language, so the indented field
+    lines it writes are withheld whatever their label (each on its own, and all four)."""
+    primary = ('Error executing SQL:' + newline + 'ERROR: null value in column "person_id" of relation '
+               '"condition_occurrence" violates not-null constraint')
+    for fields in [[label] for label in labels] + [labels]:
+        message = primary + "".join(f"{newline}{chr(9) if label.startswith('Server') else '  '}{label}{'' if label.endswith('：') else ' '}Jane Doe, HIV positive"
+                                    for label in fields)
+        out = redact_error(message, known={"person_id", "condition_occurrence"})
+        assert "Jane Doe" not in out and "HIV positive" not in out, (fields, out)
+        assert "violates not-null constraint" in out, (fields, out)
+
+
+def test_a_hint_in_an_error_of_several_lines_is_withheld():
+    """Where lines were cut, the quote that closes a value can be gone, so a well-shaped hint after
+    a value is no longer told from text in the value."""
+    out = redact_error('invalid input syntax for type integer: "a" HINT: B Jane Doe.\nSecond line of the value.')
+    assert "Jane Doe" not in out, out
+
+
+@pytest.mark.parametrize("message", ["key clinic_visits.visit_detail: contains a comment",
+                                     "key clinic_visits.rehint: contains a comment"])
+def test_a_name_ending_in_detail_or_hint_is_not_taken_for_a_marker(message):
+    """The validator's own messages name tables and columns: ``visit_detail:`` is a name."""
+    assert redact_error(message, known={"clinic_visits", "visit_detail", "rehint"}) == message
+
+
+def test_an_r_failure_summary_never_carries_a_record_value(tmp_path):
+    """The R log is cut to its last error's first lines: the cut is marked, and a hint in text of
+    several lines is withheld, so a value's own " HINT:" never passes for the server's."""
+    ws = Workspace(tmp_path / "work")
+    (ws.root / "dqd").mkdir(parents=True)
+    (ws.root / "dqd" / dqd_r.STDERR_LOG).write_text(
+        "Error in .local(conn, statement, ...) :\n"
+        '  execute JDBC update query failed (ERROR: invalid input syntax for type integer: "a" HINT: B Jane Doe.\n'
+        "Second line of the value.\n\")\n")
+    summary = dqd_r.r_failure_summary(ws)
+    assert "Jane Doe" not in summary and summary.endswith("HINT: (withheld: may contain record values)"), summary
+    r = dqd_r.r_missing_result(f"the R run failed: {summary}")
+    assert "Jane Doe" not in redact_error(r.error) and "Jane Doe" not in redact_error(r.description)
+
+
+@pytest.mark.parametrize("stderr", [
+    # the driver's field line among the lines picked: it keeps its indentation and its line
+    'Error in .local(conn, statement, ...) : \n  execute JDBC update query failed (ERROR: null value in column '
+    '"person_id" violates not-null constraint\n  D\u00e9tail\u00a0: Failing row contains (Jane Doe, null).)\n',
+    # an R in another language writes no "Error" line, and the last lines can open on a field line
+    'Erreur dans f() : \n  execute JDBC update query failed (ERROR: null value\n'
+    '  D\u00e9tail\u00a0: Failing row contains (Jane Doe, null).)\nUn rapport \u00e9crit\nEx\u00e9cution arr\u00eat\u00e9e\n',
+    # nothing but field lines
+    '  D\u00e9tail\u00a0: Failing row contains (Jane Doe, null).\n',
+], ids=["field-line", "no-error-line", "only-field-lines"])
+def test_the_java_drivers_field_lines_in_an_r_summary_are_withheld(tmp_path, stderr):
+    ws = Workspace(tmp_path / "work")
+    (ws.root / "dqd").mkdir(parents=True)
+    (ws.root / "dqd" / dqd_r.STDERR_LOG).write_text(stderr)
+    summary = dqd_r.r_failure_summary(ws)
+    r = dqd_r.r_missing_result(f"the R run failed: {summary}")
+    assert "Jane Doe" not in redact_error(r.error) and "Jane Doe" not in redact_error(r.description), r.error
+    if stderr.startswith(("Error", "Erreur")):  # the summary opens on R's own line, before the field line
+        assert summary.startswith(stderr[:5]), summary
+
+
+P_NOT_NULL = 'ERROR: null value in column "person_id" of relation "condition_occurrence" violates not-null constraint'
+
+
+def test_redaction_takes_linear_time_on_a_long_run_of_spaces():
+    """The R summary redacts all of R's error output, and PostgreSQL prints a value of any length."""
+    import time
+
+    for text in ("a" + " " * 30000 + "b", "x" + "\n " * 15000 + "y"):
+        start = time.perf_counter()
+        redact_error(text)
+        assert time.perf_counter() - start < 1.0
+
+
+@pytest.mark.parametrize("stderr", [
+    # a field line at the very start of the output
+    "  D\u00e9tail\u00a0: Failing row contains (Jane Doe, null).\nExecution halted\n",
+    # line breaks other than \n
+    "Error in f() : boom\u2028  D\u00e9tail\u00a0: Failing row contains (Jane Doe).\n",
+    "Error in f() : boom\x85  D\u00e9tail\u00a0: Failing row contains (Jane Doe).\n",
+    "Error in f() : boom\x0c  D\u00e9tail\u00a0: Failing row contains (Jane Doe).\n",
+    "Error in f() : boom\r\n  D\u00e9tail\u00a0: Failing row contains (Jane Doe).\r\n",
+], ids=["field-line-first", "u2028", "nel", "form-feed", "crlf"])
+def test_the_r_summary_withholds_field_lines_wherever_they_start(tmp_path, stderr):
+    ws = Workspace(tmp_path / "work")
+    (ws.root / "dqd").mkdir(parents=True)
+    (ws.root / "dqd" / dqd_r.STDERR_LOG).write_text(stderr)
+    assert "Jane Doe" not in dqd_r.r_failure_summary(ws)
+
+
+def test_a_quote_in_the_java_options_does_not_hide_the_r_error(tmp_path):
+    ws = Workspace(tmp_path / "work")
+    (ws.root / "dqd").mkdir(parents=True)
+    (ws.root / "dqd" / dqd_r.STDERR_LOG).write_text(
+        'Picked up JAVA_TOOL_OPTIONS: -Dsite.name="a b" ' + dqd_r.JVM_ENGLISH
+        + '\nError in rJava::.jcall(connection@jConnection, "V", "close") : \n  ignoring SIGPIPE signal\n')
+    assert dqd_r.r_failure_summary(ws).startswith("Error in rJava::.jcall(")
+
+
+def test_the_r_summary_keeps_the_projects_own_names(tmp_path):
+    ws = Workspace(tmp_path / "work")
+    (ws.root / "dqd").mkdir(parents=True)
+    (ws.root / "dqd" / dqd_r.STDERR_LOG).write_text(
+        'Error in f() : ERROR: relation "omop_src.clinic_visits" does not exist\n')
+    assert '"omop_src.clinic_visits"' in dqd_r.r_failure_summary(ws, known={"omop_src", "clinic_visits"})
+    assert '"omop_src.clinic_visits"' not in dqd_r.r_failure_summary(ws)
+
+
+def test_the_r_summary_keeps_the_primary_message_after_database_connectors_line(tmp_path):
+    """DatabaseConnector writes "  Error executing SQL:" on an indented line of its own: it is not a
+    field of the driver's, so the message after it is kept and the driver's fields still withheld."""
+    ws = Workspace(tmp_path / "work")
+    (ws.root / "dqd").mkdir(parents=True)
+    (ws.root / "dqd" / dqd_r.STDERR_LOG).write_text(
+        "Error in .createErrorReport(dbms(connection), err$message, sql, errorReportFile) : \n"
+        "  Error executing SQL:\njava.sql.SQLException: ERROR: null value in column \"person_id\" violates not-null "
+        "constraint\n  D\u00e9tail\u00a0: Failing row contains (Jane Doe, null).\nExecution halted\n")
+    summary = dqd_r.r_failure_summary(ws, max_lines=4)
+    assert '"person_id" violates not-null constraint' in summary and "Jane Doe" not in summary, summary
+    assert "Jane Doe" not in redact_error("ERROR: x\n  Error executing SQL: y\n  D\u00e9tail\u00a0: Jane Doe")
+
+
+CUT_INSIDE_A_VALUE = [  # a value that holds a straight quote, then a cut inside the value
+    '5" Zyxq Jane DETAIL: none', '5" Zyxq Jane HINT: none', '5" Zyxq Jane detail: none', '5" Zyxq Jane. Hint: none',
+    '5" Zyxq Jane\n  Note: none', '5" Zyxq Jane says \u201cfine\u201d', '5" Zyxq Jane \u00abok\u00bb',
+    'x"\n  Error executing SQL:\nZyxq Jane\n  Note: none', '5" Zyxq Jane ' + "y" * 3000,
+    'person_id" Zyxq Jane DETAIL: none', '5" Zyxq Jane',
+]
+CUT_IDS = ["detail", "hint", "detail-lower", "hint-mixed", "field-line", "curly-quotes", "guillemets",
+           "database-connector-line", "length-clip", "known-name-first", "no-cut"]
+
+
+@pytest.mark.parametrize("value", CUT_INSIDE_A_VALUE, ids=CUT_IDS)
+def test_a_cut_inside_a_quoted_value_never_keeps_the_rest_of_it(value):
+    """PostgreSQL prints a value between quotes without escaping the quotes it holds, so where a cut
+    falls inside the value, its last quote before the cut is not where the value ends."""
+    from omop_agent.db import SHORT_ERROR_LIMIT
+    from omop_agent.textclip import clip
+
+    message = clip(f'invalid input syntax for type integer: "{value}"', SHORT_ERROR_LIMIT)
+    assert "Zyxq Jane" not in redact_error(message, known={"person_id"})
+
+
+@pytest.mark.postgres
+def test_a_cut_inside_a_quoted_value_never_keeps_the_rest_of_it_from_the_database(pg):
+    import psycopg
+
+    from omop_agent.db import short_error
+
+    conn, _ = pg
+    for value in CUT_INSIDE_A_VALUE:
+        with pytest.raises(psycopg.Error) as e:
+            conn.execute("SELECT %s::text::int", (value,))
+        conn.rollback()
+        assert "Zyxq Jane" not in redact_error(short_error(e.value), known={"person_id"}), value
+
+
+def test_redaction_takes_linear_time_on_a_long_run_of_digits():
+    import time
+
+    for text in ("a " + "1" * 30000 + "g", "x " + "1a" * 15000 + "g"):
+        start = time.perf_counter()
+        redact_error(text)
+        assert time.perf_counter() - start < 1.0
+
+
+@pytest.mark.parametrize("stdout, stderr", [
+    # a line inside a value that starts like the JVM's own line: dropping it drops the closing quote
+    ("", 'Error in f() : ERROR: invalid input syntax for type integer: "5" Zyxq Jane\n'
+         'Picked up JAVA_TOOL_OPTIONS: x"\nExecution halted\n'),
+    # the log's own separator inside a value
+    ("", 'Error in f() : ERROR: invalid input syntax for type integer: "5\n--- stderr ---\nZyxq Jane"\n'
+         "Execution halted\n"),
+], ids=["picked-up-inside-a-value", "separator-inside-a-value"])
+def test_the_r_logs_own_lines_inside_a_value_never_expose_it(tmp_path, stdout, stderr):
+    ws = Workspace(tmp_path / "work")
+    (ws.root / "dqd").mkdir(parents=True)
+    (ws.root / "dqd" / "rscript.log").write_text(stdout + "\n--- stderr ---\n" + stderr)  # never read
+    (ws.root / "dqd" / dqd_r.STDERR_LOG).write_text(stderr)
+    assert "Zyxq Jane" not in dqd_r.r_failure_summary(ws)
+
+
+def test_the_r_summary_is_the_last_error_in_the_log(tmp_path):
+    ws = Workspace(tmp_path / "work")
+    (ws.root / "dqd").mkdir(parents=True)
+    (ws.root / "dqd" / dqd_r.STDERR_LOG).write_text(
+        "Error in first() : an earlier failure, retried\nRetrying\nLoading\nSetting up\n"
+        "Error in second() : the failure that stopped the run\nExecution halted\n")
+    summary = dqd_r.r_failure_summary(ws)
+    assert summary.startswith("Error in second()") and "first()" not in summary, summary
+
+
+@pytest.mark.parametrize("stderr", [
+    # a value that spans lines: PostgreSQL and the Java driver print its line breaks as they are
+    "Erreur : Error executing SQL:\njava.sql.SQLException: " + P_NOT_NULL + "\n  Detail: Failing row contains (12, "
+    "note line one\nJane Doe HIV positive, null).\nAn error report has been created at  /x/errorReport.txt\n"
+    "Ex\u00e9cution arr\u00eat\u00e9e\n",
+    # ... and a line of the value that starts with "Error"
+    "Error in .createErrorReport(dbms(connection), err$message, sql, errorReportFile) : \n  Error executing SQL:\n"
+    "java.sql.SQLException: " + P_NOT_NULL + "\n  Detail: Failing row contains (12, note\nError in chart: Jane Doe "
+    "HIV positive, null).\nAn error report has been created at  /x/errorReport.txt\nExecution halted\n",
+    # ... and with no lines after it
+    "Erreur : Error executing SQL:\njava.sql.SQLException: " + P_NOT_NULL + "\n  Detail: Failing row contains (12, "
+    "note\nJane Doe HIV positive, null).\n",
+], ids=["no-error-line", "value-line-starts-with-error", "no-tail"])
+def test_a_value_that_spans_lines_never_reaches_the_r_summary(tmp_path, stderr):
+    """The R summary is cut from the log after it is redacted: a cut can start inside a value whose
+    line breaks the server printed as they are."""
+    ws = Workspace(tmp_path / "work")
+    (ws.root / "dqd").mkdir(parents=True)
+    (ws.root / "dqd" / dqd_r.STDERR_LOG).write_text(stderr)
+    summary = dqd_r.r_failure_summary(ws)
+    assert "Jane Doe" not in summary, summary
+    r = dqd_r.r_missing_result(f"the R run failed: {summary}")
+    assert "Jane Doe" not in redact_error(r.error) and "Jane Doe" not in redact_error(r.description)
+
+
+@pytest.mark.parametrize("given, expected", [("-Xmx2g", "-Xmx2g -Duser.language=en -Duser.country=US -Duser.language.display=en -Duser.country.display=US"),
+                                             (None, "-Duser.language=en -Duser.country=US -Duser.language.display=en -Duser.country.display=US")])
+def test_the_r_checks_run_with_the_java_driver_in_english(tmp_path, monkeypatch, given, expected):
+    """The Java driver's field labels follow the JVM's language: the R run pins it to English (a
+    setting the site already gives is kept, and the later one wins)."""
+    seen = tmp_path / "seen.txt"
+    rscript = tmp_path / "fake-rscript"
+    # answers the package probe (``-e``), then records the environment of the run and fails it
+    rscript.write_text(f'#!/bin/sh\n[ "$1" = "-e" ] && exit 0\nprintf "%s" "$JAVA_TOOL_OPTIONS" > {seen}\nexit 1\n')
+    rscript.chmod(0o755)
+    cfg = plain_config(tmp_path, rscript=str(rscript))
+    if given is None:
+        monkeypatch.delenv("JAVA_TOOL_OPTIONS", raising=False)
+    else:
+        monkeypatch.setenv("JAVA_TOOL_OPTIONS", given)
+    assert dqd_r.run_r_dqd(cfg, Workspace(tmp_path / "work")) is None
+    assert seen.read_text() == expected, seen.read_text()
+
+
+def test_the_r_summary_reads_rs_stderr_alone(tmp_path):
+    """R's output to stdout can hold the log's own separator: the summary reads R's stderr from a
+    file of its own, so where it starts never depends on the separator."""
+    rscript = tmp_path / "fake-rscript"
+    rscript.write_text('#!/bin/sh\n[ "$1" = "-e" ] && exit 0\nprintf \'x"\\n--- stderr ---\\nZyxq Jane\\n\'\n'
+                       'printf \'Erreur : the run stopped\\n\' >&2\nexit 1\n')  # an R that writes no "Error" line
+    rscript.chmod(0o755)
+    ws = Workspace(tmp_path / "work")
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=str(rscript)), ws) is None
+    summary = dqd_r.r_failure_summary(ws)
+    assert summary.startswith("Erreur : the run stopped") and "Zyxq Jane" not in summary, summary
+
+
+def test_a_cut_error_never_carries_a_record_value_into_a_summary():
+    """Errors are cut in several places (summaries, step results): a cut can drop the quote that
+    closes a value, so what follows the value's own " HINT:" would look like PostgreSQL's hint."""
+    from omop_agent.quality.checks import summarize
+
+    message = 'invalid input syntax for type integer: "" HINT: A Jane Doe ' + "." * 400
+    r = CheckResult(check_name="isRequired", check_level="FIELD", table="person", field="x", description="d",
+                    error=message)
+    assert "Jane Doe" not in redact_error(summarize(r)), redact_error(summarize(r))
+
+
+def test_every_error_cut_is_marked():
+    """Error text is cut only with ``clip`` (omop_agent/textclip.py), which marks the cut, so a
+    cut text never ends the way PostgreSQL's hints do. Generated from the source: every long
+    slice (``[:N]`` with three or more digits, or a named limit) is either listed here, line by
+    line, or fails. It does not see line, list or start cuts: ``r_failure_summary``'s line cut is
+    tested on its own (test_an_r_failure_summary_never_carries_a_record_value)."""
+    not_errors = {  # (file, the whole line): lists, keys, names, the model's own text
+        ('design/designer.py', 'lines.append(f"- {name}: {first[:220]}.")'),
+        ('llm/base.py', 'return re.sub(r"[^A-Za-z0-9_.-]+", "_", key).strip("_")[:120] or "call"'),
+        ('llm/check.py', 'return ok, f"tool calls {asked}, answer {res.final_text[:120]!r}", res'),
+        ('profiling/profiler.py', 'shapes = [ValueFreq(value=r["sh"], count=int(r["n"])) for r in rows][:MAX_SHAPES] if want_values else []'),
+        ('profiling/profiler.py', 'odd_shapes = [ValueFreq(value=r["sh"], count=int(r["n_odd"])) for r in odd_rows][:MAX_SHAPES]'),
+        ('profiling/render.py', 'shown: list[ValueFreq] = kept[:TOP_VALUES_SHOWN]'),
+        ('quality/repair.py', 'return ", ".join(keys)[:500] if keys else self.trigger'),
+        ('quality/repair.py', 'for i, r in enumerate(checks[:MAX_FAILURES_IN_PROMPT], 1):'),
+        ('quality/repair.py', 'trigger=", ".join(keys)[:500],'),
+        ('quality/repair.py', 'summary=final_text[:2000],'),
+        ('report/inspection.py', 'for u in unmatched[:MAX_UNMATCHED_SHOWN]'),
+        ('report/inspection.py', 'for d in pending[:MAX_REVIEW_ROWS]'),
+        ('vocab/evaluate.py', 'unmatched=[u for u in unmatched if u.count >= cfg.privacy.min_cell_count][:MAX_UNMATCHED],'),
+        ('vocab/mapper.py', 'phrases[t.source_code] = suggested[:MAX_RETRY_PHRASES]'),
+        ('vocab/mapper.py', 'd.source_code[:255],'),
+        ('vocab/mapper.py', 'd.source_name[:255],'),
+        ('vocab/memory.py', 'near = sorted(shared, key=lambda i: (-shared[i], i))[:SIMILAR_POOL]'),
+        ('web/app.py', 'user = users.authenticate(name or "-", password[:PASSWORD_MAX])'),
+        ('web/app.py', 'expected, note = form.get("expected_digest", ""), form.get("note", "")[:NOTE_MAX]'),
+        ('web/app.py', 'found = search_candidates(conn, schemas, q.strip()[:200], open_term.target_domain, limit=15,'),
+        ('web/app.py', '"review_note": form.get("note", "").strip()[:NOTE_MAX],'),
+    }
+    marked = {  # error text whose cut is marked by hand
+        ('web/app.py', 'text if len(text) <= FLASH_MAX else text[:FLASH_MAX] + " … (more on the design page after a run)"))'),
+    }
+    root = Path(__file__).resolve().parents[1] / "omop_agent"
+    cut = re.compile(r"\[:\s*(\d{3,}|[A-Z_]{4,})\]")
+    found = [f"{p.relative_to(root)}:{n}: {line.strip()}" for p in sorted(root.rglob("*.py"))
+             for n, line in enumerate(p.read_text().splitlines(), 1) if cut.search(line)
+             and (str(p.relative_to(root)), line.strip()) not in not_errors | marked]
+    assert found == [], found
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("table, expression", [("{vocab}.concept", "c.concept_code"), ("{vocab}.concept", "c.to_json"),
+                                               ("{etl}.person_map", "c.source_value")])
+def test_the_repair_agent_keys_read_source_tables_only(repair_env, table, expression):
+    """As the validator judges it: a key names a source record, so it reads only staged source
+    columns, never a vocabulary or ETL table's (where a name may also be a function over the row)."""
+    from omop_agent.models import JoinSpec
+    from omop_agent.quality.repair import mapping_issues
+
+    state, _ = repair_env
+    tm = state.spec.mapping_for("death").model_copy(deep=True)
+    tm.joins = [JoinSpec(table=table, alias="c", on="c.concept_code = x.individual_id")]
+    for fm in tm.fields:
+        if fm.target_field == "person_id":
+            fm.expression = expression
+    assert any("is not read from a source table" in i for i in mapping_issues(state, tm)), expression
+
+
+def _fake_r(tmp_path, body, name="fake-rscript", probe_ok=True):
+    """An Rscript: ``-e`` (the package probe) exits 0 or 1, a script run runs ``body``."""
+    rscript = tmp_path / name
+    rscript.write_text(f'#!/bin/sh\n[ "$1" = "-e" ] && exit {0 if probe_ok else 1}\n{body}\n')
+    rscript.chmod(0o755)
+    return str(rscript)
+
+
+def _refuse_writing(monkeypatch, name):
+    """Make the run's writes of one file fail, as on a full disk."""
+    real = dqd_r.atomic_write_text
+
+    def write(path, text, *a, **k):
+        if path.name == name:
+            raise OSError(28, "No space left on device")
+        return real(path, text, *a, **k)
+
+    monkeypatch.setattr(dqd_r, "atomic_write_text", write)
+
+
+def _stale_run(tmp_path, ws):
+    rscript = _fake_r(tmp_path, "echo 'Error in run1() : RUN-ONE-STALE' >&2\nexit 1", name="r1")
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=rscript), ws) is None
+    assert "RUN-ONE-STALE" in dqd_r.r_failure_summary(ws)
+
+
+@pytest.mark.parametrize("second", ["probe-fails", "cannot-start", "exit-0-without-results", "old-log-only"])
+def test_a_failed_r_run_is_never_summarized_with_an_earlier_runs_error(tmp_path, monkeypatch, second):
+    """Each run's summary is about that run: its files are removed before it starts, and every way
+    it can fail writes its own cause."""
+    ws = Workspace(tmp_path / "work")
+    if second == "old-log-only":  # written before rscript.stderr was
+        (ws.root / "dqd").mkdir(parents=True)
+        (ws.root / "dqd" / "rscript.log").write_text("x\n--- stderr ---\nError in run1() : RUN-ONE-STALE\n")
+    else:
+        _stale_run(tmp_path, ws)
+    if second == "probe-fails":
+        rscript = _fake_r(tmp_path, "exit 0", name="r2", probe_ok=False)
+    elif second == "cannot-start":
+        monkeypatch.setattr(dqd_r, "r_available", lambda cfg: True)
+        rscript = str(tmp_path / "no-such-rscript")
+    elif second == "exit-0-without-results":
+        rscript = _fake_r(tmp_path, "exit 0", name="r2")
+    else:
+        rscript = _fake_r(tmp_path, "exit 0", name="r2", probe_ok=False)
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=rscript), ws) is None
+    summary = dqd_r.r_failure_summary(ws)
+    assert "RUN-ONE-STALE" not in summary and summary.strip(), summary
+    if second == "exit-0-without-results":
+        assert "exited without writing dqd_results.json" in summary, summary
+    failed = [e for e in (json.loads(x) for x in ws.audit_log.read_text().splitlines()) if e.get("event") == "dqd_r_failed"]
+    assert failed, "every failed run leaves its own dqd_r_failed event"
+
+
+def test_a_log_that_cannot_be_written_is_not_reported_as_r_failing_to_start(tmp_path, monkeypatch):
+    """Only Rscript's own start is a start failure; a log write that fails afterwards is recorded as
+    such, and R's error output is still summarized."""
+    ws = Workspace(tmp_path / "work")
+    _refuse_writing(monkeypatch, "rscript.log")
+    rscript = _fake_r(tmp_path, "echo 'Error in run() : the real cause' >&2\nexit 1")
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=rscript), ws) is None
+    audit = ws.audit_log.read_text()
+    assert "failed to start" not in audit and "could not be written" in audit, audit
+    assert "the real cause" in dqd_r.r_failure_summary(ws)
+
+
+def test_the_r_summary_never_reads_stdout(tmp_path, monkeypatch):
+    """Without R's stderr of this run, the summary says so: it never falls back to the combined
+    log, whose stdout part is R's output, not an error."""
+    ws = Workspace(tmp_path / "work")
+    _refuse_writing(monkeypatch, dqd_r.STDERR_LOG)
+    rscript = _fake_r(tmp_path, "printf 'x\"\\n--- stderr ---\\nZyxq Jane\\n'\nprintf 'Erreur : stopped\\n' >&2\nexit 1")
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=rscript), ws) is None
+    summary = dqd_r.r_failure_summary(ws)
+    assert "Zyxq Jane" not in summary and "not kept" in summary, summary
+
+
+def test_r_output_that_is_not_utf8_never_breaks_the_run(tmp_path):
+    ws = Workspace(tmp_path / "work")
+    rscript = _fake_r(tmp_path, "printf 'Error : refus\\351e\\n' >&2\nexit 1")
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=rscript), ws) is None
+    assert dqd_r.r_failure_summary(ws).startswith("Error : refus")
+
+
+def test_a_timed_out_run_whose_log_cannot_be_written_still_fails_cleanly(tmp_path, monkeypatch):
+    ws = Workspace(tmp_path / "work")
+    _refuse_writing(monkeypatch, "rscript.log")
+    rscript = _fake_r(tmp_path, "sleep 5")
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=rscript), ws, timeout=1) is None
+    assert "timed out" in dqd_r.r_failure_summary(ws)
+
+
+def test_unreadable_r_results_are_a_failed_run(tmp_path):
+    ws = Workspace(tmp_path / "work")
+    rscript = _fake_r(tmp_path, "printf 'not json' > dqd_results.json\nexit 0")
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=rscript), ws) is None
+    assert "dqd_results.json" in dqd_r.r_failure_summary(ws)
+
+
+KNOWN_NAME_THEN_A_CUT = [  # a value that starts with a known name and its own quote, then a cut
+    'person" Zyxq Jane DETAIL: x', 'person" Zyxq Jane Hint: x', 'person" Zyxq Jane\n  Note: x',
+    'person" Zyxq Jane “x”', 'person" Zyxq Jane ' + "y" * 3000,
+]
+
+
+@pytest.mark.parametrize("value", KNOWN_NAME_THEN_A_CUT, ids=["detail", "hint", "field-line", "curly-quotes", "length-clip"])
+def test_a_cut_after_a_known_name_never_keeps_what_follows_it(value):
+    """A quoted known name can be the start of a value whose own quote follows it: after a cut, the
+    text after the last quoted name is kept only when it is PostgreSQL's own wording."""
+    from omop_agent.db import SHORT_ERROR_LIMIT
+    from omop_agent.textclip import clip
+
+    for slot in ('time zone "{}" not recognized', 'unit "{}" not recognized'):
+        message = clip(slot.format(value), SHORT_ERROR_LIMIT)
+        assert "Zyxq" not in redact_error(message), redact_error(message)
+
+
+@pytest.mark.postgres
+def test_a_cut_after_a_known_name_never_keeps_what_follows_it_from_the_database(pg):
+    import psycopg
+
+    from omop_agent.db import short_error
+
+    conn, _ = pg
+    for value in KNOWN_NAME_THEN_A_CUT:
+        for sql in ("SELECT now() AT TIME ZONE %s", "SELECT date_part(%s, now())"):
+            with pytest.raises(psycopg.Error) as e:
+                conn.execute(sql, (value,))
+            conn.rollback()
+            assert not isinstance(e.value, psycopg.errors.InFailedSqlTransaction)  # each statement runs
+            assert "zyxq" not in redact_error(short_error(e.value)).lower(), redact_error(short_error(e.value))
+
+
+def test_postgresqls_own_words_after_the_last_name_are_kept_after_a_cut():
+    message = ('null value in column "person_id" of relation "person" violates not-null constraint\n'
+               "DETAIL: Failing row contains (Zyxq Jane).")
+    out = redact_error(message)
+    assert out.startswith('null value in column "person_id" of relation "person" violates not-null constraint'), out
+    assert "Zyxq" not in out
+
+
+def test_a_hint_after_a_cut_is_never_kept():
+    """Text added after a cut ("…") can end like a hint: the hint is then withheld."""
+    from omop_agent.textclip import clip
+
+    message = clip("permission denied for table person HINT: Zyxq Jane " + "y" * 400, 300)
+    for extra in ("", ". Grant the role access."):
+        assert "Zyxq" not in redact_error(message + extra), redact_error(message + extra)
+
+
+def test_a_cut_in_the_middle_of_a_message_is_a_cut():
+    """runner.py adds its own sentence after a clipped server error: the "…" is then not at the end."""
+    from omop_agent.textclip import clip
+
+    message = clip('invalid input syntax for type integer: "5" Zyxq Jane ' + "y" * 3000, 2000) + ". Ask the administrator."
+    assert "Zyxq" not in redact_error(message), redact_error(message)
+
+
+@pytest.mark.parametrize("message", [
+    "improper relation name (too many dotted names): a.b.zyxq.jane",
+    "improper qualified name (too many dotted names): a.b.zyxq.jane",
+    "cross-database references are not implemented: zyxq.jane.t",
+])
+def test_names_printed_without_quotes_are_withheld(message):
+    assert "zyxq" not in redact_error(message), redact_error(message)
+
+
+@pytest.mark.postgres
+def test_names_printed_without_quotes_are_withheld_from_the_database(pg):
+    import psycopg
+
+    from omop_agent.db import short_error
+
+    conn, _ = pg
+    for sql in ("SELECT %s::regclass", "SELECT to_regclass(%s)"):
+        for value in ("a.b.zyxq.jane", "zyxq.jane.t"):
+            with pytest.raises(psycopg.Error) as e:
+                conn.execute(sql, (value,))
+            conn.rollback()
+            assert not isinstance(e.value, psycopg.errors.InFailedSqlTransaction)  # each statement runs
+            assert "zyxq" not in redact_error(short_error(e.value)), redact_error(short_error(e.value))
+
+
+@pytest.mark.postgres
+def test_operator_names_printed_without_quotes_are_withheld_from_the_database(pg):
+    """A value read as an operator's name is printed without quotes ("operator does not exist: Doe")."""
+    import psycopg
+
+    from omop_agent.db import short_error
+
+    conn, _ = pg
+    # PostgreSQL prints the input as it was given: a name part may be an operator's symbol, and space
+    # and line breaks may stand around the dots and at either end
+    shapes = (("regoper", "Zyxq"), ("regoper", "public.Zyxq"), ("regoperator", "Zyxq(int, int)"),
+              ("regoper", "MRN12345Zyxq"), ("regoper", "Zyxq.+"), ("regoper", "+ .Zyxq"), ("regoper", "-\n.Zyxq"),
+              ("regoperator", "Zyxq.+ (integer, integer)"), ("regoperator", "Zyxq . + (int, int)"),
+              ("regoper", "Zyxq@example.com"))
+    cases = [(t, w + v) for t, v in shapes for w in ("", "\n", "\t", "\r", "\f", " \n ")] + [(t, v + "\n") for t, v in shapes]
+    for type_, value in cases:
+        with pytest.raises(psycopg.Error) as e:
+            conn.execute(f"SELECT %s::{type_}", (value,))
+        conn.rollback()
+        assert not isinstance(e.value, psycopg.errors.InFailedSqlTransaction)  # each statement runs
+        assert "Zyxq" in str(e.value), (value, str(e.value))  # the value is in PostgreSQL's message
+        assert "Zyxq" not in redact_error(short_error(e.value)), (value, redact_error(short_error(e.value)))
+
+
+@pytest.mark.parametrize("message", [
+    "operator does not exist: integer = text",
+    "operator does not exist: - text",
+    "operator does not exist: integer public.+ integer",
+    "operator does not exist: timestamp with time zone + timestamp with time zone",
+    "operator is not unique: unknown + unknown",
+    "operator does not exist: character varying[] ~~ integer",
+])
+def test_operator_errors_about_types_are_kept(message):
+    assert redact_error(message).startswith(message), redact_error(message)
+
+
+@pytest.mark.parametrize("message", [
+    "java.sql.BatchUpdateException: Batch entry 0 INSERT INTO t (a) VALUES ('Zyxq Jane') was aborted: "
+    "ERROR: value too long for type character varying(3)  Call getNextException to see other errors in the batch.",
+    "Batch entry 12 INSERT INTO t VALUES ('Zyxq Jane'), ('x') was aborted",
+    "Batch entry 3 INSERT INTO t VALUES ('Zyxq Jane')",
+    "Batch entry 0 UPDATE t SET a = 'Zyxq' was aborted: ERROR: x  Batch entry 1 UPDATE t SET a = 'Jane' was aborted",
+])
+def test_the_statement_of_a_batch_error_is_withheld(message):
+    """The Java driver writes a failed batch's statement with its values in it."""
+    from omop_agent.quality.repair import WITHHELD
+
+    out = redact_error(message)
+    assert "Zyxq" not in out and "Jane" not in out, out
+    assert "Batch entry" in out and WITHHELD in out, out
+
+
+def test_batch_statements_are_withheld_in_linear_time():
+    import time as _time
+
+    for text in ("Batch entry 1 " * 25_000, "Batch entry 1 x was aborted " * 12_000):
+        start = _time.perf_counter()
+        redact_error(text)
+        assert _time.perf_counter() - start < 1, len(text)
+
+
+@pytest.mark.postgres
+def test_values_made_of_operator_symbols_are_withheld_from_the_database(pg):
+    """A semi-quantitative result ("+++", "+/-") read as an operator's name is printed as it is."""
+    import psycopg
+
+    from omop_agent.db import short_error
+    from omop_agent.quality.repair import WITHHELD
+
+    conn, _ = pg
+    for value in ("+++", "+/-", "-", "~~~", "\n++", "<>"):
+        with pytest.raises(psycopg.Error) as e:
+            conn.execute("SELECT %s::regoper", (value,))
+        conn.rollback()
+        assert value.strip() in str(e.value), (value, str(e.value))
+        out = redact_error(short_error(e.value))
+        assert out.endswith(WITHHELD) and value.strip() not in out.replace(WITHHELD, ""), (value, out)
+
+
+def test_an_operator_error_about_types_keeps_its_hint_and_its_place_in_rs_output():
+    hint = "No operator matches the given name and argument types. You might need to add explicit type casts."
+    out = redact_error(f"operator does not exist: integer = text HINT: {hint}")
+    assert out == f"operator does not exist: integer = text HINT: {hint}", out
+    r_err = ("\nError in executeSql(conn, sql): org.postgresql.util.PSQLException: ERROR: "
+             f"operator does not exist: integer = text\n  Hint: {hint}\n  Position: 34")
+    assert "operator does not exist: integer = text DETAIL: (withheld" in redact_error(r_err, cut=True)
+
+
+def test_a_hint_with_a_translated_quote_is_withheld_and_says_so():
+    out = redact_error('column "person_id" does not exist HINT: Perhaps you meant \u00abZyxq\u00bb.')
+    assert "Zyxq" not in out and out.endswith("HINT: (withheld: may contain record values)"), out
+
+
+def test_a_hint_withheld_at_a_translated_quote_says_so():
+    out = redact_error("la colonne «Zyxq» n'existe pas HINT: Perhaps you meant to reference the column \"person.person_id\".")
+    assert "Zyxq" not in out and "HINT: (withheld" in out, out
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("exit 1", "Rscript exited with an error status"),
+    ("kill -9 $$", "Rscript was stopped by SIGKILL"),
+])
+def test_an_r_run_that_fails_without_a_word_still_names_its_cause(tmp_path, body, expected):
+    ws = Workspace(tmp_path / "work")
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=_fake_r(tmp_path, body)), ws) is None
+    assert expected in dqd_r.r_failure_summary(ws)
+
+
+def test_unreadable_results_whose_log_cannot_be_written_are_never_summarized_as_rs_warning(tmp_path, monkeypatch):
+    ws = Workspace(tmp_path / "work")
+    results = dqd_r.dqd_results_path(ws)
+    body = f"echo 'Warning message: something harmless' >&2\nprintf 'not json' > {results}\nexit 0"
+    real, writes = dqd_r.atomic_write_text, []
+
+    def second_write_fails(path, text, *a, **k):  # the run's stderr is written, the note of the bad results is not
+        if path.name == dqd_r.STDERR_LOG:
+            writes.append(text)
+            if len(writes) > 1:
+                raise OSError(28, "No space left on device")
+        return real(path, text, *a, **k)
+
+    monkeypatch.setattr(dqd_r, "atomic_write_text", second_write_fails)
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=_fake_r(tmp_path, body)), ws) is None
+    summary = dqd_r.r_failure_summary(ws)
+    assert "harmless" not in summary and "could not be read" in summary, summary
+
+
+def test_a_missing_r_whose_log_cannot_be_written_is_recorded(tmp_path, monkeypatch):
+    ws = Workspace(tmp_path / "work")
+    _refuse_writing(monkeypatch, dqd_r.STDERR_LOG)
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=_fake_r(tmp_path, "exit 0", probe_ok=False)), ws) is None
+    dqd_r.mark_r_unavailable(ws)
+    assert ws.audit_log.read_text().count("dqd_r_log_unwritten") == 2
+
+
+@pytest.mark.parametrize("results", ["{}", "null", '{"CheckResults": {"checkName": ["a"]}}',
+                                     '{"checkResults": [{"checkName": "a"}]}', '{"CheckResults": []}',
+                                     '{"CheckResults": [1, 2]}', '{"CheckResults": [{"checkName": "a"}, 5]}'])
+def test_r_results_without_checks_are_a_failed_run(tmp_path, results):
+    """DQD writes thousands of checks: results with none are not a passed run, even under require_r_dqd."""
+    ws = Workspace(tmp_path / "work")
+    out = dqd_r.dqd_results_path(ws)
+    body = f"cat > {out} <<'JSON'\n{results}\nJSON\nexit 0"
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=_fake_r(tmp_path, body)), ws) is None
+    assert "dqd_r_failed" in ws.audit_log.read_text()
+    summary = dqd_r.r_failure_summary(ws)
+    assert "holds no checks" in summary or "could not be read" in summary, summary
+
+
+@pytest.mark.parametrize("banner", ["Picked up JAVA_TOOL_OPTIONS: -Dx=1", "Picked up _JAVA_OPTIONS: -Xmx1g",
+                                    "NOTE: Picked up JDK_JAVA_OPTIONS: -Xss2m"])
+def test_an_r_run_killed_after_the_jvm_started_still_names_its_cause(tmp_path, banner):
+    """The JVM prints its options on stderr when it starts: a run killed then wrote nothing of its own."""
+    ws = Workspace(tmp_path / "work")
+    rscript = _fake_r(tmp_path, f"echo '{banner}' >&2\nkill -9 $$")
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=rscript), ws) is None
+    assert "SIGKILL" in dqd_r.r_failure_summary(ws)
+
+
+def test_an_r_run_killed_after_printing_progress_names_the_signal(tmp_path):
+    """R prints its progress on stderr: a run killed then has lines that are not its error."""
+    ws = Workspace(tmp_path / "work")
+    body = ("echo 'Picked up JAVA_TOOL_OPTIONS: -Duser.language=en' >&2\n"
+            "echo 'Connecting using PostgreSQL driver' >&2\necho 'Processing analysis 12' >&2\nkill -9 $$")
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=_fake_r(tmp_path, body)), ws) is None
+    summary = dqd_r.r_failure_summary(ws)
+    assert "SIGKILL" in summary and "Connecting" not in summary and "Processing" not in summary, summary
+
+
+# R's earlier output that the summary withholds from: a Java field line, a stray quote
+_R_DETAIL = ("echo 'Error executing SQL:' >&2\n"
+             "echo 'org.postgresql.util.PSQLException: ERROR: null value in column \"x\" violates not-null constraint' >&2\n"
+             "echo '  Detail: Failing row contains (1, 2).' >&2\necho 'Retrying' >&2\n")
+_R_QUOTE = "echo 'Warning in f(\"abc) : something' >&2\n"
+
+
+@pytest.mark.parametrize("earlier", [_R_DETAIL, _R_QUOTE], ids=["field-line", "stray-quote"])
+@pytest.mark.parametrize("ending,cause", [("kill -9 $$", "Rscript was stopped by SIGKILL"),
+                                          ("sleep 5", "timed out after 1 s"),
+                                          ("echo '{\"CheckResults\": []}' > RESULTS\nexit 0", "holds no checks"),
+                                          ("exit 0", "exited without writing")],
+                         ids=["kill", "timeout", "no-checks", "no-results"])
+def test_the_cause_of_a_failed_r_run_survives_earlier_output_that_is_withheld(tmp_path, earlier, ending, cause):
+    ws = Workspace(tmp_path / "work")
+    body = earlier + ending.replace("RESULTS", str(dqd_r.dqd_results_path(ws)))
+    outcome: dict[str, str] = {}
+    cfg = plain_config(tmp_path, rscript=_fake_r(tmp_path, body))
+    assert dqd_r.run_r_dqd(cfg, ws, timeout=1, outcome=outcome) is None
+    from_memory = dqd_r.r_failure_summary(ws, stderr=outcome["stderr"], cause=outcome["cause"])
+    from_file = dqd_r.r_failure_summary(ws)
+    assert from_memory == from_file and from_file.startswith("Error: ") and cause in from_file, from_file
+    assert "Failing row" not in from_file and "abc" not in from_file, from_file
+
+
+@pytest.mark.parametrize("banner", ["Picked up JAVA_TOOL_OPTIONS: -Dx=1", "NOTE: Picked up JDK_JAVA_OPTIONS: -Xss2m"])
+def test_an_r_run_that_exits_with_only_the_jvms_lines_says_it_wrote_no_error(tmp_path, banner):
+    ws = Workspace(tmp_path / "work")
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=_fake_r(tmp_path, f"echo '{banner}' >&2\nexit 2")), ws) is None
+    assert "exited with an error status and wrote no error" in dqd_r.r_failure_summary(ws)
+
+
+@pytest.mark.parametrize("last", ["printf 'Error: timed out after 5551234 s\\n' >&2",
+                                  "printf 'Error: timed out after 5551234 s\\r\\n' >&2",
+                                  "printf 'Error: Rscript could not be started (Zyxq)\\n' >&2",
+                                  "printf 'Error: Rscript was stopped by SIGZYXQ\\n' >&2"],
+                         ids=["timeout", "crlf", "not-started", "signal"])
+def test_rs_own_last_line_is_never_read_as_the_cause(tmp_path, last):
+    """A failed run's error output ends with a line of this program's, so R's last line, however it
+    reads, goes through the redaction like the rest of R's output."""
+    ws = Workspace(tmp_path / "work")
+    body = "echo 'Error in f: invalid input syntax for type integer: \"x' >&2\n" + last + "\nexit 1"
+    outcome: dict[str, str] = {}
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=_fake_r(tmp_path, body)), ws, outcome=outcome) is None
+    from_memory = dqd_r.r_failure_summary(ws, stderr=outcome["stderr"], cause=outcome["cause"])
+    from_file = dqd_r.r_failure_summary(ws)
+    assert outcome["cause"] == "" and from_memory == from_file, (from_memory, from_file)
+    assert "5551234" not in from_file and "Zyxq" not in from_file and "ZYXQ" not in from_file, from_file
+
+
+@pytest.mark.parametrize("ending,cause", [("kill -9 $$", "Rscript was stopped by SIGKILL"),
+                                          ("exit 0", "exited without writing")], ids=["kill", "no-results"])
+def test_a_failed_r_runs_summary_shows_the_cause_once_and_rs_own_error(tmp_path, ending, cause):
+    ws = Workspace(tmp_path / "work")
+    body = "echo 'Error in executeSql(conn, sql) : the connection was lost' >&2\n" + ending
+    outcome: dict[str, str] = {}
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=_fake_r(tmp_path, body)), ws, outcome=outcome) is None
+    for summary in (dqd_r.r_failure_summary(ws, stderr=outcome["stderr"], cause=outcome["cause"]),
+                    dqd_r.r_failure_summary(ws)):
+        assert summary.count(cause) == 1 and "the connection was lost" in summary, summary
+        assert summary.index(cause) < summary.index("the connection was lost"), summary
+
+
+def test_r_output_that_ends_like_a_cause_is_still_redacted(tmp_path):
+    """Only the line this program wrote is shown as written: R's own last line is redacted."""
+    ws = Workspace(tmp_path / "work")
+    d = dqd_r.dqd_output_dir(ws)
+    d.mkdir(parents=True)
+    (d / dqd_r.STDERR_LOG).write_text('Error in f: relation "Zyxq" does not exist\nError: timed out after Zyxq s\n')
+    assert "Zyxq" not in dqd_r.r_failure_summary(ws)
+
+
+def test_an_r_summary_with_nothing_to_show_says_so(tmp_path):
+    ws = Workspace(tmp_path / "work")
+    d = dqd_r.dqd_output_dir(ws)
+    d.mkdir(parents=True)
+    (d / dqd_r.STDERR_LOG).write_text("Picked up _JAVA_OPTIONS: -Xmx1g\n\n")
+    assert "no error" in dqd_r.r_failure_summary(ws)
+
+
+def test_results_too_deep_to_read_are_a_failed_run_with_its_logs(tmp_path):
+    ws = Workspace(tmp_path / "work")
+    out = dqd_r.dqd_results_path(ws)
+    body = f"python3 -c \"print('[' * 300000 + ']' * 300000)\" > {out}\necho 'Error-free R output' >&2\nexit 0"
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=_fake_r(tmp_path, body)), ws) is None
+    assert "could not be read" in dqd_r.r_failure_summary(ws)
+    assert (dqd_r.dqd_output_dir(ws) / "rscript.log").exists() and "dqd_r_failed" in ws.audit_log.read_text()
+
+
+def test_a_fault_in_reading_r_results_is_raised_after_the_logs_are_kept(tmp_path, monkeypatch):
+    """A fault in this program is not reported as unreadable results: it is raised, R's output kept."""
+    ws = Workspace(tmp_path / "work")
+    out = dqd_r.dqd_results_path(ws)
+    body = f"echo '{{\"CheckResults\": [{{\"checkName\": \"a\"}}]}}' > {out}\necho 'R said this' >&2\nexit 0"
+
+    def broken():
+        raise KeyError("a bug")
+
+    monkeypatch.setattr(dqd_r, "check_catalog", broken)
+    with pytest.raises(KeyError):
+        dqd_r.run_r_dqd(plain_config(tmp_path, rscript=_fake_r(tmp_path, body)), ws)
+    assert "R said this" in (dqd_r.dqd_output_dir(ws) / dqd_r.STDERR_LOG).read_text()
+    assert "dqd_r_failed" in ws.audit_log.read_text()
+
+
+def test_r_output_that_cannot_be_written_is_still_summarized_and_its_cause_recorded(tmp_path, monkeypatch):
+    ws = Workspace(tmp_path / "work")
+    _refuse_writing(monkeypatch, dqd_r.STDERR_LOG)
+    _refuse_writing(monkeypatch, "rscript.log")
+    outcome: dict = {}
+    rscript = _fake_r(tmp_path, "echo 'Error in step() : the real cause' >&2\nexit 1")
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=rscript), ws, outcome=outcome) is None
+    assert "the real cause" in dqd_r.r_failure_summary(ws, stderr=outcome["stderr"])
+    audit = ws.audit_log.read_text()
+    assert "OSError" in audit and '"log"' not in audit.split("dqd_r_failed")[1].split("\n")[0]
+
+
+def test_an_r_script_that_cannot_be_written_is_a_failed_run(tmp_path, monkeypatch):
+    ws = Workspace(tmp_path / "work")
+
+    def refuse(*a, **k):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(dqd_r, "write_r_script", refuse)
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=_fake_r(tmp_path, "exit 0")), ws) is None
+    assert "R script could not be written (PermissionError)" in dqd_r.r_failure_summary(ws)
+    assert "dqd_r_failed" in ws.audit_log.read_text()
+
+
+def test_a_dqd_folder_that_cannot_be_made_is_named_as_such(tmp_path):
+    ws = Workspace(tmp_path / "work")
+    dqd_r.dqd_output_dir(ws).parent.mkdir(parents=True, exist_ok=True)
+    dqd_r.dqd_output_dir(ws).write_text("a file where the folder goes")
+    with pytest.raises(dqd_r.RunNotStarted, match="could not be created"):
+        dqd_r.mark_r_unavailable(ws)
+
+
+def test_a_timed_out_run_records_its_limit(tmp_path):
+    ws = Workspace(tmp_path / "work")
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=_fake_r(tmp_path, "sleep 5")), ws, timeout=1) is None
+    assert "timed out" in dqd_r.r_failure_summary(ws)
+    assert "timeout after 1 s" in ws.audit_log.read_text()
+
+
+def test_an_earlier_runs_error_never_survives_a_run_whose_log_cannot_be_written(tmp_path, monkeypatch):
+    """The files are removed before each run: a write that fails then leaves no file, not the last one."""
+    ws = Workspace(tmp_path / "work")
+    _stale_run(tmp_path, ws)
+    _refuse_writing(monkeypatch, dqd_r.STDERR_LOG)
+    rscript = _fake_r(tmp_path, "echo 'Error in run2() : the second' >&2\nexit 1", name="r2")
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=rscript), ws) is None
+    assert "RUN-ONE-STALE" not in dqd_r.r_failure_summary(ws)
+
+
+@pytest.mark.parametrize("results", ['{"CheckResults": 5}', '{"CheckResults": [{"numViolatedRows": 1e999}]}'])
+def test_r_results_of_the_wrong_shape_are_a_failed_run(tmp_path, results):
+    ws = Workspace(tmp_path / "work")
+    rscript = _fake_r(tmp_path, f"printf '%s' '{results}' > dqd_results.json\nexit 0")
+    assert dqd_r.run_r_dqd(plain_config(tmp_path, rscript=rscript), ws) is None
+    assert "could not be read" in dqd_r.r_failure_summary(ws)
+    assert '"dqd_r_failed"' in ws.audit_log.read_text()
+
+
+@pytest.mark.parametrize("stderr", [
+    # R cuts a long error message (R_WarnLength) and marks the cut in R's language
+    'Error in rJava::.jcall(connection@jConnection, "V", "execute", sql) : \n'
+    '  execute JDBC update query failed (ERROR: invalid input syntax for type integer: "Zyxq Jane ' + "x" * 900
+    + " [... truncated]\nExecution halted\n",
+    'Error in f() : column "x"\nError: invalid input syntax for type integer: "5" Zyxq Jane ' + "x" * 900
+    + " [... gekürzt]\n",
+], ids=["odd-quotes", "even-quotes"])
+def test_a_value_cut_by_r_never_reaches_the_r_summary(tmp_path, stderr):
+    """R's own cut can fall inside a value, and its mark is translated: R's error output is always
+    treated as cut."""
+    ws = Workspace(tmp_path / "work")
+    (ws.root / "dqd").mkdir(parents=True)
+    (ws.root / "dqd" / dqd_r.STDERR_LOG).write_text(stderr)
+    assert "Zyxq" not in dqd_r.r_failure_summary(ws), dqd_r.r_failure_summary(ws)

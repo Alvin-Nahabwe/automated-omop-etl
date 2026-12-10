@@ -28,6 +28,7 @@ import yaml
 from ..approvals import Approval
 from ..config import ProjectConfig
 from ..db import Schemas, error_trace
+from ..textclip import clip
 from ..models import ETLSpec, SourceAnnotations, SourceProfile
 from ..workspace import Workspace
 from .validate import UNCHECKED_PREFIXES, SpecIssue, format_issues, validate_spec
@@ -87,7 +88,7 @@ def check_design(
     try:
         spec = ETLSpec.model_validate(yaml.safe_load(text))
     except (ValueError, yaml.YAMLError) as e:  # pydantic's ValidationError is a ValueError
-        return _unchecked(None, digest, f"{ws.spec_yaml.name} is not a valid ETL spec: {str(e)[:1500]}")
+        return _unchecked(None, digest, f"{ws.spec_yaml.name} is not a valid ETL spec: {clip(str(e), 1500)}")
     if not ws.profile_json.exists():  # without it the validator cannot tell which columns identify people
         return _unchecked(spec, digest, f"the source has not been profiled ({ws.profile_json.name} is missing), "
                                         "so the columns that identify people cannot be checked; run "

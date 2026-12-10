@@ -15,6 +15,7 @@ from pathlib import Path
 from ..approvals import GATE_PHRASES, recorded_approver
 from ..config import load_config
 from ..fsutil import atomic_write_text
+from ..textclip import clip
 from ..runlock import RunInProgress, run_lock
 from ..workspace import Workspace, utcnow
 from .jobs import KINDS, Job, JobStore
@@ -35,7 +36,7 @@ def run_job(job_path: Path) -> Job:
         cfg = load_config(job.config_path)
     except Exception as e:
         job.status, job.ended_at = "failed", utcnow()
-        job.message = f"Could not read the project configuration: {type(e).__name__}: {str(e)[:400]}"
+        job.message = f"Could not read the project configuration: {type(e).__name__}: {clip(str(e), 400)}"
         atomic_write_text(job_path, job.model_dump_json(indent=2) + "\n")
         _say(job.message)
         return job
@@ -97,7 +98,7 @@ def _run(job: Job, cfg, ws: Workspace, store: JobStore) -> None:
         what = GATE_PHRASES.get(e.stage or "", "artifacts")
         job.message = f"Waiting for a reviewer to approve the {what}."
     except SpecInvalid as e:
-        job.status, job.message = "failed", f"The ETL spec has errors: {str(e)[:500]}"
+        job.status, job.message = "failed", f"The ETL spec has errors: {clip(str(e), 500)}"
     except SystemExit:
         job.status, job.message = "cancelled", "The run was stopped."
     except psycopg.errors.LockNotAvailable as e:  # a lock_timeout of the role or the server (design/validate.py)
@@ -106,7 +107,7 @@ def _run(job: Job, cfg, ws: Workspace, store: JobStore) -> None:
         # this output is the job log and the message is shown on the project's pages, both read by
         # its viewers: neither carries a database error's statement excerpt (db.error_trace)
         print(error_trace(e), file=sys.stderr, flush=True)
-        job.status, job.message = "failed", f"{type(e).__name__}: {short_error(e)[:500]}"
+        job.status, job.message = "failed", f"{type(e).__name__}: {clip(short_error(e), 500)}"
     finally:
         signal.signal(signal.SIGTERM, previous)
         if p is not None:

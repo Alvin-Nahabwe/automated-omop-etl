@@ -25,6 +25,7 @@ import psycopg
 from .cdm.ddl import create_cdm_tables, create_etl_tables
 from .config import ProjectConfig
 from .db import Schemas, connect, short_error
+from .textclip import clip
 from .fsutil import atomic_write_text
 from .llm import LLMClient, make_llm
 from .models import DQReport, ETLRunResult, ETLSpec, MappingDecision, SourceAnnotations, SourceProfile, TableLoadResult
@@ -196,8 +197,8 @@ class Pipeline:
             # a database error's str() carries the statement excerpt (LINE/QUERY/CONTEXT), with the
             # literals of the SQL that failed; viewers see the stage state and the audit log
             error = short_error(e)  # a database error without its statement excerpt (the SQL's literals)
-            self.ws.mark(stage, "failed", error=error[:500])
-            self.ws.audit("stage_failed", stage=stage, error=error[:2000])
+            self.ws.mark(stage, "failed", error=clip(error, 500))
+            self.ws.audit("stage_failed", stage=stage, error=clip(error, 2000))
             raise
         self.ws.mark(stage, "done")
         return result
@@ -591,7 +592,10 @@ class Pipeline:
         DataQualityDashboard when ``quality.use_r_dqd`` is set and ``include_r`` (the repair loop
         checks with the built-in engine only and runs R once, on the final CDM)."""
         from .quality.checks import gate, run_builtin_checks
-        from .quality.dqd_r import merge_results, r_available, r_failure_summary, r_missing_result, run_r_dqd
+        from .quality.dqd_r import (
+            R_LOG, R_RUN_FAILED, RunNotStarted, dqd_output_dir, mark_r_unavailable, merge_results, r_available,
+            r_failure_summary, r_missing_result, run_r_dqd,
+        )
 
         def run() -> DQReport:
             spec_ = spec or self.load_spec()
@@ -608,20 +612,42 @@ class Pipeline:
                 if not r_available(self.cfg):
                     problem = (
                         f"R, or one of the R packages DatabaseConnector, Achilles and DataQualityDashboard, "
-                        f"is not installed (quality.rscript: {self.cfg.quality.rscript})"
+                        f"is not installed or could not be loaded (quality.rscript: {self.cfg.quality.rscript})"
                     )
                     self.log(f"  ✗ {problem}; built-in checks only")
+                    try:
+                        mark_r_unavailable(self.ws)
+                    except RunNotStarted as e:
+                        self.log(f"  note: {e}")
                     r_report = None
                 else:
-                    r_report = run_r_dqd(self.cfg, self.ws)
-                    if r_report is None:
-                        problem = f"the R run failed: {r_failure_summary(self.ws)}"
-                        self.log(
-                            "  ✗ R Achilles/DataQualityDashboard failed; built-in checks only "
-                            f"(see {self.ws.root / 'dqd' / 'rscript.log'}): {r_failure_summary(self.ws)}"
-                        )
+                    outcome: dict[str, str] = {}
+                    try:
+                        r_report = run_r_dqd(self.cfg, self.ws, outcome=outcome)
+                    except RunNotStarted as e:  # no run, and no earlier run's error read as this one's
+                        r_report, problem = None, f"the R run did not start: {e}"
+                        self.log(f"  ✗ R Achilles/DataQualityDashboard: {problem}; built-in checks only")
+                    if r_report is None and problem is None:
+                        from .quality.repair import known_identifiers
+
+                        try:  # the profile only adds names the summary may keep
+                            profile = self.load_profile() if self.ws.profile_json.exists() else None
+                        except (OSError, ValueError) as e:
+                            profile = None
+                            self.log(f"  note: {self.ws.profile_json.name} could not be read ({type(e).__name__}); "
+                                     "the R summary keeps only CDM and ETL names")
+                        known = known_identifiers(profile, self.schemas)
+                        summary = r_failure_summary(
+                            self.ws, known=known, stderr=outcome.get("stderr"), cause=outcome.get("cause"))
+                        problem = R_RUN_FAILED + summary
+                        # the summary is redacted wherever it is shown, this log (the web app's job log)
+                        # included; the full error stays in dqd/rscript.log
+                        where = {"written": f" (full error in {dqd_output_dir(self.ws) / R_LOG})",
+                                 "unwritten": " (R's output could not be written; see the audit log)"}
+                        self.log(f"  ✗ R Achilles/DataQualityDashboard failed; built-in checks only"
+                                 f"{where.get(outcome.get('log', ''), '')}: {problem}")
                 if problem is not None:
-                    self.ws.audit("dqd_r_fallback_builtin", reason=problem[:500])
+                    self.ws.audit("dqd_r_fallback_builtin", reason=clip(problem, 500))
                     if self.cfg.quality.require_r_dqd:
                         results = report.results + [r_missing_result(problem)]
                         passed, blocking = gate(results, self.cfg, etl)

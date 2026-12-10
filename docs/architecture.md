@@ -251,6 +251,97 @@ the model wrote (its SQL, its previous mapping, an alias, a filter value of `cou
 longer count: an error that echoed one back would confirm a guess at a record value. The cost is
 less specific errors: a hint naming `v.visit_date` comes back withheld, because `v` is an alias.
 
+Decision (2026-12-10): a person or visit key, the spec's `person_key` and `visit_key` and every
+mapping field of kind `person_id` or `visit_id`, is written only from column references, standard
+text literals, `||`, COALESCE and casts to `text` or `varchar` (`key_grammar_issue` in
+`design/validate.py`, applied by the validator to mappings and spec keys and by the repair agent's
+`mapping_issues`). The grammar is an allowlist parsed token by token. A bare word that PostgreSQL
+reserves is not a column (`KEY_RESERVED_WORDS`, checked against `pg_get_keywords()` by a test).
+Every name must resolve to a column of a staged source table (a key names a source record; a
+vocabulary or ETL table is never read by one, joined in or as the spec key's table): in a mapping it
+is `alias.column` of a declared alias, over a key table (itself a staged source table) it is bare
+(the visit id map reads the key table under an alias of its own), and it exists in the source,
+compared as PostgreSQL reads the name, quoted or not (the validator with the profile or staging
+catalog, the repair agent against the database). A bare alias is a whole row, and `alias.f` is
+PostgreSQL's attribute notation for `f(alias)`, so neither is a column. A key is NULL wherever every
+column it reads is NULL, so it is never a value no column gave: a literal is never NULL, `||` is
+NULL when any part is, and COALESCE only when every argument is (a literal fallback would give every
+record without the column one shared key, merging people). A COALESCE that falls back to a literal
+is refused inside `||` as well, where it would key those records on the other parts alone. System
+columns are refused (they change when a table is rewritten). Why: the build joins a key to the id
+map (an inner join) and fills the map only with keys that are not NULL, so a key that tests a value
+selects records, and a key may read a direct identifier. The alternatives were a key equal to the
+spec key (it refuses 9 of the 16 key fields of the HDSS spec: a second source of people, COALESCE
+fallbacks, prefixed admission numbers) and refusing only tests inside keys (a list of what is
+refused, which a new construct passes). The rule is about the key expression; join conditions and
+filters are judged by their own rules. A key is written with COALESCE where a part may be missing.
+Normalising functions (`upper`, `trim`) never give NULL but are refused with the rest; a placeholder
+key such as `NA` is staged as NULL by `source.na_values` instead of being turned into NULL in the
+key.
+
+Decision (2026-12-10): `redact_error` fails closed on the parts of a database error it cannot split
+reliably. A record value can hold the text `DETAIL:` or `HINT:`, and the message arrives as one
+string (`db.short_error` joins PostgreSQL's fields). So everything from the first `DETAIL:` is
+withheld, a hint after it included, and a hint without a DETAIL is kept only when its start can be
+trusted (one marker, quotes balanced on both sides, PostgreSQL's sentence shape, and a message
+shorter than `short_error`'s limit: a cut can drop the quote that closes a value). Error text is
+cut with `clip` (`omop_agent/textclip.py`), which ends a cut with "…", or, in the two places that
+cut by hand (`_short` in the report, the web app's notice), marked with "…" the same way, so a cut
+text never has the shape of a hint; a test generated from the source finds any other `[:N]` slice
+(three or more digits, or a named constant), and the R log's line cut is marked the same way. The
+markers are matched as words in any case. The Java driver, whose errors the R checks record, writes
+its fields on indented lines of their own with labels translated to the JVM's language (`Detail:`,
+`Détail :`, `詳細:`, `详细：`), so everything from the first indented line that starts with a short label
+and a colon (ASCII or full-width) is withheld, a hint is kept only in an error of one line, and the
+R summary never opens on such a line; the line DatabaseConnector writes before the driver's message
+(`Error executing SQL:`) is not a field. The summary sent on is cut from R's error output only after
+the whole of it is redacted, with the project's names kept (`known_identifiers`): the server prints
+a value's line breaks as they are, so a cut made first could open inside a value. Line breaks are
+made uniform first, and the output is redacted as if a line break came before it. R's error
+output is the run's stderr alone, kept in memory and in `dqd/rscript.stderr`, so no line of the
+output can move where it starts; never `dqd/rscript.log`, whose first part is R's standard output.
+Each R run, and a check that finds R missing, removes both files first and writes the cause of
+every failure there, after R's own output, on a line of omop-agent's own (a run stopped by a
+signal is named by it in words, whatever R printed before; one that exits with an error status
+without a word of its own, the JVM's start-up lines aside, says so in words, the status being in
+the audit log; a failed run with no cause to give ends with `(end of R's output)`, so R's own last
+line is never read as a cause). That line holds no value, so the summary shows it first, as written, and redacts
+only R's output after it, which a withheld line of R's could otherwise take the cause with; the
+summary is about that run; the files
+are written whole or not at all, a file that cannot be written is recorded in the audit log with
+why and is then absent, the summary being taken from the run's output in memory, and the run still
+counts by its own outcome. Results that are not a list of checks, or hold none, are a failed run.
+A fault of omop-agent's own while reading the results is raised once the logs are kept, not
+reported as unreadable results. When the run's folder cannot be made or an earlier run's files in
+it removed, or the R script cannot be written, no R run is made and the checks fall back to the
+built-in engine, saying why. R's error output is always redacted as text that was cut: R cuts a long message itself
+(`R_WarnLength`) and marks the cut in its own language, so the cut cannot be found. With the
+older DatabaseConnector frame (`rJava::.jcall(..., "V", ...)`) the summary therefore stops at
+that frame's first quoted argument (docs/deferred.md row 58). The run's log, which the web app shows to viewers as the job log,
+carries the redacted summary, not R's output. Redaction withholds from the first doubtful quoted text through the last
+quote of the text, or to the end of the text when the text was cut (by `clip`, by the caller, at
+a field or hint marker, at a translated quotation mark, or R's error output): a cut
+can fall inside a value, after a quote the value holds. A cut can also fall inside a value that
+begins with a known name and a quote of its own, so after a cut the text after the last quoted name
+is kept only when it is one of PostgreSQL's own phrases (`does not exist`, `violates not-null
+constraint`, ...), and a hint only when nothing was cut. So when earlier output holds such text the
+summary shows what came before it rather than the last error (docs/deferred.md row 58). The
+patterns for whitespace and numbers start a match only where a run begins, so redaction time grows
+linearly with the text (a test bounds it on runs of 30,000 characters). The R run also sets the JVM's language and display language to
+English (`JAVA_TOOL_OPTIONS`, after any value the site gives), so the labels are the driver's English
+ones unless the JVM's language is set elsewhere; the redaction does not depend on it, and is tested with the labels of every language the driver
+ships. Numbers and hex outside quoted names are withheld (with `0x`, with a digit, or four
+upper-case hex digits), because PostgreSQL prints some values unquoted (`chr`, `get_byte`, `unistr`,
+byte sequences in an encoding error), and so are the names PostgreSQL prints without quotes (a
+name with too many dots, a cross-database reference, an operator's name: a value cast to a name
+type). An operator's name is printed as it was given, line breaks included, to the end of the
+message, so an operator error is kept only when the rest of its message is, on one line, an
+operator between types (`integer = text`): such a name holds no space away from a dot, so it
+cannot be printed that way. A symbol alone is withheld, since a value can be one (`+++`, `+/-`). The quoting rules read English messages: from a translated
+quotation mark on (a server whose `lc_messages` is not English), the rest is withheld. The cost is
+that limits such as a `varchar` length, the numbers in the validator's own messages to the designing
+model, and the hints of errors that also carry a DETAIL no longer reach the model.
+
 ### Resuming a design that failed part-way
 
 Decision (2026-12-08). On a CPU-served open-weight model one design call takes 8-28 minutes and a

@@ -55,6 +55,7 @@ from ..cdm.ddl import create_cdm_tables, create_etl_tables, truncate_cdm_tables
 from ..cdm.spec import load_cdm_spec
 from ..config import ProjectConfig
 from ..db import Schemas, execute, fetch_all, fetch_one, qi, scalar, short_error
+from ..textclip import clip
 from ..fsutil import atomic_write_text
 from ..models import ETLRunResult, ETLSpec, KeySpec, RoutedRows, TableLoadResult, TableMapping
 from ..workspace import Workspace, utcnow
@@ -232,7 +233,7 @@ def _result_error(e: ValueError | TypeError) -> str:
         detail = "; ".join(f"{'.'.join(map(str, x['loc'])) or 'row'}: {x['msg']}" for x in e.errors())
     else:
         detail = str(e)
-    return f"unexpected step result: {detail}"[:500]
+    return clip(f"unexpected step result: {detail}", 500)
 
 
 def _counts(conn: psycopg.Connection, step: CompiledStep, res: TableLoadResult) -> None:
@@ -289,11 +290,11 @@ def _run_step(conn: psycopg.Connection, step: CompiledStep, cfg: ProjectConfig |
                 except (ValueError, TypeError) as e:  # raised out of the transaction: rolled back
                     raise _UnreadableResult(_result_error(e)) from e
     except psycopg.errors.InsufficientPrivilege as e:
-        res.error = f"{short_error(e)}. {_privilege_hint(cfg)}"[:1000]
+        res.error = clip(f"{short_error(e)}. {_privilege_hint(cfg)}", 1000)
         res.repairable = False  # a grant, not the spec: never sent to the repair agent
     except psycopg.Error as e:
         limit = server_error(e)
-        res.error = limit[:1000] if limit else short_error(e)
+        res.error = clip(limit, 1000) if limit else short_error(e)
         if limit:
             res.repairable = False  # the server's limits, not the spec: the repair agent cannot help
     except _UnreadableResult as e:

@@ -102,6 +102,7 @@ from ..cdm.spec import (
 )
 from ..config import EtlConfig, ProjectConfig
 from ..db import Schemas, execute, fetch_all, fetch_one, qi, ql, short_error
+from ..textclip import clip
 from ..etl.compiler import (
     ERA_INGREDIENT_VOCABULARIES,
     ONE_ROW_PER,
@@ -1538,7 +1539,8 @@ def _visit_link_checks(s: TableLoadResult, label: str, min_retention_pct: float)
                 f"ETL step '{s.step}': rows whose visit key is a key that no visit mapping reads (not one a visit "
                 f"mapping filtered out): {unknown} of {d} rows with a visit key, more than {loss:g}%. The visit key is "
                 "almost certainly written in another form here than in the visit mapping (case, padding, separators, "
-                "prefix, date format), so these records lost their visit."
+                "prefix, date format), so these records lost their visit. A key cannot normalise text: use a "
+                "column that holds the visit mapping's text."
             ),
             "severity": "fatal", "num_violated_rows": unknown, "pct_violated_rows": unknown / d,
             "threshold_pct": loss, "failed": True,
@@ -1641,7 +1643,7 @@ def _hand_routing_checks(spec: ETLSpec, etl_result: ETLRunResult) -> list[CheckR
 def summarize(r: CheckResult) -> str:
     """One-line summary of a check outcome, e.g. for gate messages and prompts."""
     if r.error:
-        return f"{r.key} ({r.severity}): ERROR {r.error[:300]}"
+        return f"{r.key} ({r.severity}): ERROR {clip(r.error, 300)}"
     return (
         f"{r.key} ({r.severity}): {r.num_violated_rows} of {r.num_denominator_rows} "
         f"({r.pct_violated_rows:.2%}) violated, threshold {r.threshold_pct:g}%"
@@ -1710,7 +1712,7 @@ def gate(
     if etl_result is not None:
         for s in etl_result.blocking_errors():
             if (s.target_table, s.error or "") not in step_errors_seen:
-                blocking.append(f"etlStepError.{s.target_table} (step {s.step}): {(s.error or '')[:300]}")
+                blocking.append(f"etlStepError.{s.target_table} (step {s.step}): {clip(s.error or '', 300)}")
     return not blocking, blocking
 
 
