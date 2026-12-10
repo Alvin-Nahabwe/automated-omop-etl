@@ -47,6 +47,7 @@ from ..textclip import clip
 from ..design.render import build_rules, tables_filled
 from ..etl.compiler import key_sources
 from ..models import ConceptCandidate, DQReport, ETLSpec, MappingDecision
+from ..report.inspection import small_cell
 from ..runlock import RunInProgress, run_lock
 from ..vocab.review import import_review, update_review_row
 from ..workspace import utcnow
@@ -94,6 +95,72 @@ FLASH_MAX = 1500  # characters of a refusal shown after a redirect (flash messag
 PASSWORD_MAX = 1024
 # Audit fields too large or too raw to show in the browser.
 AUDIT_HIDDEN = {"system", "prompt", "response", "transcript", "tool_calls", "sql", "traceback"}
+# What viewers see of a run. Its free text (a stage's or a job's message, its log, a design check, an
+# activity's details, the full report) can quote a source value: a database error's message and
+# DETAIL, a value in a log line. Viewers are outside the circle that sees record values, so they get
+# fixed sentences, the shareable report, and of an activity only the fields below, which hold names,
+# counts and states; a field not listed (one added later included) is left out.
+WITHHELD_NOTE = "Details withheld: they can quote source data. Reviewers and operators can see them."
+AUDIT_VIEWER_FIELDS = {  # ("rows" and "tables" hold exact counts, small ones included: not listed)
+    "stage", "job", "kind", "status", "outcome", "mode", "iteration", "attempt", "limit", "returncode",
+    "checks", "passed", "version", "wait_seconds", "digest", "error_type",
+}
+VIEWER_JOB_MESSAGES = {
+    "failed": "The run failed.", "failed_quality": "The run finished; quality checks failed.",
+    "passed": "The run finished and passed.", "cancelled": "The run was stopped.",
+}
+GATE_NAMES = {"privacy": "what is sent to the model", "design": "ETL design", "vocab_map": "code mappings"}
+STAGE_VIEWER_FIELDS = ("status", "at")  # of a stage's state; its error becomes WITHHELD_NOTE
+ISSUE_VIEWER_FIELDS = ("severity", "target_table", "target_field")  # of a design check; its message too
+
+
+def sees_run_text(user: Any) -> bool:
+    """Whether ``user`` may read a run's free text (see WITHHELD_NOTE): reviewers and operators."""
+    return user is not None and user.can("reviewer")
+
+
+def for_viewer(job: Any, status: str) -> Any:
+    """``job`` with its message replaced by a fixed sentence for its status (none for a run that is
+    queued, running or interrupted: the page says what those mean)."""
+    if status == "waiting_review":
+        text = f"The run is waiting for a reviewer to approve the {GATE_NAMES.get(job.stage or '', 'next step')}."
+    elif status in VIEWER_JOB_MESSAGES:
+        text = VIEWER_JOB_MESSAGES[status] + (f" {WITHHELD_NOTE}" if job.message else "")
+    else:
+        text = ""
+    return job.model_copy(update={"message": text})
+
+
+def stage_for_viewer(info: Any) -> Any:
+    """A stage's state without its error text (``ws.mark(..., error=...)``)."""
+    if not isinstance(info, dict):
+        return None
+    out = {k: info[k] for k in STAGE_VIEWER_FIELDS if k in info}
+    if info.get("error"):
+        out["error"] = WITHHELD_NOTE
+    return out
+
+
+def gate_for_viewer(gate: Any, sees: bool = False) -> Any:
+    """A review gate without the approver's note, which is free text; as it is for one who ``sees``."""
+    if sees or gate.approval is None or not gate.approval.note:
+        return gate
+    return gate.model_copy(update={"approval": gate.approval.model_copy(update={"note": ""})})
+
+
+def decisions_for_viewer(decisions: list[Any], min_cell_count: int) -> list[Any]:
+    """Mappings as viewers see them, by the shareable report's rule (``report/inspection.py``,
+    ``_term``): a source code or term seen fewer than ``min_cell_count`` times is withheld, with the
+    model's reasoning about it and the candidates the search for its name found (often the term
+    itself); reviewers' notes, which are free text, are left out of every one."""
+    out, n = [], 0
+    for d in decisions:
+        update: dict[str, Any] = {"review_note": ""}
+        if d.frequency < min_cell_count:
+            n += 1
+            update.update(source_code=f"(rare term {n}, withheld)", source_name="", rationale="", candidates=[])
+        out.append(d.model_copy(update=update))
+    return out
 
 
 class LoginRequired(Exception):
@@ -350,7 +417,8 @@ def create_app(
         return redirect("/login")
 
     # ---- projects ----------------------------------------------------------------------
-    def summary(proj: Project) -> dict[str, Any]:
+    def summary(proj: Project, user: Any = None) -> dict[str, Any]:
+        """A project's state for the home and project pages, as ``user`` may see it (WITHHELD_NOTE)."""
         out: dict[str, Any] = {"project": proj}
         if proj.cfg is None:
             return out
@@ -370,6 +438,11 @@ def create_app(
         active = jobs.active()
         out["active_job"] = active
         out["last_job"] = next(iter(jobs.list(limit=1)), None)
+        if not sees_run_text(user):
+            out["stages"] = {s: stage_for_viewer(i) for s, i in stages.items()}
+            for k in ("active_job", "last_job"):
+                if out[k] is not None:
+                    out[k] = for_viewer(out[k], jobs.status(out[k]))
         out["has_report"] = ws.report_html.exists()
         out["dq"] = None
         if ws.dq_json.exists():
@@ -383,7 +456,7 @@ def create_app(
     def home(request: Request):
         user = need(request)
         return render(
-            request, "projects.html.j2", user=user, projects=[summary(p) for p in list_projects(projects_dir)],
+            request, "projects.html.j2", user=user, projects=[summary(p, user) for p in list_projects(projects_dir)],
             projects_dir=str(projects_dir),
         )
 
@@ -391,13 +464,17 @@ def create_app(
     def project_page(request: Request, pid: str):
         user = need(request)
         proj = project_or_404(pid)
-        ctx = summary(proj)
+        ctx = summary(proj, user)
+        sees = sees_run_text(user)
         if proj.cfg is not None:
             jobs = JobStore(proj.ws)
-            ctx["jobs"] = [(j, jobs.status(j)) for j in jobs.list(limit=15)]
+            ctx["jobs"] = []
+            for j in jobs.list(limit=15):
+                st = jobs.status(j)
+                ctx["jobs"].append((j if sees else for_viewer(j, st), st))
             ctx["counts"] = _mapping_counts(proj)
             order = STAGE_ORDER + [s for s in ctx["stages"] if s not in STAGE_ORDER]
-            ctx["stage_rows"] = [(s, ctx["stages"].get(s)) for s in order]
+            ctx["stage_rows"] = [(s, ctx["stages"].get(s)) for s in order]  # summary() withheld errors already
             ctx["conflicts"] = schema_conflicts_for(proj.dir, proj.cfg)
             holder = jobs.holder()
             ctx["other_run"] = holder if holder is not None and ctx["active_job"] is None else None
@@ -425,7 +502,7 @@ def create_app(
             problem = f"The profile or the annotations could not be read ({type(e).__name__}). Profile the source again."
         return render(
             request, "privacy.html.j2", user=user, project=proj, tab="privacy", sends=sends, review=review,
-            problem=problem, gate=gate_state(ws, "privacy"),
+            problem=problem, gate=gate_for_viewer(gate_state(ws, "privacy"), sees_run_text(user)),
             undeclared=declare_hint(proj.cfg) is not None,  # type: ignore[arg-type]
             not_needed=None if sends else not_needed_reason(proj.cfg),  # type: ignore[arg-type]
         )
@@ -469,6 +546,12 @@ def create_app(
                 )
         issues_path = ws.root / "design_issues.json"
         ctx["issues"] = _json_list(issues_path)
+        if not sees_run_text(user):  # a check's message can carry a database error (design/validate.py)
+            ctx["issues"] = [
+                {**{k: i.get(k) for k in ISSUE_VIEWER_FIELDS}, "message": WITHHELD_NOTE} if isinstance(i, dict) else {}
+                for i in ctx["issues"]
+            ]
+            ctx["gate"] = gate_for_viewer(ctx["gate"])
         ctx["repairs"] = _json_list(ws.repairs_json)
         return render(request, "spec.html.j2", user=user, tab="spec", **ctx)
 
@@ -533,6 +616,9 @@ def create_app(
         domains = spec_domains(proj)
         with vocab_conn(proj) as conn:
             decisions = import_review(ws, conn, schemas, domains=domains)
+            sees = sees_run_text(user)
+            if not sees:  # before anything is looked up by code: a viewer's ?term= finds only what it shows
+                decisions = decisions_for_viewer(decisions, proj.cfg.privacy.min_cell_count)  # type: ignore[union-attr]
             vocabs = sorted({d.source_vocabulary_id for d in decisions})
             in_vocab = [d for d in decisions if not vocab or d.source_vocabulary_id == vocab]
             counts = _counts(in_vocab)
@@ -556,13 +642,16 @@ def create_app(
                         search_results = [c for c in found if c.score >= SEARCH_MIN_SCORE]
                     except Exception as e:  # e.g. the vocabulary is not loaded yet
                         search_error = f"Search failed: {type(e).__name__}"
-        gate = gate_state(ws, "vocab_map")
+        gate = gate_for_viewer(gate_state(ws, "vocab_map"), sees)
         return render(
             request, "mappings.html.j2", user=user, project=proj, decisions=shown, total=len(rows), counts=counts,
             vocabs=vocabs, vocab=vocab, filter=filter, filters=MAPPING_FILTERS, page=page, pages=pages,
             open_term=open_term, q=q, search_results=search_results, search_error=search_error, gate=gate,
-            changes=mapping_changes(ws) if gate.approval and not gate.current else [], busy=JobStore(ws).busy(),
+            changes=(mapping_changes(ws) if sees else [{**c, "source_code": "(withheld)"} for c in mapping_changes(ws)])
+            if gate.approval and not gate.current else [], busy=JobStore(ws).busy(),
             choices=lambda d: _choices(d, search_results if d is open_term else None),
+            records=(lambda d: f"{d.frequency:,}") if sees  # viewers: a small count as "<k", as in the reports
+            else (lambda d: small_cell(d.frequency, proj.cfg.privacy.min_cell_count)["display"]),  # type: ignore[union-attr]
             db_ok=conn is not None, anchor=term_anchor, tab="mappings", include_unchecked=proj.cfg.mapping.use_unchecked_in_etl,  # type: ignore[union-attr]
         )
 
@@ -692,9 +781,11 @@ def create_app(
         if job is None:
             raise HTTPException(404, "No such run.")
         status = jobs.status(job)
+        sees = sees_run_text(user)
         return render(
-            request, "run.html.j2", user=user, project=proj, job=job, status=status,
-            log=jobs.log_tail(job_id), live=status in ("queued", "running"), tab="overview",
+            request, "run.html.j2", user=user, project=proj, job=job if sees else for_viewer(job, status),
+            status=status, log=jobs.log_tail(job_id) if sees else None, log_withheld=not sees,
+            live=status in ("queued", "running"), tab="overview",
         )
 
     @app.post("/p/{pid}/runs/{job_id}/stop")
@@ -715,9 +806,15 @@ def create_app(
     # ---- report and audit --------------------------------------------------------------
     @app.get("/p/{pid}/report")
     def report(request: Request, pid: str, version: str = "full"):
-        need(request)
+        user = need(request)
         proj = configured(project_or_404(pid))
-        path = proj.ws.root / ("report.shareable.html" if version == "shareable" else "report.html")
+        full, copy = proj.ws.report_html, proj.ws.root / "report.shareable.html"
+        path = copy if version == "shareable" or not sees_run_text(user) else full  # viewers: the copy only
+        if path == copy and full.exists() and (not copy.exists() or copy.stat().st_mtime < full.stat().st_mtime):
+            # a report written without its copy (report --no-shareable), or whose copy failed, leaves
+            # an older copy behind: it describes another build
+            raise HTTPException(404, "The shareable copy of the inspection report is missing or older than the full "
+                                     "report, which is shown to reviewers and operators only. The next run writes both.")
         if not path.exists():
             raise HTTPException(404, "There is no inspection report yet: it is written at the end of a run.")
         return FileResponse(path, media_type="text/html", headers={"Content-Security-Policy": REPORT_CSP})
@@ -727,8 +824,10 @@ def create_app(
         user = need(request)
         proj = configured(project_or_404(pid))
         events = []
+        sees = sees_run_text(user)
         for e in reversed(proj.ws.read_audit()[-400:]):
-            details = {k: v for k, v in e.items() if k not in {"ts", "event"} | AUDIT_HIDDEN}
+            details = {k: v for k, v in e.items() if k not in {"ts", "event", "by"} | AUDIT_HIDDEN
+                       and (sees or k in AUDIT_VIEWER_FIELDS)}
             text = json.dumps(details, ensure_ascii=False, default=str)
             events.append({"ts": e.get("ts"), "event": e.get("event"), "by": e.get("by"), "details": clip(text, 400)})
         return render(request, "audit.html.j2", user=user, project=proj, events=events, tab="audit")

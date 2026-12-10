@@ -338,7 +338,9 @@ def recheck(d: MappingDecision, auto_approve: bool = True) -> MappingDecision:
     field no longer accepts is FLAGGED, so it is not loaded (the concept is kept and named in the
     rationale); an automatic approval of a source vocabulary whose fields expect different domains
     (``auto_approve`` False) becomes UNCHECKED, as such a term is when it is mapped. A person's
-    choice stays approved unless its domain is no longer accepted. Idempotent."""
+    choice stays approved unless its domain is no longer accepted: a concept a reviewer entered
+    (``manual``) or a suggestion a reviewer approved (a ``reviewed_at`` stamp), the approvals
+    ``memory.human_approved`` counts. Idempotent."""
     if not d.target_concept_id or d.status not in ("APPROVED", "UNCHECKED"):
         return d
     accepted = accepted_domains(d)
@@ -349,6 +351,6 @@ def recheck(d: MappingDecision, auto_approve: bool = True) -> MappingDecision:
             f"concept {d.target_concept_id} ({d.target_concept_name or 'unnamed'}) is in domain {domain}, which the "
             f"field no longer accepts ({expected}) since the ETL design changed: choose another concept, or 0 for "
             "no mapping. " + (d.rationale or "")).strip()})
-    if not auto_approve and d.status == "APPROVED" and d.method in _AUTOMATIC:
+    if not auto_approve and d.status == "APPROVED" and d.method in _AUTOMATIC and not d.reviewed_at:
         return d.model_copy(update={"status": "UNCHECKED", "rationale": (d.rationale or "") + MIXED_DOMAINS_NOTE})
     return d

@@ -67,8 +67,10 @@ instead of editing YAML and CSV files:
   reviewer's name.
 
 Accounts are local and managed on the server (`omop-agent users add NAME --role
-viewer|reviewer|operator`). The app writes to the same files as the command line, so both can
-be used on the same project. Setup, HTTPS and backups: [docs/deploy.md](docs/deploy.md).
+viewer|reviewer|operator`). Viewers see a run's status but not its log, error messages, rare
+source terms or the full report, which can quote source data; they get the shareable report. The
+app writes to the same files as the command line, so both can be used on the same project. Setup,
+HTTPS and backups: [docs/deploy.md](docs/deploy.md).
 Without Docker: `pip install -e ".[web]"` and `omop-agent serve --projects DIR`.
 
 ## Using it on your data
@@ -385,6 +387,36 @@ measures the build on synthetic sources of a million people and a full Athena vo
 "Measured performance" in `docs/architecture.md`).
 
 ## Upgrading
+
+**A suggested concept approved in the web app stays approved in a vocabulary whose fields expect
+different domains.** In such a vocabulary no concept is approved automatically. Before, a suggestion
+a reviewer approved in the web app was also turned back to UNCHECKED the next time the mappings were
+read (`recheck`, `omop_agent/vocab/review.py`), because approving it there leaves its method as the
+model's: the web page then showed it unchecked, and with `mapping.use_unchecked_in_etl: false` its
+records were not mapped. It now stays APPROVED, as a concept a reviewer entered always did, and the
+mapping memory records it as a reviewer's choice. The web app's `reviewed_at` stamp is what marks
+it: a status changed to APPROVED in a mapping spreadsheet carries no stamp and is still turned back.
+An approval lowered by a `map` or `run` before the upgrade was saved as UNCHECKED and stays so: on
+the Mappings page it is unchecked but shows "Reviewed" with its reviewer's name. Approve it again to
+keep it (docs/deferred.md row 65). Not run: an upgrade of an existing install; checked with the test
+suite.
+
+**Viewers no longer see what can quote a value from the source data.** That is a run's log and error
+messages (a database error's message and DETAIL), the messages of the design checks, reviewers' and
+approvers' notes, source codes and terms seen fewer than `privacy.min_cell_count` times (the
+shareable report's rule), exact small counts, and the full report. An account with the `viewer` role
+now sees a run's status and a fixed sentence in place of its message and log, the design checks
+without their messages, of each activity only its names and states, rare terms as "(rare term N,
+withheld)" with no candidates and a count of `<k`, and the shareable report on the Report tab.
+Reviewers and operators see everything as before. An account that needs the details needs the
+`reviewer` role (`omop-agent users set-role NAME reviewer`), which also lets it approve. Nothing
+under `work/` changes. When the shareable copy is missing or older than the full report (written
+with `omop-agent report --no-shareable`, or a copy that failed), viewers get no report until the
+next run writes both. The shareable report also leaves out approvers' notes and withholds the values
+in a vocabulary check's database error, which it showed before; a shareable copy written before the
+upgrade keeps them until the next run, or `omop-agent report`, writes it again. Not run: an upgrade
+of an existing install; checked with the test suite and a browser session as a viewer, a reviewer
+and an operator on the offline demo.
 
 **The web app stops on a session key it cannot use.** `omop-agent serve` stops with an error that
 names the key file (`secret_key` in the data directory; `/srv/data/secret_key` in the bundle) when

@@ -514,6 +514,28 @@ def test_kept_decisions_are_checked_against_the_current_domains(tmp_path):
     assert out["MRDT"].status == "APPROVED"  # a reviewer chose it
 
 
+def test_a_reviewers_confirmation_of_the_suggested_concept_stays_approved(tmp_path):
+    """Approving the machine's concept in the web app keeps its method (``llm``) and stamps the row.
+    In a vocabulary whose fields expect different domains, that approval is a person's choice: it
+    stays APPROVED when the decisions are read again, as ``human_approved`` counts it."""
+    from omop_agent.vocab.memory import human_approved
+
+    ws = Workspace(tmp_path / "work")
+    hb = MappingDecision(source_vocabulary_id="SRC_LAB", source_code="HB", source_name="HB", frequency=50,
+                         target_domain="Measurement", accepted_domains=["Measurement", "Observation"],
+                         target_concept_id=2000004001, target_domain_id="Measurement", target_concept_name="Hemoglobin",
+                         status="UNCHECKED", method="llm")
+    review.export_review(ws, [hb])
+    review.update_review_row(ws, "SRC_LAB", "HB", {  # what the web app's "approve" writes (web/app.py)
+        "reviewed_by": "rita", "reviewed_at": "2026-12-10T12:00:00+00:00", "review_note": "",
+        "target_concept_id": "2000004001", "status": "APPROVED"})
+    mixed, _, _ = _concept_field(load_ref(), "condition_occurrence", "condition_concept_id", kind="concept_map",
+                                 expression="d.icd10", vocabulary="SRC_LAB", target_domain="Condition")
+    (out,) = review.import_review(ws, domains=vocabulary_domains(mixed))
+    assert (out.status, out.method, out.reviewed_by) == ("APPROVED", "llm", "rita")
+    assert human_approved(out) and "expect concepts of different domains" not in (out.rationale or "")
+
+
 def test_reapplied_review_edits_use_the_current_spec(tmp_path, monkeypatch):
     """DA9: ``apply_reviewed_mappings`` hands import_review the domains of the spec as it is now."""
     import shutil

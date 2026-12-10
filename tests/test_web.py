@@ -24,7 +24,7 @@ from omop_agent.db import connect, execute, qi  # noqa: E402
 from omop_agent.models import ConceptCandidate, MappingDecision  # noqa: E402
 from omop_agent.vocab.review import export_review, import_review  # noqa: E402
 from omop_agent.web.app import create_app, term_anchor  # noqa: E402
-from omop_agent.web.jobs import JobBusy, JobStore  # noqa: E402
+from omop_agent.web.jobs import Job, JobBusy, JobStore  # noqa: E402
 from omop_agent.web.security import REPORT_CSP  # noqa: E402
 from omop_agent.web.users import UserError, UserStore  # noqa: E402
 from omop_agent.workspace import Workspace  # noqa: E402
@@ -224,12 +224,13 @@ def test_an_audit_value_that_is_not_text_does_not_break_its_readers(site):
     field is written as U+FFFD: the activity page and every later report still render, rather
     than failing on each read of the append-only log."""
     from omop_agent.report.inspection import build_report
+    from omop_agent.workspace import utcnow
 
     client, ws, *_ = site
     ws.audit("repair", iteration=1, summary="could not fix it \ud800 sorry", key="k\udcff")
     [event] = [e for e in ws.read_audit() if e["event"] == "repair"]
     assert event["summary"] == "could not fix it \ufffd sorry" and event["key"] == "k\ufffd"
-    login(client, "vera")
+    login(client, "rita")  # a summary is free text, which viewers are not shown
     page = client.get("/p/demo/audit")
     assert page.status_code == 200 and "could not fix it \ufffd sorry" in page.text
     cfg = load_config(ws.root.parent / "omop_agent.yaml")
@@ -552,11 +553,16 @@ def test_a_yaml_error_in_the_configuration_does_not_quote_its_lines(tmp_path):
 
 def test_report_is_served_with_a_strict_policy(site):
     client, ws, *_ = site
-    login(client, "vera")
+    login(client, "rita")
     assert client.get("/p/demo/report").status_code == 404
     ws.report_html.write_text("<html><body>report</body></html>")
+    (ws.root / "report.shareable.html").write_text("<html><body>shareable</body></html>")
     r = client.get("/p/demo/report")
     assert r.status_code == 200 and r.headers["content-security-policy"] == REPORT_CSP
+    client.cookies.clear()
+    login(client, "vera")  # viewers get the shareable copy, under the same policy
+    r = client.get("/p/demo/report")
+    assert r.status_code == 200 and "shareable" in r.text and r.headers["content-security-policy"] == REPORT_CSP
 
 
 # ---- runs ----------------------------------------------------------------------------
@@ -1129,3 +1135,142 @@ def test_a_device_cookie_stops_exempting_a_browser_once_the_password_changes(sit
         assert login(browser(f"203.0.113.{i}"), "olive", "not the password").status_code == 401
     assert login(lost, "olive", password).status_code == 429  # signed in only before the change
     assert login(kept, "olive", password).status_code == 303  # signed in since, then signed out
+
+
+# ---- what viewers see of a failed run ------------------------------------------------
+
+CANARY = "Zyxquay-0451"  # a record value a failed run's text can quote
+
+
+def _seed_failed_run(ws: Workspace) -> str:
+    """A failed run that left a record value in every place a run leaves text: the stage note, the
+    job's message and log, the activity log, the design checks and the full report. Also the values a
+    project keeps outside a run: a rare term (its code, name, rationale and the candidates its name
+    found), a reviewer's note, a change since the mappings were approved, and the notes of the design
+    and privacy approvals. The shareable report is built by the real builder."""
+    import json as _json
+    from datetime import datetime, timezone
+
+    from omop_agent.models import ColumnProfile, SourceProfile, TableProfile, ValueFreq
+    from omop_agent.privacy_review import refresh
+    from omop_agent.report.inspection import build_report
+    from omop_agent.workspace import utcnow
+
+    ws.mark("build", "failed", error=f'invalid input syntax for type date: "{CANARY}"')
+    ws.audit("stage_failed", stage="build", error=f'DETAIL: Failing row contains ({CANARY}, 1990-01-01)')
+    ws.audit("web_run_finished", job="20261210T120000-abcdef", status="failed", message=f"DataError: {CANARY}")
+    ws.audit("a_future_event", stage="build", whatever=f"free text {CANARY}")
+    job = Job(
+        id="20261210T120000-abcdef", kind="continue", by="olive", config_path=str(ws.root.parent / "omop_agent.yaml"),
+        created_at=datetime(2026, 12, 10, 12, tzinfo=timezone.utc), status="failed",
+        message=f'DataError: invalid input syntax for type date: "{CANARY}"',
+    )
+    store = JobStore(ws)
+    store.save(job)
+    store.log_path(job.id).write_text(f"▶ build\nTraceback ...\nDataError: {CANARY}\n")
+    (ws.root / "design_issues.json").write_text(_json.dumps([{
+        "severity": "warning", "target_table": "person", "target_field": None,
+        "message": f'concepts unchecked: invalid input syntax for type integer: "{CANARY}"',
+    }]))
+    ws.audit("etl_run", rows={f"death_{CANARY}": 2})  # an exact small count, and a key holding text
+    # the record values a project keeps outside a run's text
+    export_review(ws, _decisions())
+    record_approval(ws, "vocab_map", "rita")  # then a term seen once is added: a change since approval
+    rare = _decisions()
+    rare[0] = rare[0].model_copy(update={"review_note": f"same as {CANARY}"})
+    rare.append(rare[1].model_copy(update={
+        "source_code": CANARY, "source_name": CANARY, "frequency": 1, "rationale": f"{CANARY} looks like a brand",
+        "candidates": [_candidate(99, CANARY)],  # the search for the term's own name finds it
+    }))
+    export_review(ws, rare)
+    record_approval(ws, "design", "rita", note=f"checked against {CANARY}")
+    cfg_path = ws.root.parent / "omop_agent.yaml"  # a project that sends its profile to a model
+    cfg_path.write_text(cfg_path.read_text().replace(
+        "llm: {provider: none}", "llm: {provider: openai_compatible, base_url: 'http://127.0.0.1:9/v1', model: m}"))
+    ws.save_json(ws.profile_json, SourceProfile(source_type="csv", generated_at=utcnow(), min_cell_count=5, tables=[
+        TableProfile(name="drugs", n_rows=400, columns=[ColumnProfile(
+            name="drug", inferred_type="string", n_rows=400, n_null=0, n_distinct=2, unique=False,
+            top_values=[ValueFreq(value="Paracetamol 500mg", count=398), ValueFreq(value=CANARY, count=2)])])]))
+    cfg = load_config(cfg_path)
+    refresh(cfg, ws)
+    record_approval(ws, "privacy", "rita", note=f"profile checked, {CANARY} is rare")
+    ws.report_html.write_text(f"<html><body>full report {CANARY}</body></html>")
+    build_report(cfg, ws, shareable=True)
+    return job.id
+
+
+def _pages(client: TestClient, job_id: str) -> dict[str, str]:
+    """Every page the app serves on GET, generated from its routes, plus the report's two versions."""
+    params = {"pid": "demo", "job_id": job_id}
+    out = {}
+    for route in client.app.routes:
+        if "GET" not in getattr(route, "methods", ()) or route.path in ("/login", "/healthz", "/favicon.ico"):
+            continue
+        if route.path.startswith(("/static", "/docs", "/redoc", "/openapi")):
+            continue
+        path = route.path.format(**params)
+        out[path] = path
+    out["/p/demo/report?version=full"] = "/p/demo/report?version=full"
+    out["/p/demo/report?version=shareable"] = "/p/demo/report?version=shareable"
+    out["/p/demo/mappings?filter=all"] = "/p/demo/mappings?filter=all"
+    out[f"/p/demo/mappings?filter=all&term={term_anchor('SRC_DRUG', CANARY)}"] = ""  # a viewer asking for it
+    return out
+
+
+def test_viewers_see_no_record_value_from_a_failed_run(site):
+    """A failed run's text can quote a source value (a database error's message and DETAIL, a log).
+    Viewers are outside the circle that sees record values: every page they can open leaves that
+    text out. Reviewers and operators, who fix the cause, still see it."""
+    client, ws, *_ = site
+    job_id = _seed_failed_run(ws)
+    pages = _pages(client, job_id)
+    assert {"/p/demo", f"/p/demo/runs/{job_id}", "/p/demo/audit", "/p/demo/spec", "/p/demo/report"} <= set(pages)
+
+    login(client, "vera")
+    for path in pages:
+        r = client.get(path)
+        assert r.status_code in (200, 404), (path, r.status_code)
+        assert CANARY not in r.text, path
+    assert "Shareable version" in client.get("/p/demo/report").text  # viewers get the shareable copy
+    run = client.get(f"/p/demo/runs/{job_id}").text
+    assert "failed" in run and "reviewer" in run  # the status, and who can see why
+    audit = client.get("/p/demo/audit").text
+    assert "stage failed" in audit and "build" in audit  # the event and its stage stay
+    assert "rows" not in audit.split("etl run", 1)[1].split("</tr>", 1)[0]  # no exact small counts
+    mappings = client.get("/p/demo/mappings?filter=all").text
+    assert "Paracetamol 500mg" in mappings and "rare term 1, withheld" in mappings  # the rule of the shareable report
+    assert '<span class="n hide-sm">1</span>' not in mappings and '<span class="n hide-sm">&lt;5</span>' in mappings
+
+    for name in ("rita", "olive"):
+        client.cookies.clear()
+        login(client, name)
+        for path in (f"/p/demo/runs/{job_id}", "/p/demo", "/p/demo/audit", "/p/demo/spec", "/p/demo/report",
+                     "/p/demo/mappings?filter=all", "/p/demo/privacy"):
+            assert CANARY in client.get(path).text, (name, path)
+
+
+def test_viewers_are_not_given_a_shareable_report_older_than_the_full_one(site):
+    """``report --no-shareable``, or a copy that failed to build, leaves an earlier copy behind: it
+    describes another build, so it is not served in place of the current report."""
+    client, ws, *_ = site
+    old = ws.root / "report.shareable.html"
+    old.write_text("<html><body>shareable report of an earlier build</body></html>")
+    os.utime(old, (time.time() - 3600, time.time() - 3600))
+    ws.report_html.write_text(f"<html><body>full report {CANARY}</body></html>")
+    login(client, "vera")
+    for path in ("/p/demo/report", "/p/demo/report?version=shareable"):
+        r = client.get(path)
+        assert r.status_code == 404 and "earlier build" not in r.text and "older" in r.text, path
+    client.cookies.clear()
+    login(client, "rita")
+    assert CANARY in client.get("/p/demo/report").text
+    assert client.get("/p/demo/report?version=shareable").status_code == 404
+
+
+def test_viewers_without_a_shareable_report_are_told_who_can_open_the_full_one(site):
+    client, ws, *_ = site
+    ws.report_html.write_text(f"<html><body>full report {CANARY}</body></html>")
+    login(client, "vera")
+    for path in ("/p/demo/report", "/p/demo/report?version=shareable"):
+        r = client.get(path)
+        assert r.status_code == 404 and CANARY not in r.text and "reviewer" in r.text, path

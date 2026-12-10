@@ -317,7 +317,7 @@ it removed, or the R script cannot be written, no R run is made and the checks f
 built-in engine, saying why. R's error output is always redacted as text that was cut: R cuts a long message itself
 (`R_WarnLength`) and marks the cut in its own language, so the cut cannot be found. With the
 older DatabaseConnector frame (`rJava::.jcall(..., "V", ...)`) the summary therefore stops at
-that frame's first quoted argument (docs/deferred.md row 58). The run's log, which the web app shows to viewers as the job log,
+that frame's first quoted argument (docs/deferred.md row 58). The run's log, which the web app shows to reviewers and operators as the job log,
 carries the redacted summary, not R's output. Redaction withholds from the first doubtful quoted text through the last
 quote of the text, or to the end of the text when the text was cut (by `clip`, by the caller, at
 a field or hint marker, at a translated quotation mark, or R's error output): a cut
@@ -1121,6 +1121,26 @@ is never replaced, even when refused: a new key signs everyone out, and a key th
 damaged is something the site's owner should see. A missing file is still generated, 0600.
 Whether to check the file's mode or how random a hand-written key is stays open
 (`docs/deferred.md`, row 62).
+
+Decision (2026-12-10, the owner's answer to `docs/deferred.md` rows 21 and 63): viewers are outside
+the circle that sees record values; they see what the shareable report shows. A run's free text can
+quote a value: a database error's message and DETAIL (`short_error`, `db.py`), a line of the run's
+log, a design check's message (`design/validate.py` keeps the database's error), an activity's
+details. So can reviewers' and approvers' notes, and a source code or term seen fewer than
+`privacy.min_cell_count` times. The routes, not the templates, decide what a page receives
+(`sees_run_text` and the `*_for_viewer` helpers, `web/app.py`): a viewer gets the status and a fixed
+sentence for a job and a failed stage (`summary()` included), no run log, the design checks without
+their messages, an activity's fields only from `AUDIT_VIEWER_FIELDS` (names and states; a field
+added later stays hidden until it is listed, and exact counts are not listed, as the shareable
+report hides small ones), rare terms withheld by the shareable report's rule, together with the
+candidates the search for their name found, and their counts shown as `<k` (`decisions_for_viewer`,
+before a `?term=` is looked up), no notes, and the shareable report in place of the full one,
+refused when it is older than the full one. The shareable report leaves out approvers' notes too
+(`_reviews`, `report/inspection.py`). The privacy page is unchanged: its profile text holds only
+values seen at least `min_cell_count` times (`llm_view`, `privacy.py`). Reviewers and operators, who
+fix the cause, see everything as before. Nothing stored changes: `work/` keeps the full text, so a
+site can widen this again by giving an account the reviewer role, which also lets it approve. A role
+that may read errors but not approve does not exist; adding one changes the role model.
 
 `deploy/` packages it for one server: an image with the CLI and the app (non-root), and
 PostgreSQL 16 with `pg_trgm` and an application role that owns its database but is not a
