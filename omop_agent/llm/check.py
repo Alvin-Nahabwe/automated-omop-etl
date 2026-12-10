@@ -19,6 +19,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from ..models import MappingBatchDecision, SourceAnnotations, TableMapping, TablePlan
+from ..textclip import clip
 from .base import AgentTool, LLMClient, LLMError, LLMUnavailable
 
 PIPELINE_SCHEMAS: list[type[BaseModel]] = [SourceAnnotations, TablePlan, TableMapping, MappingBatchDecision]
@@ -73,7 +74,7 @@ def _timed(report: CheckReport, name: str, fn) -> Any:
     try:
         ok, detail, value = fn()
     except (LLMError, LLMUnavailable) as e:
-        ok, detail, value = False, str(e)[:400], None
+        ok, detail, value = False, clip(str(e), 400), None
     report.checks.append(Check(name, ok, round(time.time() - started, 1), detail))
     return value
 

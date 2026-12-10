@@ -62,7 +62,7 @@ data-quality stage.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Collection, Sequence
 from typing import Literal
 
 import psycopg
@@ -97,7 +97,7 @@ from ..pii_reads import (
 )
 from ..privacy import pii_columns, pii_references
 from ..profiling.profiler import EXCEL_NOTE
-from ..sqlguard import fragment_issues, strip_literals
+from ..sqlguard import blank_quoted, fragment_issues, strip_literals
 
 # Qualifiers that are schemas, not table aliases (e.g. pg_catalog.to_char(...)::pg_catalog.text).
 # (Both are also refused by the SQL guard; ``public`` is not listed, so ``public.t`` is an
@@ -321,6 +321,233 @@ def _key_sql_problems(key: KeySpec) -> list[str]:
     return out
 
 
+KEY_GRAMMAR = "a key is written only from columns, text literals, ||, COALESCE and casts to text"
+
+# PostgreSQL's reserved words (pg_get_keywords() catcodes R and T, PostgreSQL 16): a bare word in a
+# key is a column only if it is not one of these (``null``, ``current_user``, ``case``)
+KEY_RESERVED_WORDS = frozenset("""
+    all analyse analyze and any array as asc asymmetric authorization binary both case cast check
+    collate collation column concurrently constraint create cross current_catalog current_date
+    current_role current_schema current_time current_timestamp current_user default deferrable desc
+    distinct do else end except false fetch for foreign freeze from full grant group having ilike in
+    initially inner intersect into is isnull join lateral leading left like limit localtime
+    localtimestamp natural not notnull null offset on only or order outer overlaps placing primary
+    references returning right select session_user similar some symmetric system_user table
+    tablesample then to trailing true union unique user using variadic verbose when where window with
+""".split())
+
+_KEY_TEXT_TYPES = ("text", "varchar")
+# PostgreSQL's system columns: a key over one changes when the table is rewritten
+_KEY_SYSTEM_COLUMNS = frozenset({"ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"})
+_KEY_MAX_DEPTH = 32
+_KEY_TOKEN = re.compile(
+    r"""(?P<space>[ \t\n\r\f]+)
+      | (?P<string>'(?:[^']|'')*')
+      | (?P<quoted>"(?:[^"]|"")+")
+      | (?P<word>[A-Za-z_][A-Za-z0-9_]*)
+      | (?P<op>\|\||::|[(),.])""",
+    re.X,
+)
+
+
+class _KeySyntax(ValueError):
+    pass
+
+
+def _key_tokens(expression: str) -> list[tuple[str, str]]:
+    """``(kind, text)`` tokens of a key; anything outside the grammar's alphabet raises."""
+    out: list[tuple[str, str]] = []
+    pos = 0
+    while pos < len(expression):
+        if expression.startswith(("--", "/*"), pos):
+            raise _KeySyntax("a comment")
+        m = _KEY_TOKEN.match(expression, pos)
+        if m is None:
+            if expression[pos].isalpha() or expression[pos] == "$":
+                raise _KeySyntax("a name with a non-ASCII letter or $ (write such a column name in double quotes)")
+            raise _KeySyntax("a character a key may not use (numbers, operators, $, [ and others)")
+        kind = m.lastgroup or ""
+        if kind == "word" and m.end() < len(expression) and expression[m.end()] in "'\"&":
+            raise _KeySyntax("a prefixed string (E'', U&'', B'', X'' and the like)")
+        if kind != "space":
+            out.append((kind, m.group()))
+        pos = m.end()
+    return out
+
+
+class _KeyParser:
+    """expr := term ('||' term)*;  term := primary ('::' type)*;
+    primary := string | name ['.' name] | '(' expr ')' | COALESCE '(' expr {',' expr} ')'
+             | CAST '(' expr AS type ')';  type := text | varchar
+
+    Each rule returns whether its value is NULL whenever every column it reads is NULL, so that a
+    key is never a value that no column gave: a literal is never NULL, ``||`` is NULL when any part
+    is, and COALESCE is NULL only when every argument is (so ``COALESCE('EMR', x.id)`` and
+    ``COALESCE(x.id, 'UNKNOWN')`` are not: the first is one key for every record, the second one key
+    for every record without ``x.id``, people merged into one). A COALESCE that falls back to a
+    literal is refused inside ``||`` too, where the key would be the other parts' alone."""
+
+    def __init__(self, tokens: list[tuple[str, str]]):
+        self.tokens = tokens
+        self.i = 0
+        self.depth = 0
+        self.refs: list[tuple[str | None, str]] = []  # (qualifier, column), as written
+        self.fallback = False  # a COALESCE that is not NULL when its columns are
+
+    def peek(self, offset: int = 0) -> tuple[str, str]:
+        j = self.i + offset
+        return self.tokens[j] if j < len(self.tokens) else ("end", "")
+
+    def take(self, text: str | None = None) -> tuple[str, str]:
+        tok = self.peek()
+        if tok[0] == "end" or (text is not None and tok[1].lower() != text):
+            raise _KeySyntax(f"an incomplete or unbalanced expression (expected {text or 'more'})")
+        self.i += 1
+        return tok
+
+    def parse(self) -> bool:
+        follows = self.expr()
+        if self.peek()[0] != "end":
+            raise _KeySyntax("text after a complete key (only || may join its parts)")
+        # a COALESCE that falls back to a literal is refused wherever it is: inside ||, every record
+        # without its columns gets the key of the other parts alone
+        return follows and not self.fallback
+
+    def expr(self) -> bool:
+        self.depth += 1
+        if self.depth > _KEY_MAX_DEPTH:
+            raise _KeySyntax("nesting deeper than a key needs")
+        follows = self.term()
+        while self.peek()[1] == "||":
+            self.take("||")
+            follows = self.term() or follows
+        self.depth -= 1
+        return follows
+
+    def term(self) -> bool:
+        follows = self.primary()
+        while self.peek()[1] == "::":
+            self.take("::")
+            self.text_type()
+        return follows
+
+    def text_type(self) -> None:
+        kind, word = self.take()
+        if kind != "word" or word.lower() not in _KEY_TEXT_TYPES or self.peek()[1] == "(":
+            raise _KeySyntax("a cast to a type other than text or varchar")
+
+    def primary(self) -> bool:
+        kind, text = self.peek()
+        word = text.lower()
+        if kind == "string":
+            self.take()
+            return False
+        if text == "(":
+            self.take("(")
+            follows = self.expr()
+            self.take(")")
+            return follows
+        if kind == "word" and word == "coalesce" and self.peek(1)[1] == "(":
+            self.take()
+            self.take("(")
+            follows = self.expr()
+            while self.peek()[1] == ",":
+                self.take(",")
+                follows = self.expr() and follows
+            self.take(")")
+            self.fallback = self.fallback or not follows  # refused inside || too: see parse
+            return follows
+        if kind == "word" and word == "cast" and self.peek(1)[1] == "(":
+            self.take()
+            self.take("(")
+            follows = self.expr()
+            self.take("as")
+            self.text_type()
+            self.take(")")
+            return follows
+        if kind in ("word", "quoted"):
+            if kind == "word" and word in KEY_RESERVED_WORDS:
+                raise _KeySyntax("a reserved word (CASE, NULL, CURRENT_USER and the like)")
+            self.take()
+            if self.peek()[1] == "(":
+                raise _KeySyntax("a function call other than COALESCE or CAST")
+            qualifier, column = None, _key_name(kind, text)
+            if self.peek()[1] == ".":
+                self.take(".")
+                kind2, text2 = self.take()
+                if kind2 not in ("word", "quoted"):
+                    raise _KeySyntax("a malformed column reference")
+                if self.peek()[1] in ("(", "."):
+                    raise _KeySyntax("a function call or a name of more than two parts")
+                qualifier, column = column, _key_name(kind2, text2)
+            if column in _KEY_SYSTEM_COLUMNS:
+                raise _KeySyntax("a system column (ctid, xmin and the like)")
+            self.refs.append((qualifier, column))
+            return True
+        if kind == "end":
+            raise _KeySyntax("an incomplete expression")
+        raise _KeySyntax(f"'{text}' where a column, a text literal, COALESCE or CAST belongs")
+
+
+def _key_name(kind: str, text: str) -> str:
+    """A name as PostgreSQL reads it: a bare word folds to lower case, a quoted one is exact."""
+    return text[1:-1].replace('""', '"') if kind == "quoted" else text.lower()
+
+
+def _parse_key(expression: str | None) -> tuple[list[tuple[str | None, str]], bool]:
+    """The ``(qualifier, column)`` references of a key and whether it is NULL whenever every column
+    it reads is NULL; raises ``_KeySyntax`` when it is outside the grammar."""
+    parser = _KeyParser(_key_tokens(expression or ""))
+    follows = parser.parse()
+    return parser.refs, follows
+
+
+def key_column_refs(expression: str | None) -> list[tuple[str | None, str]]:
+    """``(qualifier, column)`` of each column a key reads, as PostgreSQL resolves the names. Raises
+    ``ValueError`` when the key is outside the grammar (``key_grammar_issue`` says why), so that a
+    key that cannot be read is never taken for one that reads no column."""
+    return _parse_key(expression)[0]
+
+
+def key_grammar_issue(expression: str | None, *, aliases: Collection[str] | None = None,
+                      table: str | None = None) -> str | None:
+    """Why ``expression`` may not be a person or visit key (None when it may).
+
+    A key names a record: the build joins it to the id map and fills the map with the keys that
+    are not NULL, so a key that is NULL for some values drops those records as a filter would. It is
+    written only from column references, standard text literals, ``||``, COALESCE and casts to text
+    or varchar (an allowlist: anything else is refused, comments and special string forms too).
+
+    A name must be a column, never a whole row or a function written in attribute notation
+    (``p.row_to_json``): in a mapping (``aliases``, its declared aliases) every column is written
+    as ``alias.column`` of a declared alias; over a key table (``table``) a column is written
+    bare (the id maps read the table under an alias of their own), and is never the table's name.
+    Whether each column exists is checked against the source by the callers (``key_column_refs``)."""
+    try:
+        refs, follows = _parse_key(expression)
+    except _KeySyntax as e:
+        return f"{KEY_GRAMMAR}; this one contains {e}"
+    if not refs:
+        return f"{KEY_GRAMMAR}; this one reads no column, so it would give every record the same key"
+    if not follows:
+        return (f"{KEY_GRAMMAR}; this one gives a text literal where its columns are NULL (a literal as an "
+                "argument of COALESCE), so records without the value would share one key")
+    declared = {a.lower() for a in aliases or ()}
+    for qualifier, column in refs:
+        if aliases is not None:
+            if qualifier is None:
+                return f"{KEY_GRAMMAR}; write each column as alias.column of a declared alias"
+            if qualifier not in declared:
+                return f"{KEY_GRAMMAR}; '{qualifier}' is not a declared alias"
+        if table is not None:
+            name = table.split(".")[-1].strip('"').lower()
+            if qualifier is not None:
+                return f"{KEY_GRAMMAR}; a column of the key table is written bare, not as {qualifier}.{column}"
+            if column.lower() == name:
+                return f"{KEY_GRAMMAR}; '{column}' names the key table's whole row, not a column"
+    return None
+
+
 def _custom_sql_problems(cs: CustomSQL) -> list[str]:
     """Custom SQL may hold several INSERT/UPDATE/DELETE/SELECT/WITH statements; everything else
     the guard refuses is refused, and so is any other kind of statement."""
@@ -365,7 +592,7 @@ def _check_source_table(cat: _SourceCatalog, table: str, tt: str | None, what: s
 def loading_view(tm: TableMapping) -> TableMapping:
     """The parts of a mapping whose values go into the CDM: fields of kind person_id / visit_id only
     resolve the key through the id maps (the CDM gets the integer id), and join conditions,
-    filters and the dedup_order only select rows, so they are left out."""
+    filters and the dedup_order select rows (``selecting_view`` covers them), so they are left out."""
     return tm.model_copy(
         update={
             "fields": [f for f in tm.fields if f.kind not in ("person_id", "visit_id")],
@@ -376,9 +603,121 @@ def loading_view(tm: TableMapping) -> TableMapping:
     )
 
 
+_BARE = r"[A-Za-z_][A-Za-z0-9_$]*"
+# ASCII only: PostgreSQL's lexer reads other spaces and letters as part of a name
+_LINK = re.compile(rf"[ \t\n\r\f]*({_BARE})\.({_BARE})[ \t\n\r\f]*=[ \t\n\r\f]*({_BARE})\.({_BARE})[ \t\n\r\f]*",
+                   re.A)
+_JOINERS = re.compile(r"[()]|(?<![\w$])(?:and|or|between)(?![\w$])", re.I | re.A)
+# where the split above could misread the text: nesting that parentheses do not show (a CASE's
+# branches, an ARRAY[...] or a subscript), a keyword PostgreSQL reads as a name after a dot, and any
+# letter outside ASCII (PostgreSQL reads it as part of a name, next to a keyword too); a vertical
+# tab counts as a space there, whichever way a PostgreSQL release reads it
+_UNSPLIT = re.compile(r"[\[\]]|[^\x00-\x7f]|(?<![\w$])case(?![\w$])"
+                      r"|\.[ \t\n\r\f\v]*(?:and|or|between|case)(?![A-Za-z0-9_$])", re.I | re.A)
+_STAGED_REF = re.compile(r"[ \t\n\r\f]*(?:\{src\}\.)?(?:([A-Za-z_][A-Za-z0-9_$]*)|\"([^\"]+)\")[ \t\n\r\f]*", re.A)
+
+IdentifierTest = Callable[[str, str], bool]
+
+
+def _conjuncts(text: str) -> list[tuple[int, int]] | None:
+    """Offsets of the operands of the top-level ANDs of ``text`` (the AND of a BETWEEN is not
+    one), read with strings, comments and quoted names blanked; None when an OR is at the top level,
+    when a CASE or brackets could hide the nesting, or when the text cannot be read on its own."""
+    masked = blank_quoted(text)
+    if masked is None or _UNSPLIT.search(masked):
+        return None
+    spans, start, depth, between = [], 0, 0, False
+    for m in _JOINERS.finditer(masked):
+        word = m.group(0).lower()
+        if word == "(":
+            depth += 1
+        elif word == ")":
+            depth -= 1
+        elif depth:
+            continue
+        elif word == "or":
+            return None
+        elif word == "between":
+            between = True
+        elif between:
+            between = False
+        else:
+            spans.append((start, m.start()))
+            start = m.end()
+    spans.append((start, len(text)))
+    return spans
+
+
+def _without_links(on: str, aliases: dict[str, str], is_identifier: IdentifierTest) -> str:
+    """``on`` with each link replaced by TRUE: a top-level AND operand ``a.x = b.y`` that compares
+    direct-identifier columns of two different staged source tables of the mapping (``aliases``),
+    both names written bare (it joins records on a record number; any other test of an identifier
+    reads its value)."""
+    spans = _conjuncts(on)
+    if spans is None:
+        return on
+    out = on
+    for start, end in reversed(spans):
+        m = _LINK.fullmatch(on[start:end])
+        if m is None:
+            continue
+        a, x, b, y = (g.lower() for g in m.groups())
+        ta, tb = aliases.get(a), aliases.get(b)
+        if ta and tb and ta != tb and is_identifier(ta, x) and is_identifier(tb, y):
+            out = out[:start] + " TRUE " + out[end:]
+    return out
+
+
+def _staged_table(ref: str) -> str | None:
+    """The staged source table ``ref`` names (bare or ``{src}.``-qualified), lower case; None for
+    a vocabulary or ETL table."""
+    m = _STAGED_REF.fullmatch(ref)
+    return (m.group(1) or m.group(2)).lower() if m else None
+
+
+def selecting_view(tm: TableMapping, is_link_column: IdentifierTest) -> TableMapping:
+    """The parts of a mapping that decide which source rows reach the CDM, with no value: the
+    filter, the dedup order and the join conditions without their links (``_without_links``,
+    judged by ``is_link_column``: the reviewed identifier flags, never a name rule). A direct
+    identifier they read decides which records load, so none may."""
+    declared = [tm.source.alias.lower()] + [j.alias.lower() for j in tm.joins]
+    aliases = {a.lower(): t for a, t in [(tm.source.alias, _staged_table(tm.source.table))]
+               + [(j.alias, _staged_table(j.table)) for j in tm.joins] if t}
+    if len(set(declared)) != len(declared):  # q and Q are two tables to the build: judge no link
+        aliases = {}
+    return tm.model_copy(update={
+        "fields": [],
+        "joins": [j.model_copy(update={"on": _without_links(j.on, aliases, is_link_column)}) for j in tm.joins],
+    })
+
+
+def selecting_expressions(tm: TableMapping, is_link_column: IdentifierTest) -> list[str]:
+    """The SQL of ``selecting_view``: the filter, the dedup order in the window the compiler
+    writes it in, and every join condition (a link left out reads as TRUE)."""
+    view = selecting_view(tm, is_link_column)
+    out = [view.where] if view.where and view.where.strip() else []
+    if view.dedup_order and view.dedup_order.strip():
+        out.append(f"RANK() OVER (ORDER BY {view.dedup_order}\n)")  # \n: a trailing -- comment
+    return out + [j.on for j in view.joins]
+
+
+SELECTS_BY_IDENTIFIERS = (
+    "a filter, the dedup_order or a join condition may not read a direct identifier. A join may link two staged "
+    "source tables on one: a.col = b.col, both direct-identifier columns of different tables, names written "
+    "bare (no cast, quotes or parentheses), as its own condition joined to the rest by AND and outside any CASE. "
+    "Any other test needs its result staged as a column of its own, which only a person can do"
+)
+
+
 def _pii_loaded(tm: TableMapping, profile: SourceProfile | None, privacy: PrivacyConfig) -> list[str]:
     """Direct-identifier columns whose values a mapping loads into the CDM (``loading_view``)."""
     return pii_references(loading_view(tm), profile, privacy)
+
+
+def _pii_selecting(tm: TableMapping, profile: SourceProfile | None, privacy: PrivacyConfig) -> list[str]:
+    """Direct-identifier columns that decide which rows a mapping loads (``selecting_view``)."""
+    pii = pii_columns(profile, privacy)
+    return pii_references(selecting_view(tm, lambda t, c: c in pii.get(t, set())), profile, privacy)
 
 
 def loaded_expressions(tm: TableMapping) -> list[str]:
@@ -388,33 +727,42 @@ def loaded_expressions(tm: TableMapping) -> list[str]:
 
 def _pii_loaded_db(
     tables: list[TableMapping], profile: SourceProfile | None, privacy: PrivacyConfig | None,
-    conn: psycopg.Connection, schemas: Schemas, prior: list[SpecIssue], cfg: ProjectConfig | None = None,
-) -> list[SpecIssue]:
-    """Direct-identifier columns that the mappings load into the CDM, as the database records
-    what their values read (``pii_reads``): it also finds the reads that ``_pii_loaded`` cannot
-    see in the text. A mapping that cannot be checked is refused. Mappings of a target table
-    that already has an error are left until it is fixed."""
+    conn: psycopg.Connection, schemas: Schemas, cfg: ProjectConfig | None = None,
+) -> tuple[list[SpecIssue], list[TableMapping]]:
+    """Direct-identifier columns that the mappings load into the CDM or select their rows by, as
+    the database records what their SQL reads (``pii_reads``): it also finds the reads that
+    ``_pii_loaded`` and ``_pii_selecting`` cannot see in the text. A mapping that cannot be
+    checked is refused. Returns the issues and the refused mappings, which nothing may plan."""
     pii = pii_columns(profile, privacy or PrivacyConfig())
-    failed = {i.target_table for i in prior if i.severity == "error"}
+
+    def is_identifier(table: str, column: str) -> bool:
+        return column in pii.get(table, set())
+
+    profiled = [t.name for t in profile.tables] if profile else None
     out: list[SpecIssue] = []
+    refused: list[TableMapping] = []
     for tm in tables:
-        if tm.target_table in failed:
-            continue
         try:
-            read = identifier_reads(conn, schemas, tm, loaded_expressions(tm),
-                                    lambda table, column: column in pii.get(table, set()), cfg,
-                                    profiled=[t.name for t in profile.tables] if profile else None)
+            read = identifier_reads(conn, schemas, tm, loaded_expressions(tm), is_identifier, cfg, profiled=profiled)
+            selecting = identifier_reads(conn, schemas, tm, selecting_expressions(tm, is_identifier), is_identifier,
+                                         cfg, profiled=profiled)
         except IdentifierCheckError as e:
             _stop_on_lock_wait(e.__cause__)
             out.append(SpecIssue(severity="error", target_table=tm.target_table, message=(
-                f"could not check which source columns its values read ({e}); a mapping that may load a direct "
-                "identifier is refused until the check can run")))
+                f"could not check which source columns its SQL reads ({e}); a mapping that may load a direct "
+                "identifier, or select its rows by one, is refused until the check can run")))
+            refused.append(tm)
             continue
         if read:
             out.append(SpecIssue(severity="error", target_table=tm.target_table, message=(
                 f"loads direct identifier column(s) {', '.join(read)} into the CDM; direct identifiers must never be "
                 "loaded (leave these fields unmapped or NULL)")))
-    return out
+        if selecting:
+            out.append(SpecIssue(severity="error", target_table=tm.target_table, message=(
+                f"selects its rows by direct identifier column(s) {', '.join(selecting)}; {SELECTS_BY_IDENTIFIERS}")))
+        if read or selecting:
+            refused.append(tm)
+    return out, refused
 
 
 def _scope_db(
@@ -753,6 +1101,10 @@ def _static_mapping(
             warn(f"kind '{fm.kind}' yields a concept_id but '{f.name}' is not a concept field", f.name)
         if fm.kind == "auto_id" and not f.is_pk:
             err(f"auto_id is only allowed on the primary key ({table.primary_key or 'this table has none'})", f.name)
+        if fm.kind in ("person_id", "visit_id") and (fm.expression or "").strip():
+            grammar = key_grammar_issue(fm.expression, aliases=[tm.source.alias, *(j.alias for j in tm.joins)])
+            if grammar:
+                err(grammar, fm.target_field)
         if fm.kind == "visit_id" and spec.visit_key is None:
             err("kind visit_id needs a visit_key in the spec", f.name)
         if fm.kind == "person_id" and f.name != "person_id":
@@ -787,6 +1139,9 @@ def _static_mapping(
             f"loads direct identifier column(s) {', '.join(pii)} into the CDM; direct identifiers must never be "
             "loaded (leave these fields unmapped or NULL)"
         )
+    selecting = _pii_selecting(tm, cat.profile, privacy)
+    if selecting:
+        err(f"selects its rows by direct identifier column(s) {', '.join(selecting)}; {SELECTS_BY_IDENTIFIERS}")
 
     # tables and aliases
     aliases: dict[str, str] = {tm.source.alias.lower(): tm.source.table}
@@ -843,11 +1198,31 @@ def _static_mapping(
                 reported.add((alias, column))
                 err(f"column '{alias}.{column}' does not exist in source table '{src}'", field)
 
+    # a key field's columns as PostgreSQL resolves them (quoted, spaced): a name that is not a
+    # column of its alias's table could be a function over the whole row in attribute notation
+    for fm in tm.fields:
+        if fm.kind not in ("person_id", "visit_id") or key_grammar_issue(fm.expression, aliases=aliases):
+            continue
+        for alias, column in dict.fromkeys(key_column_refs(fm.expression)):
+            src = _staged_name(aliases[alias or ""])
+            if src is None:
+                err(f"key column '{alias}.{column}' is not read from a source table: a key names a source "
+                    f"record and reads only columns of the staged source tables", fm.target_field)
+                continue
+            if (alias, column.lower()) in reported or not cat.available:
+                continue  # reported above, as alias.column; or no catalog to check it against
+            cols = cat.columns(src)
+            if cols is not None and column.lower() not in cols:
+                err(f"key column '{alias}.{column}' is not a column of '{src}' (a key reads columns, "
+                    f"never a whole row or a function)", fm.target_field)
+
     # conversions: the build makes those of column / expression fields and the WHERE tolerant; keys,
     # lookups and join conditions are evaluated as written
     for fm in tm.fields:
         if not fm.expression or fm.kind not in ("column", "expression", *_KEY_KINDS):
             continue
+        if fm.kind in ("person_id", "visit_id") and key_grammar_issue(fm.expression, aliases=aliases):
+            continue  # refused above, with any conversion in it: no advice on writing one
         label = "expression" if fm.kind in ("column", "expression") else f"{fm.kind} expression"
         for severity, msg in _conversion_problems(fm.expression, label, hard=fm.kind in _KEY_KINDS,
                                                   aliases=aliases, cat=cat):
@@ -889,12 +1264,20 @@ def _static_spec(spec: ETLSpec, cat: _SourceCatalog) -> list[SpecIssue]:
             continue
         unsafe = _key_sql_problems(key)
         issues += [SpecIssue(severity="error", message=f"{what}: {x}") for x in unsafe]
+        grammar = key_grammar_issue(key.expression, table=key.table)
+        if grammar:
+            issues.append(SpecIssue(severity="error", message=f"{what}: {grammar}"))
+            continue  # a conversion inside it is refused with it, so no advice on writing one
         if unsafe:
+            continue
+        if _staged_name(key.table) is None:
+            issues.append(SpecIssue(severity="error", message=f"{what} table '{key.table}' is not a source table: "
+                                    "a key names a source record and reads only a staged source table"))
             continue
         issue = _check_source_table(cat, key.table, None, f"{what} table")
         if issue:
             issues.append(issue)
-        elif cat.available and _staged_name(key.table) is not None:
+        elif cat.available:
             issues += _key_columns(key, cat, what)
         for severity, msg in _conversion_problems(key.expression, what, hard=True,
                                                   formats=_bare_formats(key.expression, key.table, cat)):
@@ -1140,17 +1523,17 @@ def _key_source_issues(spec: ETLSpec) -> list[SpecIssue]:
                 severity="warning", target_table=tm.target_table, target_field=fm.target_field,
                 message=f"the visit key is written as {' '.join((fm.expression or '').split())}, in another form "
                 f"than the visit keys ({'; '.join(shapes.values())}): a record links to its visit only when both give "
-                "exactly the same text (same case, padding, separators, prefix and date format)"))
+                "exactly the same text (same case, padding, separators, prefix and date format); a key cannot "
+                "normalise text, so use a column that holds the same text"))
     return issues
 
 
 def _key_columns(key: KeySpec, cat: _SourceCatalog, what: str) -> list[SpecIssue]:
-    """A key over a single bare column must name an existing column."""
-    expr = key.expression.strip()
+    """Every column a key reads must exist in its table (a name that is not one could be a
+    function in attribute notation)."""
     cols = cat.columns(_staged_name(key.table) or key.table) or set()
-    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", expr) and expr.lower() not in cols:
-        return [SpecIssue(severity="error", message=f"{what} column '{expr}' does not exist in '{key.table}'")]
-    return []
+    return [SpecIssue(severity="error", message=f"{what} column '{column}' does not exist in '{key.table}'")
+            for column in dict.fromkeys(c for _, c in key_column_refs(key.expression)) if column.lower() not in cols]
 
 
 # --------------------------------------------------------------------------------------
@@ -1378,9 +1761,11 @@ def validate_table_mapping(
         if not any(i.severity == "error" for i in issues):
             scope, _, _ = _scope_db([tm], [], conn, schemas, cfg)
             issues += scope
-            if not scope:
-                issues += _explain_all(spec, [tm], [], conn, schemas, keys=False, cfg=cfg)
-                issues += _pii_loaded_db([tm], profile, privacy, conn, schemas, issues, cfg)
+            if not scope:  # then the identifiers: an EXPLAIN's errors and estimates can tell what a filter found
+                identifiers, refused = _pii_loaded_db([tm], profile, privacy, conn, schemas, cfg)
+                issues += identifiers
+                if not refused:
+                    issues += _explain_all(spec, [tm], [], conn, schemas, keys=False, cfg=cfg)
     return issues
 
 
@@ -1421,6 +1806,9 @@ def validate_spec(
         scope, refused_tables, refused_keys = _scope_db(clean, keys, conn, schemas, cfg)
         issues += scope
         clean = [tm for tm in clean if not any(tm is r for r in refused_tables)]
+        # then the identifiers: an EXPLAIN's errors and estimates can tell what a filter found
+        identifiers, refused_tables = _pii_loaded_db(clean, profile, privacy, conn, schemas, cfg)
+        issues += identifiers
+        clean = [tm for tm in clean if not any(tm is r for r in refused_tables)]
         issues += _explain_all(spec, clean, customs, conn, schemas, cfg=cfg, refused_keys=refused_keys)
-        issues += _pii_loaded_db(clean, profile, privacy, conn, schemas, issues, cfg)
     return issues

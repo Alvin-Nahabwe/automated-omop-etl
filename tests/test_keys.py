@@ -1069,21 +1069,24 @@ def test_repair_keeps_visit_keys_and_fixes_keys_that_never_ran(repair_env):
         return update({"target_table": "condition_occurrence", "target_field": field, "kind": kind,
                        "expression": expression, "rationale": "x"})
 
-    # making visit keys NULL hides the records that lost their visit from the link checks: refused
-    for kind, expression in (("visit_id", "NULLIF(d.visit_id, d.visit_id)"),
-                             ("visit_id", "CASE WHEN d.visit_id ~ '^X' THEN d.visit_id END"), ("constant", "NULL")):
-        out = edit("visit_occurrence_id", kind, expression)
-        assert out.startswith("REJECTED: it would take the visit key away from"), (expression, out)
+    # making visit keys NULL hides the records that lost their visit from the link checks: refused,
+    # a key that tests a value by the key grammar, a NULL constant by the record-drop guard
+    for expression in ("NULLIF(d.visit_id, d.visit_id)", "CASE WHEN d.visit_id ~ '^X' THEN d.visit_id END"):
+        out = edit("visit_occurrence_id", "visit_id", expression)
+        assert out.startswith("REJECTED:") and "a key is written only from columns" in out, (expression, out)
+    out = edit("visit_occurrence_id", "constant", "NULL")
+    assert out.startswith("REJECTED: it would take the visit key away from"), out
     assert state.actions == []
-    # another form of the key is applied (the link checks count what it links); a blank or NA-marker
-    # key is no key, and may become NULL
-    assert edit("visit_occurrence_id", "visit_id", "upper(d.visit_id)").startswith("OK:")
-    execute(state.conn, f"UPDATE {state.schemas.src}.diagnoses SET visit_id = 'NA' WHERE icd10 LIKE 'A%'")
-    state.conn.commit()
-    assert edit("visit_occurrence_id", "visit_id", "NULLIF(upper(d.visit_id), 'NA')").startswith("OK:")
+    # another form of the key is applied (the link checks count what it links); a key is written
+    # without functions, so normalising it or turning an NA marker into no key is refused (NA markers
+    # are staged as NULL by source.na_values)
+    assert edit("visit_occurrence_id", "visit_id", "d.visit_id::text").startswith("OK:")
+    for expression in ("upper(d.visit_id)", "NULLIF(upper(d.visit_id), 'NA')", "trim(d.visit_id)"):
+        out = edit("visit_occurrence_id", "visit_id", expression)
+        assert out.startswith("REJECTED:") and "a key is written only from columns" in out, (expression, out)
     # a person key may not change while the mapping loads records; once it cannot run at all (a
     # misspelled column), fixing it re-attributes nothing
-    out = edit("person_id", "person_id", "trim(d.individual_id)")
+    out = edit("person_id", "person_id", "'P:' || d.individual_id")
     assert out.startswith("REJECTED: it changes the person key"), out
     cond = state.spec.mapping_for("condition_occurrence")
     next(f for f in cond.fields if f.target_field == "person_id").expression = "d.individualid"

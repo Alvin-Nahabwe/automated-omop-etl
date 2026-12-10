@@ -31,18 +31,66 @@ BASE_HEADERS = {
 }
 
 
+SECRET_KEY_MIN = 32
+
+
+class SecretKeyError(ValueError):
+    """The session-signing key is unusable. The message never holds the key."""
+
+
+def _printable_ascii(key: str) -> bool:
+    return all(" " <= c <= "~" for c in key)
+
+
 def load_secret_key(data_dir: Path, env_value: str | None = None) -> str:
-    """The session-signing key: from the environment, else ``<data_dir>/secret_key`` (created once)."""
+    """The session-signing key: from the environment, else ``<data_dir>/secret_key`` (created once).
+
+    The file holds at least ``SECRET_KEY_MIN`` printable ASCII characters, spaces and line ends
+    around them aside; every key this code generates does. Anything at that path that is not such a
+    file (a link to nothing, a directory, a pipe, a file that cannot be read) is refused and never
+    replaced: a new key signs everyone out, and a damaged key is something the site's owner should
+    see. No message holds the key.
+    """
     if env_value:
-        if len(env_value) < 32:
-            raise ValueError("OMOP_AGENT_WEB_SECRET must be at least 32 characters")
+        if len(env_value.strip()) < SECRET_KEY_MIN:
+            raise SecretKeyError(
+                f"OMOP_AGENT_WEB_SECRET must hold at least {SECRET_KEY_MIN} characters besides spaces"
+            )
         return env_value
     path = Path(data_dir) / "secret_key"
-    if path.exists():
-        return path.read_text().strip()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    fix = (
+        "Delete it to generate a new one (which signs everyone out), or put a key of at least "
+        f"{SECRET_KEY_MIN} printable characters in its place, for example from `openssl rand -hex 32`, "
+        "readable only by the account the app runs as."
+    )
+    try:
+        present = path.is_symlink() or path.exists()
+        if present and not path.is_file():  # a link to nothing or to itself, a directory, a pipe
+            raise SecretKeyError(f"The session key file {path} is not a file the app can read a key from. {fix}")
+        raw = path.read_bytes() if present else None
+    except OSError as e:
+        raise SecretKeyError(f"The session key file {path} cannot be read ({e.strerror or type(e).__name__}). {fix}") from None
+    if raw is not None:
+        try:
+            key = raw.decode("ascii").strip()
+        except UnicodeDecodeError:
+            key = None
+        if key is None or not _printable_ascii(key):
+            raise SecretKeyError(
+                f"The session key file {path} holds characters other than printable ASCII. {fix}"
+            ) from None
+        if len(key) < SECRET_KEY_MIN:
+            raise SecretKeyError(f"The session key file {path} holds a key shorter than {SECRET_KEY_MIN} characters. {fix}")
+        return key
     key = secrets.token_urlsafe(48)
-    atomic_write_text(path, key + "\n", mode=0o600)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(path, key + "\n", mode=0o600)
+    except OSError as e:
+        raise SecretKeyError(
+            f"The session key file {path} could not be created ({e.strerror or type(e).__name__}). Make "
+            f"{path.parent} writable by the account the app runs as, or set OMOP_AGENT_WEB_SECRET."
+        ) from None
     return key
 
 

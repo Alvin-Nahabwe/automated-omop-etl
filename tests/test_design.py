@@ -14,7 +14,7 @@ from omop_agent.config import PrivacyConfig, ProjectConfig
 from omop_agent.db import Schemas, execute, fetch_all, list_columns, list_tables, row_count, scalar
 from omop_agent.design.designer import DESIGN_SYSTEM, design_etl, reference_concepts_text
 from omop_agent.design.render import render_spec_md
-from omop_agent.design.validate import SpecIssue, sql_safety_issues, validate_spec, validate_table_mapping
+from omop_agent.design.validate import KEY_GRAMMAR, SpecIssue, sql_safety_issues, validate_spec, validate_table_mapping
 from omop_agent.llm import LLMError, LLMUnavailable, NullLLM, ReplayLLM
 from omop_agent.llm.replay import save_recording
 from omop_agent.models import (
@@ -26,6 +26,8 @@ from omop_agent.models import (
     PlannedTable,
     SourceAnnotations,
     SourceProfile,
+    SourceTableRef,
+    KeySpec,
     TablePlan,
     TableProfile,
 )
@@ -445,11 +447,12 @@ def test_conversion_issues():
     spec.mapping_for("death").joins.append(JoinSpec(table="individuals", alias="i", join_type="left",
                                                     on="i.individual_id = x.individual_id AND i.dob::date < now()"))
     assert any("join 'i' condition: i.dob::date reads i.dob" in m for m in _issues(spec, "error", "death"))
-    spec = ref.model_copy(update={"person_key": ref.person_key.model_copy(update={"expression": "dob::date"})})
-    assert any(m.startswith("person_key: dob::date reads dob") for m in _issues(spec, "error"))
-    # so does try_date without a template, and custom SQL, which runs as written
-    spec = ref.model_copy(update={"person_key": ref.person_key.model_copy(update={"expression": "{etl}.try_date(dob)"})})
-    assert any(m.startswith("person_key: {etl}.try_date(dob) reads dob") for m in _issues(spec, "error"))
+    # a key converts nothing: the key grammar refuses a conversion in it, and gives no advice on one
+    for expression in ("dob::date", "{etl}.try_date(dob)"):
+        spec = ref.model_copy(update={"person_key": ref.person_key.model_copy(update={"expression": expression})})
+        msgs = [m for m in _issues(spec, "error") + _issues(spec, "warning") if m.startswith("person_key")]
+        assert msgs and all(KEY_GRAMMAR in m for m in msgs), (expression, msgs)
+    # so does custom SQL, which runs as written
     spec = ref.model_copy(update={"custom_sql": [CustomSQL(
         name="deaths_too", target_table="death", sql="INSERT INTO {cdm}.death (person_id, death_date, death_type_concept_id) "
         "SELECT pm.person_id, d.dod::date, 32879 FROM {src}.\"deaths\" d JOIN {etl}.person_map pm ON pm.source_value = "
@@ -477,8 +480,8 @@ def test_conversion_issues():
     assert any("is left as written by the build (the template is not a literal)" in m
                for m in _issues(spec, "warning", "person", "birth_datetime"))
     spec = ref.model_copy(update={"person_key": ref.person_key.model_copy(update={"expression": "individual_id::int"})})
-    assert any("person_key: individual_id::int is evaluated as written" in m and "{etl}.try_integer" in m
-               for m in _issues(spec, "warning"))
+    assert any(m.startswith("person_key") and KEY_GRAMMAR in m for m in _issues(spec, "error"))
+    assert not any("try_integer" in m for m in _issues(spec, "warning"))
     spec = ref.model_copy(deep=True)
     spec.mapping_for("drug_exposure").joins.append(JoinSpec(
         table="clinic_visits", alias="cv", join_type="left", on="cv.visit_id = p.visit_id AND cv.visit_date::date = "
@@ -488,16 +491,16 @@ def test_conversion_issues():
     spec = set_field(ref, "condition_occurrence", "condition_concept_id", expression="d.icd10::int")
     assert any("vocab_code expression: d.icd10::int is evaluated as written" in m
                for m in _issues(spec, "warning", "condition_occurrence", "condition_concept_id"))
-    # the uncounted functions are the way to write such a key
+    # the uncounted functions drop the records whose key they cannot read: a key does not use them
+    for expression in ("{etl}.try_integer(individual_id)", "{etl}.try_date(dob, 'DD/MM/YYYY')::text"):
+        spec = ref.model_copy(update={"person_key": ref.person_key.model_copy(update={"expression": expression})})
+        assert any(m.startswith("person_key") and KEY_GRAMMAR in m for m in _issues(spec, "error")), expression
+    # the person mapping writing the key in another form than the person_key: its keys are another
+    # source of the person id map, which is reported
     spec = ref.model_copy(update={"person_key": ref.person_key.model_copy(update={
-        "expression": "{etl}.try_integer(individual_id)"})})
-    assert not any(m.startswith("person_key") for m in _issues(spec, "warning") + _issues(spec, "error"))
-    # (the person mapping now writes the key in another form than the person_key: its keys are
-    # another source of the person id map, which is reported)
+        "expression": "'P:' || individual_id"})})
+    assert not any(m.startswith("person_key") for m in _issues(spec, "error"))
     assert any("writes the key as i.individual_id, not as the person_key" in m for m in _issues(spec, "warning"))
-    spec = ref.model_copy(update={"person_key": ref.person_key.model_copy(update={
-        "expression": "{etl}.try_date(dob, 'DD/MM/YYYY')::text"})})
-    assert not any(m.startswith("person_key") for m in _issues(spec, "warning") + _issues(spec, "error"))
     # (the person mapping now writes the key in another form than the person_key: its keys are
     # another source of the person id map, which is reported)
     assert any("writes the key as i.individual_id, not as the person_key" in m for m in _issues(spec, "warning"))
@@ -544,9 +547,13 @@ def test_direct_identifiers_are_not_loaded():
     spec = set_field(load_ref(), "person", "person_source_value", expression="i.first_name || ' ' || i.last_name")
     issues = validate_spec(spec, profile)
     assert has(issues, "person", None, "loads direct identifier column(s) individuals.first_name, individuals.last_name")
-    # identifiers in filters, join conditions and id-map keys are not loaded into the CDM
+    # a filter may not read one either: it decides which records the CDM gets
     spec = _replace(load_ref(), "death", joins=[JoinSpec(table="individuals", alias="q", on="q.individual_id = x.individual_id")],
                     where="q.phone IS NOT NULL")
+    assert has(validate_spec(spec, profile), "death", None, "selects its rows by direct identifier column(s) individuals.phone")
+    # an id-map key may (its value goes to the id map, the CDM gets the integer id)
+    spec = set_field(load_ref(), "death", "person_id", expression="x.individual_id || q.phone")
+    spec = _replace(spec, "death", joins=[JoinSpec(table="individuals", alias="q", on="q.individual_id = x.individual_id")])
     assert errors(validate_spec(spec, profile)) == []
     # privacy.pii_columns applies without a profile too
     spec = set_field(load_ref(), "person", "gender_source_value", expression="i.village")
@@ -557,6 +564,245 @@ def test_direct_identifiers_are_not_loaded():
     spec = set_field(load_ref(), "death", "cause_source_value",
                      expression="(SELECT MIN(q.phone) FROM {src}.individuals q WHERE q.individual_id = x.individual_id)")
     assert has(validate_spec(spec, profile), "death", "cause_source_value", "direct identifier column 'individuals.phone'")
+
+
+@pytest.mark.parametrize("expression", [
+    "CASE WHEN q.phone LIKE '07%' THEN x.individual_id END",  # drops the records the test fails
+    "NULLIF(x.individual_id, '')",
+    "x.individual_id || NULLIF(q.phone, '0722000000')",
+    "upper(x.individual_id)",
+    "x.individual_id || (SELECT 'a')",
+    "x.individual_id || current_user",
+    "x.individual_id || NULL",
+    "x.individual_id = q.individual_id",
+    "x.individual_id::int",
+    "CAST(x.individual_id AS integer)",
+    "COALESCE(x.individual_id, q.phone LIKE '07%')",
+    "x.individual_id -- a comment",
+    "E'EMR:' || x.individual_id",
+    "$$EMR:$$ || x.individual_id",
+    "x.individual_id || 1",
+    "x.individual_id ||",
+    "(x.individual_id",
+    "x.individual_id[1]",
+    "COALESCE()",
+    "x..individual_id",
+    "x.individual_id /* none */",
+], ids=["case", "nullif", "concat-nullif", "function", "subquery", "session-value", "null", "comparison",
+        "cast-int", "cast-call-int", "coalesce-test", "comment", "escape-string", "dollar-string", "number",
+        "dangling-concat", "unbalanced", "subscript", "empty-coalesce", "double-dot",
+        "block-comment"])
+def test_a_key_field_never_tests_a_value(expression):
+    """A person or visit key names a record: the build joins it to the id map, so a key that is
+    NULL for some values drops those records, as a filter would. It is written only from columns,
+    text, ||, COALESCE and casts to text, whatever it reads."""
+    spec = set_field(load_ref(), "death", "person_id", expression=expression)
+    spec = _replace(spec, "death", joins=[JoinSpec(table="individuals", alias="q", on="q.individual_id = x.individual_id")])
+    assert has(validate_spec(spec, demo_profile()), "death", "person_id", KEY_GRAMMAR), expression
+    spec = set_field(load_ref(), "drug_exposure", "visit_occurrence_id", expression=expression.replace("x.", "p."))
+    assert has(validate_spec(spec), "drug_exposure", "visit_occurrence_id", KEY_GRAMMAR), expression
+
+
+@pytest.mark.parametrize("expression", [
+    "x.individual_id",
+    "'EMR:' || x.individual_id",
+    "COALESCE(x.individual_id, 'EMR:' || q.individual_id)",
+    "x.individual_id::text",
+    "x.individual_id :: varchar",
+    "CAST(x.individual_id AS text)",
+    '"x"."individual_id"',
+    "(x.individual_id)",
+    "'it''s:' || x.individual_id",
+])
+def test_a_key_field_may_be_built_from_columns_and_text(expression):
+    spec = set_field(load_ref(), "death", "person_id", expression=expression)
+    spec = _replace(spec, "death", joins=[JoinSpec(table="individuals", alias="q", on="q.individual_id = x.individual_id")])
+    assert not any(KEY_GRAMMAR in i.message for i in validate_spec(spec, demo_profile())), expression
+
+
+def test_the_spec_keys_never_test_a_value():
+    spec = load_ref().model_copy(deep=True)
+    spec.person_key = KeySpec(table="individuals", expression="CASE WHEN phone LIKE '07%' THEN individual_id END")
+    assert any(KEY_GRAMMAR in i.message and i.message.startswith("person_key") for i in validate_spec(spec))
+    spec = load_ref().model_copy(deep=True)
+    spec.visit_key = KeySpec(table="clinic_visits", expression="NULLIF(visit_id, '')")
+    assert any(KEY_GRAMMAR in i.message and i.message.startswith("visit_key") for i in validate_spec(spec))
+
+
+@pytest.mark.parametrize("expression, why", [
+    ("x", "whole row"),                      # the death row cast to text: every column, no column of it
+    ('"x"', "whole row"),
+    ("individual_id", "unqualified"),        # in a mapping, a column is alias.column
+    ("x.ctid", "system column"),
+    ("'EMR:'", "no column"),                 # every record the same key
+    ("''", "no column"),
+    ("(" * 400 + "x.individual_id" + ")" * 400, "nesting"),
+    ("z.individual_id", "undeclared"),
+    ("x.ann\u00e9e", "non-ASCII"),
+    ("COALESCE('EMR:', x.individual_id)", "constant first"),  # never NULL, so always 'EMR:'
+    ("COALESCE('', x.individual_id) || 'a'", "constant first"),
+    # every record without the column would share one key: unrelated people merged into one
+    ("COALESCE(x.individual_id, 'UNKNOWN')", "constant fallback"),
+    ("'P:' || COALESCE(x.individual_id, q.individual_id, '')", "constant fallback"),
+    # the same inside ||: every record without x.individual_id gets the key of q's column alone
+    ("q.individual_id || COALESCE(x.individual_id, 'UNKNOWN')", "constant fallback"),
+    ("x.individual_id || coalesce(q.individual_id, '')", "constant fallback"),
+    ("CAST(COALESCE(x.individual_id, 'U') AS text) || q.individual_id", "constant fallback"),
+], ids=["alias", "quoted-alias", "unqualified", "ctid", "constant", "empty-text", "deep-nesting", "undeclared",
+        "non-ascii", "coalesce-constant", "coalesce-constant-concat", "coalesce-fallback",
+        "coalesce-fallback-concat", "coalesce-fallback-in-concat", "coalesce-empty-suffix",
+        "coalesce-fallback-cast"])
+def test_a_key_names_columns_never_a_row_or_a_constant(expression, why):
+    spec = set_field(load_ref(), "death", "person_id", expression=expression)
+    spec = _replace(spec, "death", joins=[JoinSpec(table="individuals", alias="q", on="q.individual_id = x.individual_id")])
+    assert has(validate_spec(spec, demo_profile()), "death", "person_id", KEY_GRAMMAR), (why, expression)
+
+
+@pytest.mark.parametrize("key, table, expression", [
+    ("person_key", "{etl}.person_map", "source_value"),
+    ("person_key", "{etl}.person_map", "v"),  # the visit id map's own alias: the whole row as text
+    ("visit_key", "{vocab}.concept", "concept_code"),
+])
+def test_the_spec_keys_read_a_source_table_only(key, table, expression):
+    """A spec key names a source record, so its table is a staged source table, never a
+    vocabulary or ETL table (whose columns no source check covers)."""
+    spec = load_ref().model_copy(deep=True)
+    setattr(spec, key, KeySpec(table=table, expression=expression))
+    assert any(i.message.startswith(key) and "is not a source table" in i.message
+               for i in validate_spec(spec, demo_profile())), (key, table, expression)
+
+
+def test_a_key_name_that_is_not_a_column_is_refused():
+    """``x.row_to_json`` is PostgreSQL's attribute notation for ``row_to_json(x)``: the whole row."""
+    spec = set_field(load_ref(), "death", "person_id", expression="x.row_to_json")
+    assert has(validate_spec(spec, demo_profile()), "death", "person_id", "does not exist")
+    for expression in ("individuals.row_to_json", "row_to_json", "individuals", "x.individual_id"):
+        spec = load_ref().model_copy(deep=True)
+        spec.person_key = KeySpec(table="individuals", expression=expression)
+        assert any(i.message.startswith("person_key") and i.severity == "error"
+                   for i in validate_spec(spec, demo_profile())), expression
+    # the visit id map reads the key table under an alias, so a column of it is written bare
+    for key, attr in [(KeySpec(table="individuals", expression="individuals.individual_id"), "person_key"),
+                      (KeySpec(table="clinic_visits", expression="clinic_visits.visit_id"), "visit_key")]:
+        spec = load_ref().model_copy(deep=True)
+        setattr(spec, attr, key)
+        assert any(i.message.startswith(attr) and KEY_GRAMMAR in i.message
+                   for i in validate_spec(spec, demo_profile())), attr
+
+
+@pytest.mark.parametrize("expression", ['x."row_to_json"', '"x".row_to_json', "x . row_to_json", 'x."to_jsonb"'])
+def test_a_key_column_written_any_way_must_be_a_column_of_its_table(expression):
+    """However the name is written (quoted, spaced), a key field reads a column of its alias's
+    table, never a function over the whole row in attribute notation."""
+    spec = set_field(load_ref(), "death", "person_id", expression=expression)
+    assert has(validate_spec(spec, demo_profile()), "death", "person_id", "is not a column of"), expression
+
+
+@pytest.mark.parametrize("name", ["demo_etl_spec.yaml", "hdss_etl_spec.yaml"])
+def test_every_shipped_key_is_built_from_columns_and_text(name):
+    spec = ETLSpec.model_validate(yaml.safe_load((FIXTURES / name).read_text()))
+    keys = [spec.person_key.expression] + ([spec.visit_key.expression] if spec.visit_key else [])
+    keys += [f.expression for tm in spec.table_mappings for f in tm.fields if f.kind in ("person_id", "visit_id")]
+    assert len(keys) >= 13
+    assert not any(KEY_GRAMMAR in i.message for i in validate_spec(spec))
+
+
+@pytest.mark.postgres
+def test_the_words_a_key_may_not_name_are_postgresqls_reserved_words(pg):
+    """A bare word in a key is a column only if PostgreSQL does not reserve it (``null``,
+    ``current_user``): the list is the server's own."""
+    from omop_agent.design.validate import KEY_RESERVED_WORDS
+
+    conn, _ = pg
+    words = {r["word"] for r in fetch_all(conn, "SELECT word FROM pg_get_keywords() WHERE catcode IN ('R', 'T')")}
+    assert len(words) > 90
+    assert words <= KEY_RESERVED_WORDS, sorted(words - KEY_RESERVED_WORDS)
+
+
+@pytest.mark.parametrize("update", [
+    {"where": "i.first_name = 'Amina'"},
+    {"where": "i.dob IS NOT NULL AND length(i.phone) > 9"},
+    {"dedup_order": "i.phone DESC"},
+    {"dedup_order": "i.dob DESC, i.last_name"},
+], ids=["where", "where-conjunct", "dedup", "dedup-second-key"])
+def test_rows_are_not_selected_by_direct_identifiers(update):
+    """A filter or the dedup order decides which source records reach the CDM: one that reads a
+    direct identifier tests its values, and the counts and checks of the build tell the result."""
+    spec = _replace(load_ref(), "person", **update)
+    assert has(validate_spec(spec, demo_profile()), "person", None, "selects its rows by direct identifier column(s)"), update
+
+
+# record numbers flagged as identifiers in two different tables, as a clinic's patient number is
+_LINKED = PrivacyConfig(pii_columns=["individuals.individual_id", "deaths.individual_id"])
+
+
+@pytest.mark.parametrize("on, refused", [
+    ("q.individual_id = x.individual_id", False),  # a link: identifier columns of two different tables
+    ("Q.INDIVIDUAL_ID = X.Individual_Id", False),
+    ("q.individual_id = x.individual_id AND x.dod > '2000-01-01'", False),
+    ("q.individual_id = x.individual_id AND x.dod BETWEEN '2000-01-01' AND '2030-01-01'", False),
+    ("q.individual_id = x.individual_id AND q.phone = '0722000000'", True),
+    ("q.individual_id = x.individual_id AND q.phone LIKE '07%'", True),
+    ("q.individual_id = x.individual_id OR x.dod IS NULL", True),  # not at the top level
+    ("q.phone = q.phone", True),  # one row: NOT NULL in disguise
+    ("q.individual_id = x.individual_id AND q.phone = q2.phone", True),  # one table: q and q2 are one row
+    ("q.individual_id = x.dod", True),  # one side is not an identifier column
+    ("x.dod IS NOT NULL AND NOT q.individual_id = x.individual_id", True),
+    ("(q.individual_id = x.individual_id)", True),
+    ("x.dod BETWEEN q.phone AND q2.phone", True),
+    # (x.dod BETWEEN '2000-01-01' AND q.individual_id) = x.individual_id: the AND belongs to the BETWEEN
+    ("x.dod IS NOT NULL AND x.dod BETWEEN '2000-01-01' AND q.individual_id = x.individual_id", True),
+    ('q."individual_id" = x.individual_id', True),  # quoted: not judged as a link
+    ("CASE WHEN TRUE AND q.individual_id = x.individual_id AND TRUE THEN FALSE ELSE TRUE END", True),
+    ("ARRAY[TRUE AND q.individual_id = x.individual_id AND TRUE] = ARRAY[FALSE]", True),
+    ("q.individual_id\u2003= x.individual_id", True),  # not a space to PostgreSQL
+], ids=lambda v: str(v))
+def test_a_join_condition_may_read_a_direct_identifier_only_to_link_on_it(on, refused):
+    joins = [JoinSpec(table="individuals", alias="q2", on="q2.individual_id = x.individual_id"),
+             JoinSpec(table="individuals", alias="q", on=on)]
+    spec = _replace(load_ref(), "death", joins=joins)
+    issues = validate_spec(spec, demo_profile(), privacy=_LINKED)
+    assert has(issues, "death", None, "selects its rows by direct identifier column(s)") is refused, (on, issues)
+
+
+@pytest.mark.parametrize("joins", [
+    # a keyword PostgreSQL reads as part of a name is not an AND
+    [JoinSpec(table="clinic_visits", alias="éand", on="TRUE"),
+     JoinSpec(table="individuals", alias="q", on="x.dod BETWEEN éand.visit_date AND q.individual_id = x.individual_id")],
+    [JoinSpec(table="individuals", alias="q",
+              on="x.dod BETWEEN x . and AND q.individual_id = x.individual_id")],
+    [JoinSpec(table="individuals", alias="q",
+              on="x.dod BETWEEN x.\vand AND q.individual_id = x.individual_id")],  # read as a space or not, never split on
+], ids=["accented-and", "dotted-and", "tab-dotted-and"])
+def test_no_link_is_read_where_the_text_could_mislead(joins):
+    spec = _replace(load_ref(), "death", joins=joins)
+    privacy = PrivacyConfig(pii_columns=[*_LINKED.pii_columns, "individuals.phone"])
+    assert has(validate_spec(spec, demo_profile(), privacy=privacy), "death", None,
+               "selects its rows by direct identifier column(s)")
+
+
+def test_aliases_that_differ_only_in_case_link_nothing():
+    """The build quotes aliases as written, so q and Q are two tables to PostgreSQL: no link is
+    read from a mapping whose aliases differ only in case."""
+    from omop_agent.design.validate import selecting_expressions
+
+    tm = load_ref().mapping_for("death").model_copy(update={
+        "source": SourceTableRef(table="individuals", alias="q"),
+        "joins": [JoinSpec(table="individuals", alias="i2", on="i2.individual_id = q.individual_id"),
+                  JoinSpec(table="deaths", alias="Q", on="q.phone = i2.phone")]})
+    assert selecting_expressions(tm, lambda t, c: c in ("phone", "individual_id"))[-1] == "q.phone = i2.phone"
+
+
+def test_only_staged_source_tables_are_linked():
+    """A link joins records of the staged source; a vocabulary or ETL column is not a record
+    number, whatever its name, so comparing an identifier with it tests the identifier's value."""
+    privacy = PrivacyConfig(pii_columns=["individuals.phone", "deaths.individual_id", "concept.concept_name",
+                                         "person_map.source_value"])
+    for table, on in [("{vocab}.concept", "c.concept_name = x.individual_id AND c.concept_id = 8507"),
+                      ("{etl}.person_map", "c.source_value = x.individual_id")]:
+        spec = _replace(load_ref(), "death", joins=[JoinSpec(table=table, alias="c", on=on)])
+        issues = validate_spec(spec, demo_profile(), privacy=privacy)
+        assert has(issues, "death", None, "selects its rows by direct identifier column(s)"), (table, issues)
 
 
 def test_correlated_subquery_aliases():
@@ -643,6 +889,63 @@ def test_identifier_reads_are_found_by_the_database(staged, expression, read):
     tm = spec.mapping_for("person")
     assert has(validate_table_mapping(tm, spec, demo_profile(), conn, schemas), "person", None, read[0]), read
 
+
+
+# Rows selected by an identifier in spellings the text check does not read: the database does.
+_SELECTING_READS = [
+    {"where": 'i."phone" IS NOT NULL'},
+    {"where": "left(i::text, 200) LIKE '%07%'"},
+    {"where": "EXISTS (SELECT 1 FROM {src}.individuals z WHERE z.\"first_name\" = 'Amina')"},
+    {"dedup_order": 'i."last_name"'},
+    {"joins": [{"table": "individuals", "alias": "q", "on": "q.individual_id = i.individual_id AND q.\"phone\" > '07'"}]},
+]
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("update", _SELECTING_READS, ids=range(len(_SELECTING_READS)))
+def test_rows_selected_by_identifiers_are_found_by_the_database(staged, update):
+    conn, schemas, _ = staged
+    spec = _replace(load_ref(), "person", **update)
+    message = "selects its rows by direct identifier column(s)"
+    issues = validate_spec(spec, demo_profile(), conn, schemas)
+    assert has(issues, "person", None, message), issues
+    tm = spec.mapping_for("person")
+    assert has(validate_table_mapping(tm, spec, demo_profile(), conn, schemas), "person", None, message)
+
+
+@pytest.mark.postgres
+def test_a_link_on_identifiers_and_a_key_that_reads_one_pass_the_database(staged):
+    conn, schemas, _ = staged
+    spec = set_field(load_ref(), "death", "person_id", expression="x.individual_id || q.phone")
+    spec = _replace(spec, "death", joins=[JoinSpec(table="individuals", alias="q", on="q.individual_id = x.individual_id")])
+    # (person loads individual_id as person_source_value, which _LINKED flags: only death is judged here)
+    assert [i for i in errors(validate_spec(spec, demo_profile(), conn, schemas, privacy=_LINKED))
+            if i.target_table == "death"] == []
+    tm = spec.mapping_for("death")
+    assert errors(validate_table_mapping(tm, spec, demo_profile(), conn, schemas, privacy=_LINKED)) == []
+    # every join condition goes to the database, a quoted name alone included
+    spec = _replace(spec, "death", joins=[JoinSpec(table="individuals", alias="q",
+                                                   on='q.individual_id = x.individual_id AND "phone" > \'07\'')])
+    assert has(validate_spec(spec, demo_profile(), conn, schemas, privacy=_LINKED), "death", None, "selects its rows")
+
+
+@pytest.mark.postgres
+def test_a_mapping_refused_for_identifiers_is_not_planned(staged, monkeypatch):
+    """The validator's EXPLAIN can report what a filter found (its row estimates, a cast error
+    on a value): a mapping that selects rows by an identifier is refused before it is planned."""
+    import omop_agent.design.validate as validate
+
+    conn, schemas, _ = staged
+    planned: list[str] = []
+    explain = validate._explain_all
+    monkeypatch.setattr(validate, "_explain_all", lambda spec, tables, *a, **k: (
+        planned.extend(tm.target_table for tm in tables), explain(spec, tables, *a, **k))[1])
+    spec = _replace(load_ref(), "person", where='i."phone" IS NOT NULL')
+    assert has(validate_spec(spec, demo_profile(), conn, schemas), "person", None, "selects its rows")
+    assert "person" not in planned and "death" in planned, planned
+    planned.clear()
+    validate_table_mapping(spec.mapping_for("person"), spec, demo_profile(), conn, schemas)
+    assert planned == [], planned
 
 
 @pytest.mark.postgres
@@ -873,14 +1176,17 @@ def test_reads_of_other_columns_pass_the_database_check(staged, expression):
 
 
 @pytest.mark.postgres
-def test_identifiers_that_only_select_rows_pass_the_database_check(staged):
-    """A filter, a join condition or a person key may read an identifier: their values are not loaded."""
+def test_a_key_may_read_an_identifier_but_a_filter_may_not(staged):
+    """A person key's value goes to the id map, not the CDM, so it may read an identifier; a filter
+    or a join condition that tests one decides which records load, so it may not."""
     conn, schemas, _ = staged
-    spec = _replace(load_ref(), "death", joins=[JoinSpec(table="individuals", alias="q", on="q.phone IS NOT NULL "
-                                                         "AND q.individual_id = x.individual_id")],
-                    where="q.first_name IS NOT NULL")
-    spec = set_field(spec, "person", "person_id", expression="COALESCE(i.individual_id, i.phone)")
+    spec = set_field(load_ref(), "person", "person_id", expression="COALESCE(i.individual_id, i.phone)")
     assert errors(validate_spec(spec, demo_profile(), conn, schemas)) == []
+    spec = _replace(spec, "death", joins=[JoinSpec(table="individuals", alias="q", on="q.phone IS NOT NULL "
+                                                   "AND q.individual_id = x.individual_id")],
+                    where="q.first_name IS NOT NULL")
+    assert has(validate_spec(spec, demo_profile(), conn, schemas), "death", None,
+               "selects its rows by direct identifier column(s) individuals.first_name, individuals.phone")
 
 
 @pytest.mark.postgres
@@ -2078,3 +2384,43 @@ def test_database_errors_reach_the_designing_model_without_record_values():
     assert issue.message.endswith('"Amina Otieno"')
     issue = SpecIssue(severity="error", target_table="person", message='column "individuals" does not exist')
     assert '"individuals"' in _revision_prompt("BASE", tm, [issue], {"individuals"})
+    # a word only the model wrote (its previous mapping) is not a known name
+    tm = set_field(load_ref(), "person", "person_source_value", expression="i.Amina").mapping_for("person")
+    issue = SpecIssue(severity="error", target_table="person", message='relation "Amina" does not exist')
+    assert '"Amina"' not in _revision_prompt("BASE", tm, [issue], {"individuals"})
+
+
+def test_the_prompts_ask_for_keys_the_validator_accepts():
+    """The designing and repairing models are told the key grammar, and every key the designer's
+    prompt shows as an example is one the validator accepts."""
+    from omop_agent.design.designer import DESIGN_SYSTEM, STAGING_CONVENTIONS
+    from omop_agent.design.validate import key_grammar_issue
+    from omop_agent.quality.repair import REPAIR_SYSTEM
+
+    design = DESIGN_SYSTEM + STAGING_CONVENTIONS
+    for prompt in (design, REPAIR_SYSTEM):
+        flat = " ".join(prompt.replace("\\\n", " ").split())
+        assert "COALESCE and casts to text" in flat and "NULLIF" in flat, prompt[:200]
+        assert "COALESCE falls back to another column, never to a literal" in flat, prompt[:200]
+        assert "only columns of the source tables" in flat, prompt[:200]
+    assert "person_id, visit_id, vocab_code" not in " ".join(design.split())  # no try_* advice for keys
+    for example in ("'EMR:' || e.patient_no", "'IPD:' || a.admission_no", "v.individual_id || ':' || v.visit_no"):
+        assert example in " ".join(design.split()), example
+        assert key_grammar_issue(example, aliases=["e", "a", "v"]) is None, example
+
+
+@pytest.mark.parametrize("table", ["{vocab}.concept", "{etl}.person_map"])
+def test_a_key_reads_columns_of_the_source_tables_only(table):
+    """A key names a source record: a column of a vocabulary or ETL table cannot be checked against
+    the profile, and a name there could be a function over the whole row (``c.to_json``)."""
+    spec = set_field(load_ref(), "death", "person_id", expression="c.to_json")
+    spec = _replace(spec, "death", joins=[JoinSpec(table=table, alias="c", on="c.concept_id = 0")])
+    assert has(validate_spec(spec, demo_profile()), "death", "person_id", "source table"), table
+
+
+def test_the_columns_of_a_key_outside_the_grammar_are_never_an_empty_list():
+    from omop_agent.design.validate import key_column_refs
+
+    assert key_column_refs("x.individual_id || 'a'") == [("x", "individual_id")]
+    with pytest.raises(ValueError):
+        key_column_refs("CASE WHEN x.a = '1' THEN x.b END")

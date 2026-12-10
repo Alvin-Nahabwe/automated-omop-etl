@@ -9,6 +9,7 @@ from pathlib import Path
 
 from ..config import ProjectConfig, load_config
 from ..db import normalize_url
+from ..textclip import clip
 from ..workspace import Workspace
 
 PROJECT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -41,7 +42,7 @@ def _load(pid: str, d: Path) -> Project:
     try:
         return Project(id=pid, dir=d, cfg=load_config(d / CONFIG_NAME))
     except Exception as e:  # a broken config is shown on the page, not a server error
-        return Project(id=pid, dir=d, error=f"{type(e).__name__}: {str(e)[:400]}")
+        return Project(id=pid, dir=d, error=f"{type(e).__name__}: {clip(str(e), 400)}")
 
 
 def _written_schemas(cfg: ProjectConfig) -> set[str]:

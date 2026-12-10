@@ -38,6 +38,7 @@ import httpx
 import pydantic
 
 from ..config import LLMConfig
+from ..textclip import clip
 from ..workspace import Workspace, without_lone_surrogates
 from .base import AgentResult, AgentTool, LLMClient, LLMError, LLMUnavailable, T
 from .replay import save_recording
@@ -304,12 +305,12 @@ class OpenAICompatibleLLM(LLMClient):
         # scrubbed before it is cut, so that no head of a secret survives at the cut
         if r.status_code >= 400:
             raise LLMError(f"{stage}/{key}: the model server answered HTTP {r.status_code}: "
-                           f"{self._scrub(r.text)[:500]}") from None
+                           f"{clip(self._scrub(r.text), 500)}") from None
         try:
             data = r.json()
             data["choices"][0]["message"]
         except (ValueError, KeyError, IndexError, TypeError):
-            raise LLMError(f"{stage}/{key}: unexpected response from the model server: {self._scrub(r.text)[:500]}") from None
+            raise LLMError(f"{stage}/{key}: unexpected response from the model server: {clip(self._scrub(r.text), 500)}") from None
         return data
 
     def answer_identity(self) -> dict[str, Any] | None:

@@ -149,9 +149,10 @@ truncated to `n` characters. The `cdm_source` row is generated from `cdm_source`
 
 ### Keeping direct identifiers out of the CDM
 
-A mapping may read a direct identifier to choose rows (a filter, a join condition, a person or
-visit key resolved through the id maps), but no value it loads into a CDM field may read one
-(`loading_view` in `design/validate.py`). Which columns are identifiers comes from the reviewed
+A mapping may read a direct identifier only in a person or visit key resolved through the id maps,
+and in a join condition that links two tables on it. No value it loads into a CDM field may read
+one (`loading_view` in `design/validate.py`), and neither may its filter, its dedup order or any
+other join condition (`selecting_view`; decision of 2026-12-10 below). Which columns are identifiers comes from the reviewed
 profile and `privacy.pii_columns`; the mapper and the repair agent also apply the identifier name
 rules.
 
@@ -225,6 +226,122 @@ validator sends back to the designing model is redacted as the repair agent's er
 Not done: a database role per project, which would stop by privilege what neither check names
 (`docs/deferred.md`, row 39), and reading the compiled statement instead of one built from the
 mapping (row 40).
+
+Decision (2026-12-10): a mapping's filter, dedup order and join conditions may not read a direct
+identifier either: they decide which records load, and what a model is told about a build depends
+on that. `selecting_view` and `selecting_expressions` (`design/validate.py`) give the text check
+and the database check (`pii_reads`) the filter, the dedup order (in the window the compiler writes
+it in) and every join condition. Left out is a link: an operand of a top-level AND that reads
+`a.x = b.y`, both names written bare, between flagged columns of two different staged source
+tables. The AND of a `BETWEEN` is not a top-level AND, and a condition with an `OR` at the top
+level, a `CASE` or brackets has no link left out. Which columns may link is judged by the reviewed
+flags only (the profile and `privacy.pii_columns`); the repair agent's name rules widen what counts
+as a read of an identifier, never what counts as a link. Joining records on a clinic's record
+number stays possible; comparing it with anything else does not. The check runs where the
+identifier check on loaded values runs, and now before the mapping is planned: in the design
+validator a mapping it refuses, or cannot check, is never `EXPLAIN`ed, and in the repair agent it
+runs right after the scope check, before the edit is planned or dry-run. A spec that used to pass is
+refused at its next validation; the remedy is to stage the result of the test as its own column and
+filter on that.
+
+Decision (2026-12-10): quoted text in a database error sent to a model is kept only when it is a
+real name: a CDM or ETL table or field, a profiled source table or column, or a schema
+(`redact_error(message, *, known=...)` in `quality/repair.py`, with `known_identifiers`). Words
+the model wrote (its SQL, its previous mapping, an alias, a filter value of `count_records`) no
+longer count: an error that echoed one back would confirm a guess at a record value. The cost is
+less specific errors: a hint naming `v.visit_date` comes back withheld, because `v` is an alias.
+
+Decision (2026-12-10): a person or visit key, the spec's `person_key` and `visit_key` and every
+mapping field of kind `person_id` or `visit_id`, is written only from column references, standard
+text literals, `||`, COALESCE and casts to `text` or `varchar` (`key_grammar_issue` in
+`design/validate.py`, applied by the validator to mappings and spec keys and by the repair agent's
+`mapping_issues`). The grammar is an allowlist parsed token by token. A bare word that PostgreSQL
+reserves is not a column (`KEY_RESERVED_WORDS`, checked against `pg_get_keywords()` by a test).
+Every name must resolve to a column of a staged source table (a key names a source record; a
+vocabulary or ETL table is never read by one, joined in or as the spec key's table): in a mapping it
+is `alias.column` of a declared alias, over a key table (itself a staged source table) it is bare
+(the visit id map reads the key table under an alias of its own), and it exists in the source,
+compared as PostgreSQL reads the name, quoted or not (the validator with the profile or staging
+catalog, the repair agent against the database). A bare alias is a whole row, and `alias.f` is
+PostgreSQL's attribute notation for `f(alias)`, so neither is a column. A key is NULL wherever every
+column it reads is NULL, so it is never a value no column gave: a literal is never NULL, `||` is
+NULL when any part is, and COALESCE only when every argument is (a literal fallback would give every
+record without the column one shared key, merging people). A COALESCE that falls back to a literal
+is refused inside `||` as well, where it would key those records on the other parts alone. System
+columns are refused (they change when a table is rewritten). Why: the build joins a key to the id
+map (an inner join) and fills the map only with keys that are not NULL, so a key that tests a value
+selects records, and a key may read a direct identifier. The alternatives were a key equal to the
+spec key (it refuses 9 of the 16 key fields of the HDSS spec: a second source of people, COALESCE
+fallbacks, prefixed admission numbers) and refusing only tests inside keys (a list of what is
+refused, which a new construct passes). The rule is about the key expression; join conditions and
+filters are judged by their own rules. A key is written with COALESCE where a part may be missing.
+Normalising functions (`upper`, `trim`) never give NULL but are refused with the rest; a placeholder
+key such as `NA` is staged as NULL by `source.na_values` instead of being turned into NULL in the
+key.
+
+Decision (2026-12-10): `redact_error` fails closed on the parts of a database error it cannot split
+reliably. A record value can hold the text `DETAIL:` or `HINT:`, and the message arrives as one
+string (`db.short_error` joins PostgreSQL's fields). So everything from the first `DETAIL:` is
+withheld, a hint after it included, and a hint without a DETAIL is kept only when its start can be
+trusted (one marker, quotes balanced on both sides, PostgreSQL's sentence shape, and a message
+shorter than `short_error`'s limit: a cut can drop the quote that closes a value). Error text is
+cut with `clip` (`omop_agent/textclip.py`), which ends a cut with "…", or, in the two places that
+cut by hand (`_short` in the report, the web app's notice), marked with "…" the same way, so a cut
+text never has the shape of a hint; a test generated from the source finds any other `[:N]` slice
+(three or more digits, or a named constant), and the R log's line cut is marked the same way. The
+markers are matched as words in any case. The Java driver, whose errors the R checks record, writes
+its fields on indented lines of their own with labels translated to the JVM's language (`Detail:`,
+`Détail :`, `詳細:`, `详细：`), so everything from the first indented line that starts with a short label
+and a colon (ASCII or full-width) is withheld, a hint is kept only in an error of one line, and the
+R summary never opens on such a line; the line DatabaseConnector writes before the driver's message
+(`Error executing SQL:`) is not a field. The summary sent on is cut from R's error output only after
+the whole of it is redacted, with the project's names kept (`known_identifiers`): the server prints
+a value's line breaks as they are, so a cut made first could open inside a value. Line breaks are
+made uniform first, and the output is redacted as if a line break came before it. R's error
+output is the run's stderr alone, kept in memory and in `dqd/rscript.stderr`, so no line of the
+output can move where it starts; never `dqd/rscript.log`, whose first part is R's standard output.
+Each R run, and a check that finds R missing, removes both files first and writes the cause of
+every failure there, after R's own output, on a line of omop-agent's own (a run stopped by a
+signal is named by it in words, whatever R printed before; one that exits with an error status
+without a word of its own, the JVM's start-up lines aside, says so in words, the status being in
+the audit log; a failed run with no cause to give ends with `(end of R's output)`, so R's own last
+line is never read as a cause). That line holds no value, so the summary shows it first, as written, and redacts
+only R's output after it, which a withheld line of R's could otherwise take the cause with; the
+summary is about that run; the files
+are written whole or not at all, a file that cannot be written is recorded in the audit log with
+why and is then absent, the summary being taken from the run's output in memory, and the run still
+counts by its own outcome. Results that are not a list of checks, or hold none, are a failed run.
+A fault of omop-agent's own while reading the results is raised once the logs are kept, not
+reported as unreadable results. When the run's folder cannot be made or an earlier run's files in
+it removed, or the R script cannot be written, no R run is made and the checks fall back to the
+built-in engine, saying why. R's error output is always redacted as text that was cut: R cuts a long message itself
+(`R_WarnLength`) and marks the cut in its own language, so the cut cannot be found. With the
+older DatabaseConnector frame (`rJava::.jcall(..., "V", ...)`) the summary therefore stops at
+that frame's first quoted argument (docs/deferred.md row 58). The run's log, which the web app shows to viewers as the job log,
+carries the redacted summary, not R's output. Redaction withholds from the first doubtful quoted text through the last
+quote of the text, or to the end of the text when the text was cut (by `clip`, by the caller, at
+a field or hint marker, at a translated quotation mark, or R's error output): a cut
+can fall inside a value, after a quote the value holds. A cut can also fall inside a value that
+begins with a known name and a quote of its own, so after a cut the text after the last quoted name
+is kept only when it is one of PostgreSQL's own phrases (`does not exist`, `violates not-null
+constraint`, ...), and a hint only when nothing was cut. So when earlier output holds such text the
+summary shows what came before it rather than the last error (docs/deferred.md row 58). The
+patterns for whitespace and numbers start a match only where a run begins, so redaction time grows
+linearly with the text (a test bounds it on runs of 30,000 characters). The R run also sets the JVM's language, display language and number format to
+English, and clears a locale extension, script or variant the site gives (`JAVA_TOOL_OPTIONS`, after
+any value the site gives), so the labels and the numbers in the driver's messages are English unless
+the JVM's locale is set elsewhere (`_JAVA_OPTIONS`, R's `java.parameters`); the redaction does not depend on it, and is tested with the labels of every language the driver
+ships. Numbers and hex outside quoted names are withheld (with `0x`, with a digit, or four
+upper-case hex digits), because PostgreSQL prints some values unquoted (`chr`, `get_byte`, `unistr`,
+byte sequences in an encoding error), and so are the names PostgreSQL prints without quotes (a
+name with too many dots, a cross-database reference, an operator's name: a value cast to a name
+type). An operator's name is printed as it was given, line breaks included, to the end of the
+message, so an operator error is kept only when the rest of its message is, on one line, an
+operator between types (`integer = text`): such a name holds no space away from a dot, so it
+cannot be printed that way. A symbol alone is withheld, since a value can be one (`+++`, `+/-`). The quoting rules read English messages: from a translated
+quotation mark on (a server whose `lc_messages` is not English), the rest is withheld. The cost is
+that limits such as a `varchar` length, the numbers in the validator's own messages to the designing
+model, and the hints of errors that also carry a DETAIL no longer reach the model.
 
 ### Resuming a design that failed part-way
 
@@ -996,6 +1113,14 @@ password or query string in `llm.base_url`) is sent only over https, or over htt
 own can allow http with `llm.allow_http_key`. A server whose certificate comes from a private CA is
 reached with `llm.ca_file`: for a private address the client ignores the environment's
 certificate settings, so the CA has to be named in the project.
+
+Decision (2026-12-10): the app does not start on a session key it cannot use (`load_secret_key`,
+`web/security.py`): `OMOP_AGENT_WEB_SECRET` with fewer than 32 characters besides spaces, or a
+`data/secret_key` that is not a readable file of at least 32 printable ASCII characters. The file
+is never replaced, even when refused: a new key signs everyone out, and a key that was cut short or
+damaged is something the site's owner should see. A missing file is still generated, 0600.
+Whether to check the file's mode or how random a hand-written key is stays open
+(`docs/deferred.md`, row 62).
 
 `deploy/` packages it for one server: an image with the CLI and the app (non-root), and
 PostgreSQL 16 with `pg_trgm` and an application role that owns its database but is not a

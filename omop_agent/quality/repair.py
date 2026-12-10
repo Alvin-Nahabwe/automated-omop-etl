@@ -19,13 +19,15 @@ Privacy:
   Vocabulary tables are public reference data and are not suppressed. With
   ``privacy.send_values_to_llm: false`` only ``*_concept_id`` columns (and vocabulary tables)
   can be grouped.
-* Spec edits are rejected when their SQL fails ``sqlguard.fragment_issues``, reads a direct
-  identifier (``privacy.pii_references``), reads tables outside the staged source, vocabulary
+* Spec edits are rejected when their SQL fails ``sqlguard.fragment_issues``, loads a direct
+  identifier or selects its rows by one (``privacy.pii_references``, ``pii_reads``; only a key
+  and a join's link may read one), reads tables outside the staged source, vocabulary
   and ETL schemas, or breaks the person/visit linkage (``auto_id`` person or visit keys, a
   ``person_id`` field that bypasses the person id map).
 * Database errors shown to the model (failed ETL steps, check errors) go through
-  ``redact_error``: DETAIL is dropped, and quoted text is kept only when it is exactly a known
-  identifier; every value slot is withheld. Small violated-row counts of failed checks are
+  ``redact_error``: DETAIL is dropped, and quoted text is kept only when it is exactly a real
+  name (a CDM or ETL table or field, a profiled source table or column, a schema), never a word
+  the model wrote; every value slot is withheld. Small violated-row counts of failed checks are
   shown as ``<k``.
 
 Residual risk: exact counts over model-chosen filters allow differencing ("tracker") attacks,
@@ -53,7 +55,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..cdm.spec import load_cdm_spec
 from ..config import PrivacyConfig, ProjectConfig
-from ..db import Schemas, execute, fetch_one, rollback_only, short_error
+from ..db import SHORT_ERROR_LIMIT, Schemas, execute, fetch_one, rollback_only, short_error
+from ..textclip import clip
 from ..etl.compiler import LAYER_1_MARKER, SPEC_KINDS
 from ..etl.session import apply_session
 from ..llm.base import AgentTool, LLMClient, LLMError, LLMUnavailable
@@ -95,7 +98,14 @@ with one field mapping per CDM field. Source columns are all text, so cast expli
                condition_occurrence.visit_occurrence_id) keeps the row with NULL when there is no match;
                the required visit_occurrence primary key drops rows without a visit. A record links only
                to a visit of its own person, and only when its visit key is written exactly as in the
-               visit mapping (same text: case, padding, separators, prefix, date format).
+               visit mapping (same text: case, padding, separators, prefix, date format), from a
+               column that holds that text: a key cannot normalise text.
+               A person_id or visit_id expression is written only from alias.column references, text
+               literals, ||, COALESCE and casts to text or varchar: CASE, comparisons, NULLIF, upper,
+               trim, try_* and other functions, numbers and subqueries are refused, because a key that is
+               NULL for some values drops those records. A key reads only columns of the source tables,
+               and a COALESCE falls back to another column, never to a literal (records without the
+               column would share one key). Missing-value markers (NA, ...) are already NULL.
   auto_id      generated surrogate key (only for the table's own primary key; never for person.person_id
                or visit_occurrence.visit_occurrence_id, which come from the id maps)
   vocab_code   a code of an OMOP vocabulary: expression = the code as in concept_code, vocabulary = its
@@ -153,7 +163,8 @@ so a new mapping into condition_era or drug_era is refused (fix those records in
 tables are staged source table names (or {src}., {vocab}., {etl}.-qualified names). Spec SQL must be a
 single expression or condition: no statement separators, no catalog, file or session functions, and no
 direct identifiers (names, phone numbers, national ids, addresses, GPS): those are never loaded into the
-CDM.
+CDM, and a filter, dedup_order or join condition never tests one (a join may only link two tables on it,
+a.col = b.col).
 
 How to work:
 1. Diagnose the root cause of each failure before changing anything. Read the mapping and its compiled
@@ -686,9 +697,8 @@ def count_records(state: RepairState, inp: CountRecordsInput) -> str:
                 "FROM (SELECT COUNT(*) AS n {src} GROUP BY {g}) s"
             ).format(src=src, g=idents)
             st = _rows(state.conn, stats, [threshold, threshold, *params])[0]
-    except psycopg.Error as e:
-        values = {str(v) for f in inp.filters for v in [f.value, *f.values] if v is not None}
-        return f"ERROR: {redact_error(short_error(e), known=state.known_identifiers() | values)}"
+    except psycopg.Error as e:  # a filter value is a word the model wrote, not a name
+        return f"ERROR: {redact_error(short_error(e), known=state.known_identifiers())}"
 
     shown, withheld = int(st["shown"]), int(st["withheld"])
     lines = [label]
@@ -708,9 +718,144 @@ def count_records(state: RepairState, inp: CountRecordsInput) -> str:
 # ---- error redaction -----------------------------------------------------------------
 
 WITHHELD = "<value withheld>"
-_ERROR_DETAIL = re.compile(r"\s*DETAIL:.*?(?=\s*HINT:|$)", re.S)
-_ERROR_HINT = re.compile(r"(\s*HINT:)")
+# psycopg writes "DETAIL:" and "HINT:" (matched as words, in any case: "visit_detail:" is a name).
+# The Java driver, whose messages the R checks record, writes its fields ("Detail:", "Hint:",
+# "Where:") on indented lines of their own, with labels translated to the JVM's language
+# ("Détail :", "Подробности:", "詳細:", "详细："): any indented line that starts with a label of one to
+# three words and a colon, ASCII or full-width, starts the withheld part. Words may hold a hyphen or
+# an apostrophe, and any space or zero-width character may stand between them and before the colon.
+# A match starts only where a run of whitespace starts, so the search is linear in the message.
+# DatabaseConnector's own "  Error executing SQL:" line, which the R checks record, is not a field.
+_ERROR_SPACE = r"(?:[^\S\r\n]|[\u200b-\u200d\u2060\ufeff])"
+_ERROR_LABEL_WORD = r"[^\W\d_]+(?:['\u2019-][^\W\d_]+)*"
+_ERROR_DETAIL_START = re.compile(
+    rf"(?<!\s)\s*(?<![\w$])(?i:detail):|\n(?!{_ERROR_SPACE}+Error executing SQL:){_ERROR_SPACE}+{_ERROR_LABEL_WORD}(?:{_ERROR_SPACE}+{_ERROR_LABEL_WORD}){{0,2}}"
+    rf"{_ERROR_SPACE}*[:\uff1a]"
+)
+# earlier versions stored R's error lines stripped and joined by single spaces: from the database's
+# message on, a label of one to three words and a colon is where the Java driver's next field line was.
+# The message starts after its severity: the first word and colon after the driver's exception name,
+# in the server's language, or an English one.
+_ERROR_SEVERITY = re.compile(r"PSQLException: [^\s:]+:|\b(?:ERROR|FATAL|PANIC):|\w*Exception:")
+_ERROR_JOINED_FIELD = re.compile(
+    rf"(?<![\s\u200b-\u200d\u2060\ufeff]){_ERROR_SPACE}+({_ERROR_LABEL_WORD}(?:{_ERROR_SPACE}+{_ERROR_LABEL_WORD}){{0,2}}{_ERROR_SPACE}*[:\uff1a])")
+
+
+def split_joined_fields(text: str) -> str:
+    """``text`` with each field label after the database's message on a line of its own again, as
+    the Java driver wrote it, so that ``redact_error`` withholds from the first one."""
+    severity = _ERROR_SEVERITY.search(text)
+    if not severity:
+        return text
+    return text[: severity.end()] + _ERROR_JOINED_FIELD.sub(r"\n \1", text[severity.end() :])
+
+
+_HINT_WITHHELD = " HINT: (withheld: may contain record values)"
+# the Java driver writes a failed batch's statement with its values in it, doubling every ' inside a
+# value: "Batch entry <n> <statement> was aborted: <server message>  Call getNextException ...", or,
+# in older releases, "... was aborted.  Call getNextException ...". Its Russian, Japanese and Korean
+# translations (pgjdbc's org/postgresql/translation/messages_{ru,ja,ko}) keep the same shape.
+_BATCH_FORMS = (
+    ("Batch entry", "was aborted"),
+    ("Пакетный запрос", "прерван"),
+    ("バッチ", "はアボートしました"),
+    ("배치 항목", "이(가) 중단되었습니다"),
+)
+# words that mark a message as the driver's batch error in any language
+_BATCH_SIGNS = ("getNextException", "BatchUpdateException")
+
+
+def _words(text: str) -> str:
+    return r"\s+".join(map(re.escape, text.split()))
+
+
+# <n> is formatted for the JVM's locale: "1,000", "12.345", "1 000" (U+00A0, U+202F), "1’000"
+# (U+2019; older JDKs wrote an ASCII '), "١٬٠٠٠" (U+066C), U+2E41; the JDK 21 locales' grouping separators
+_BATCH_ENTRY = re.compile(
+    "(?i:" + "|".join(_words(a) for a, _ in _BATCH_FORMS) + ")\\s+\\d(?:[\\d,.' \u00a0\u202f\u2019\u2e41\u066c]*\\d)? "
+)
+_BATCH_SCAN = re.compile(
+    "'|\\s(?i:(?:" + "|".join(_words(b) for _, b in _BATCH_FORMS) + r")(?::|\.\s+Call getNextException|\Z))"
+)
+
+
+def _batch_statement_end(msg: str, start: int) -> int:
+    """Where the statement that starts at ``start`` ends: the first end marker outside single
+    quotes (a value can hold the words, but only inside quotes), or -1 when there is none (a cut
+    message has no end)."""
+    quoted = False
+    for m in _BATCH_SCAN.finditer(msg, start):
+        if m.group() == "'":
+            quoted = not quoted
+        elif not quoted:
+            return m.start()
+    return -1
+
+
+# a quote that can open a literal the driver writes ('x', E'x'): not an apostrophe after a letter,
+# as in French and Italian server messages ("d'une", "dell'")
+_BATCH_LITERAL = re.compile(r"(?<![^\W\d_])[Ee]?'")
+
+
+def _withhold_batch_statements(msg: str) -> str:
+    """``msg`` with each batch entry's statement withheld, to the end of ``msg`` when the
+    statement's end cannot be told apart from its values. In a batch error, the text outside the
+    statements is kept up to the first quote that can open a literal, and the rest of ``msg`` is
+    withheld: an entry in a form not recognised (another language, another number format) may
+    start there, and what follows it cannot be read."""
+    batch = any(sign in msg for sign in _BATCH_SIGNS)
+    out, pos = [], 0
+    while True:
+        m = _BATCH_ENTRY.search(msg, pos)
+        outside = msg[pos : m.start() if m else len(msg)]
+        literal = _BATCH_LITERAL.search(outside) if batch else None
+        if literal:
+            return "".join(out) + outside[: literal.start()] + WITHHELD
+        if not m:
+            return "".join(out) + outside
+        out.append(outside + msg[m.start() : m.end()] + WITHHELD)
+        pos = _batch_statement_end(msg, m.end())
+        if pos < 0:
+            return "".join(out)
+
+
+_ERROR_HINT = re.compile(r"(?<!\s)\s*(?<![\w$])(?i:hint):")
+_ERROR_HINT_SHAPE = re.compile(r"[A-Z].*\.", re.S)  # PostgreSQL's hints are sentences ending in a period
+# numbers and hex, which PostgreSQL prints unquoted for some values (chr, get_byte, encodings): a
+# number, 0x and hex digits ("0xfc"), a hex string with a digit ("12AB34"), and four or more
+# upper-case hex digits (a code point is printed as %04X: "invalid Unicode code point: ABCDEF")
+_ERROR_NUMBER = re.compile(
+    r"(?<![\w$])(?:0x[0-9A-Fa-f]+|[0-9A-F]{4,}|(?=[0-9A-Fa-f]*\d)[0-9A-Fa-f]+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?![\w$])"
+)
+# quotation marks of a translated message (lc_messages other than English): the quoting rules above
+# cannot read them, so the rest of the text is withheld
+_ERROR_FOREIGN_QUOTE = re.compile("[\u00ab\u00bb\u2018-\u201f\u2039\u203a\u300c-\u300f\uff02]")
+_ERROR_QUOTED_SPLIT = re.compile(r'("[^"]*")')
 _ERROR_OUT_OF_RANGE = re.compile(r"(out of range: )(?!\")(\S+)")
+# names PostgreSQL prints without quotes, which a value cast to a name type can be: the rest of the line
+_ERROR_UNQUOTED_NAME = re.compile(r"((?:too many dotted names\)|cross-database references are not implemented): )([^\n]+)")
+# a value read as an operator's name is printed as it was given, without quotes, to the end of the
+# message: "operator does not exist: Doe", "Doe.+ (int, int)", with space and line breaks around its
+# dots and at either end. Such a name holds no space away from a dot, so the rest of the message is
+# kept only when it is, on one line, an operator between types ("integer = text", "- text",
+# "integer public.+ integer"). A symbol alone is withheld: a value can be one ("+++", "+/-").
+_ERROR_OPERATOR = re.compile(r"(operator does not exist: |operator is not unique: |more than one operator named )"
+                             r"(.*?)(?= HINT: | DETAIL: |\Z)", re.S)
+_OPERATOR_NAME = r"[A-Za-z_][\w$]*"
+_OPERATOR_TYPE = rf"{_OPERATOR_NAME}(?:\.{_OPERATOR_NAME})?(?: {_OPERATOR_NAME})*(?:\[\])?"
+_OPERATOR_SYMBOL = r"[-+*/<>=~!@#%^&|`?]+"
+_ERROR_OPERATOR_TYPES = re.compile(
+    rf"(?:{_OPERATOR_TYPE} )?(?:{_OPERATOR_NAME}\.)?{_OPERATOR_SYMBOL} {_OPERATOR_TYPE}")
+
+
+def _operator_name(m: re.Match[str]) -> str:
+    return m.group(0) if _ERROR_OPERATOR_TYPES.fullmatch(m.group(2)) else m.group(1) + WITHHELD
+
+
+# PostgreSQL's own words after the last quoted name of a message; after a cut, anything else there can
+# be the rest of a value that began with a name and a quote of its own
+_ERROR_OWN_TAIL = re.compile(
+    r"\s*(?:(?:does not exist|already exists|violates not-null constraint|is ambiguous|not recognized)\s*)?")
 _ERROR_QUOTED = re.compile(r'"([^"]*)"')
 # PostgreSQL message fragments that may separate two quoted identifiers, e.g.
 # 'column "x" of relation "y"', 'relation "t" violates check constraint "c"'.
@@ -752,21 +897,13 @@ def known_identifiers(profile: SourceProfile | None, schemas: Schemas | None) ->
     return known
 
 
-def _context_identifiers(context: str | None) -> set[str]:
-    """Identifiers written bare in the SQL (as written and as PostgreSQL folds them). Strings,
-    comments and quoted names are left out: a quoted name can hold any text, a record value
-    included, and an error that echoes it must not pass for an identifier."""
-    out: set[str] = set()
-    for word in _IDENT.findall(strip_literals(context or "")):
-        out |= {word, word.lower()}
-    return out
-
-
-def _redact_segment(seg: str, known: set[str]) -> str:
+def _redact_segment(seg: str, known: set[str], cut: bool = False) -> str:
     """Keep quoted text only when it is exactly a known identifier in an identifier slot.
 
     Values can contain double quotes, so from the first doubtful quoted token everything up to the
-    last quote of the segment is withheld (text after it is PostgreSQL's own)."""
+    last quote of the segment is withheld (text after it is PostgreSQL's own), or, when the text was
+    cut (``cut``), everything to its end: the cut can fall inside a value, after a quote the value
+    holds, so the segment's last quote is not where the value ends."""
     if '"' not in seg:
         return seg
     tokens = list(_ERROR_QUOTED.finditer(seg))
@@ -782,27 +919,73 @@ def _redact_segment(seg: str, known: set[str]) -> str:
             break
     if start is None:
         if seg.count('"') == 2 * len(tokens):
+            end = tokens[-1].end()
+            if cut and not _ERROR_OWN_TAIL.fullmatch(seg[end:]):
+                return seg[:end] + f" {WITHHELD}"
             return seg
         start = seg.index('"')  # a stray quote: the pairing above can't be trusted
-    last = seg.rfind('"')
+    last = len(seg) if cut else seg.rfind('"')
     return seg[:start] + f'"{WITHHELD}"' + (seg[last + 1 :] if last > start else "")
 
 
-def redact_error(message: str | None, context: str | None = "", known: Iterable[str] | None = None) -> str:
+def redact_error(message: str | None, *, known: Iterable[str] | None = None, cut: bool = False) -> str:
     """A database error message with record values removed, fit for a prompt.
 
     PostgreSQL errors can quote data: ``DETAIL: Failing row contains (...)``, ``Key (id)=(42)``,
     ``invalid input syntax for type date: "31/02/1990"``, ``relation "<value>" does not exist``
-    (a value cast to ``regclass``). DETAIL sections are dropped. Quoted text (in the message and
-    in HINT) is kept only when it is exactly a known identifier - a CDM table/field name, a staged
-    source table/column, a schema name (``known``) or an identifier written in ``context`` (the
-    SQL) - and does not sit in a value slot; everything else becomes ``"<value withheld>"``.
+    (a value cast to ``regclass``), and print some values unquoted (``chr(2000000)``, byte
+    sequences). Fails closed on all three:
+
+    - everything from the first ``DETAIL:`` on is withheld, a HINT after it included (a value can
+      hold the text ``HINT:``, so where the DETAIL ends cannot be told); the markers are matched as
+      words in any case, and so is everything from the Java driver's first indented field line on,
+      whatever language its label is in (the R checks record the driver's errors);
+    - a HINT without a DETAIL is kept only where the split can be trusted: one ``HINT:`` marker,
+      an even number of quotes before it, balanced quotes in it, the shape of PostgreSQL's hints
+      (a capitalised sentence ending in a period), a message of one line (lines are cut from the R
+      checks' logs), and one short enough not to have been cut (``short_error`` keeps
+      ``SHORT_ERROR_LIMIT`` characters, and a cut can drop the quote that closes a value);
+      otherwise it is withheld;
+    - quoted text is kept only when it is exactly a real name - a CDM or ETL table or field name,
+      or one of ``known`` (``known_identifiers``: the profiled source tables and columns, the
+      schema names) - and does not sit in a value slot; everything else becomes
+      ``"<value withheld>"``. A word the model wrote (in its SQL, an alias, a filter value) is
+      never a name here: echoed back, it would confirm a guess at a record value;
+    - numbers and hex strings outside quoted names are withheld, and so is everything from a
+      translated message's quotation mark on (a server with lc_messages other than English).
     """
-    msg = _ERROR_DETAIL.sub(" DETAIL: (withheld: may contain record values)", message or "")
-    names = set(_static_identifiers()) | _context_identifiers(context) | set(known or ())
-    parts = _ERROR_HINT.split(msg)  # [message, " HINT:", hint, ...]
-    msg = "".join(p if i % 2 else _redact_segment(p, names) for i, p in enumerate(parts))
-    return _ERROR_OUT_OF_RANGE.sub(rf"\1{WITHHELD}", msg)
+    msg = _withhold_batch_statements(message or "")
+    names = set(_static_identifiers()) | set(known or ())
+    # a cut by the caller (``cut``, or "…" from ``clip``) can fall inside a value
+    clipped = cut or "\u2026" in msg
+    detail = _ERROR_DETAIL_START.search(msg)
+    hint: str | None = None
+    tail = ""
+    if detail:
+        msg, tail = msg[: detail.start()], " DETAIL: (withheld: may contain record values)"
+    else:
+        marks = list(_ERROR_HINT.finditer(msg))
+        if marks:
+            head, rest = msg[: marks[0].start()], msg[marks[0].end() :].strip()
+            if len(marks) == 1 and not clipped and len(msg) < SHORT_ERROR_LIMIT and "\n" not in msg and head.count('"') % 2 == 0 \
+                    and rest.count('"') % 2 == 0 and _ERROR_HINT_SHAPE.fullmatch(rest):
+                hint = rest
+            else:
+                tail = _HINT_WITHHELD
+            msg = head
+    foreign = _ERROR_FOREIGN_QUOTE.search(msg)
+    if foreign:
+        msg, tail = msg[: foreign.start()] + WITHHELD, tail or (_HINT_WITHHELD if hint else "")
+        hint = None
+    elif hint and _ERROR_FOREIGN_QUOTE.search(hint):
+        hint, tail = None, _HINT_WITHHELD
+    # so can a cut at a marker or at a translated quote (both shorten ``msg``): a doubtful value is
+    # then withheld to the end of the text, and so is what follows the last quoted name
+    cut_here = clipped or msg != (message or "")
+    out = _redact_segment(msg, names, cut_here) + (f" HINT: {_redact_segment(hint, names, clipped)}" if hint else "") + tail
+    out = _ERROR_UNQUOTED_NAME.sub(rf"\1{WITHHELD}", _ERROR_OUT_OF_RANGE.sub(rf"\1{WITHHELD}", out))
+    out = _ERROR_OPERATOR.sub(_operator_name, out)
+    return "".join(p if i % 2 else _ERROR_NUMBER.sub(WITHHELD, p) for i, p in enumerate(_ERROR_QUOTED_SPLIT.split(out)))
 
 
 # ---- spec edits ----------------------------------------------------------------------
@@ -810,6 +993,16 @@ def redact_error(message: str | None, context: str | None = "", known: Iterable[
 _TABLE_REF = re.compile(
     r"(?:\{(?P<ph>src|vocab|etl)\}\.)?(?:(?P<bare>[A-Za-z_][A-Za-z0-9_$]*)|\"(?P<quoted>[^\"]+)\")"
 )
+
+
+def _ref_columns(state: RepairState, ref: str) -> dict[str, str]:
+    """The columns of a table reference as the compiler emits it (empty when it is not one)."""
+    m = _TABLE_REF.fullmatch(ref.strip())
+    if not m:
+        return {}
+    schema = getattr(state.schemas, m.group("ph") or "src")
+    name = m.group("quoted") or (m.group("bare").lower() if m.group("ph") else m.group("bare"))
+    return _columns_of(state.conn, schema, name)
 
 
 def _table_ref_issue(state: RepairState, ref: str) -> str | None:
@@ -847,6 +1040,14 @@ def _pii_tokens(state: RepairState, tm: TableMapping) -> list[str]:
     return hits
 
 
+def _link_test(state: RepairState):
+    """``(table, column) -> bool``: a column a join may link on (``selecting_view``), as the
+    validator judges one: flagged by the reviewed profile or ``privacy.pii_columns``. The name
+    rules widen what counts as a read of an identifier, so they never widen what counts as a link."""
+    pii = pii_columns(state.profile, state.cfg.privacy)
+    return lambda table, column: column in pii.get(table, set())
+
+
 def _identifier_test(state: RepairState):
     """``(table, column) -> bool``: a direct identifier, as ``_pii_tokens`` judges one."""
     pii = pii_columns(state.profile, state.cfg.privacy)
@@ -866,11 +1067,20 @@ _ID_MAP_KEYS = {
 
 def mapping_issues(state: RepairState, tm: TableMapping) -> list[str]:
     """Why ``tm`` may not be applied (empty when it may); checked before compiling."""
-    from ..design.validate import loading_view
+    from ..design.validate import (SELECTS_BY_IDENTIFIERS, _staged_name, key_column_refs, key_grammar_issue,
+                                   loading_view, selecting_view)
 
     issues: list[str] = []
+    aliases = {tm.source.alias.lower(): tm.source.table, **{j.alias.lower(): j.table for j in tm.joins}}
+    keys = []  # key fields inside the grammar: their columns are checked against the tables below
     for fm in tm.fields:
         issues += [f"{fm.target_field} expression {i}" for i in fragment_issues(fm.expression)]
+        if fm.kind in ("person_id", "visit_id") and (fm.expression or "").strip():
+            grammar = key_grammar_issue(fm.expression, aliases=aliases)
+            if grammar:
+                issues.append(f"{fm.target_field} {grammar}")
+            else:
+                keys.append(fm)
     issues += [f"where {i}" for i in fragment_issues(tm.where)]
     issues += [f"dedup_order {i}" for i in fragment_issues(tm.dedup_order)]
     if tm.dedup_order:
@@ -889,17 +1099,33 @@ def mapping_issues(state: RepairState, tm: TableMapping) -> list[str]:
             issue = _table_ref_issue(state, ref)
             if issue:
                 issues.append(issue)
-        # what the mapping loads, as the validator judges it: a person or visit key resolved through the
-        # id maps, a filter, a join condition or the dedup_order may read an identifier (a clinic's
-        # patient_no keys its patients), a value field may not
+        columns: dict[str, dict[str, str]] = {}  # alias -> its table's columns, read once
+        for fm in keys:  # a name that is not a column may be a whole row or a function in attribute notation
+            for alias, column in key_column_refs(fm.expression):
+                ref = aliases[(alias or "").lower()]
+                if _staged_name(ref) is None:
+                    issues.append(f"{fm.target_field} key column '{alias}.{column}' is not read from a source "
+                                  "table: a key names a source record and reads only columns of the staged "
+                                  "source tables")
+                elif column not in columns.setdefault(ref, _ref_columns(state, ref)):
+                    issues.append(f"{fm.target_field} key column '{alias}.{column}' is not a column of its table "
+                                  "(a key reads columns, never a whole row or a function)")
+        # as the validator judges it: a person or visit key resolved through the id maps may read an
+        # identifier (a clinic's patient_no keys its patients), and a join may link two tables on one;
+        # a value field, a filter, the dedup_order or another join condition may not
         loading = loading_view(tm)
         pii = list(dict.fromkeys(pii_references(loading, state.profile, state.cfg.privacy)
                                  + _pii_tokens(state, loading)))
+        selecting = selecting_view(tm, _link_test(state))
+        selecting_pii = list(dict.fromkeys(pii_references(selecting, state.profile, state.cfg.privacy)
+                                           + _pii_tokens(state, selecting)))
     if pii:
         issues.append(
             f"loads direct-identifier (PII) column(s) {', '.join(pii)} into a CDM field; direct identifiers must never "
-            "be loaded into the CDM (a person_id or visit_id key, a filter or a join may read them)"
+            "be loaded into the CDM (only a person_id or visit_id key may read one)"
         )
+    if selecting_pii:
+        issues.append(f"selects its rows by direct identifier column(s) {', '.join(selecting_pii)}; {SELECTS_BY_IDENTIFIERS}")
     target = tm.target_table.lower()
     for fm in tm.fields:
         name = fm.target_field.lower()
@@ -911,24 +1137,30 @@ def mapping_issues(state: RepairState, tm: TableMapping) -> list[str]:
     return issues
 
 
-def loaded_identifier_issue(state: RepairState, tm: TableMapping) -> str | None:
-    """Why ``tm`` may not be applied because of the direct identifiers its values read, as the
-    database records the columns they read (``pii_reads``): it also finds the spellings
-    ``mapping_issues`` cannot see in the text (a whole row, a column alias list). Run once the
-    mapping EXPLAINs cleanly; a mapping that cannot be checked is refused."""
-    from ..design.validate import loaded_expressions
+def identifier_issue(state: RepairState, tm: TableMapping) -> str | None:
+    """Why ``tm`` may not be applied because of the direct identifiers its values read, or its
+    filter, dedup order or join conditions test, as the database records the columns they read
+    (``pii_reads``): it also finds the spellings ``mapping_issues`` cannot see in the text (a whole
+    row, a quoted name). Run right after ``scope_issue``, before anything plans or counts the
+    mapping; a mapping that cannot be checked is refused."""
+    from ..design.validate import SELECTS_BY_IDENTIFIERS, loaded_expressions, selecting_expressions
 
-    exprs = loaded_expressions(tm)
+    is_identifier = _identifier_test(state)
+    profiled = [t.name for t in state.profile.tables] if state.profile else None
     try:
-        pii = identifier_reads(state.conn, state.schemas, tm, exprs, _identifier_test(state), state.cfg,
-                               profiled=[t.name for t in state.profile.tables] if state.profile else None)
+        pii = identifier_reads(state.conn, state.schemas, tm, loaded_expressions(tm), is_identifier, state.cfg,
+                               profiled=profiled)
+        selecting = identifier_reads(state.conn, state.schemas, tm, selecting_expressions(tm, _link_test(state)),
+                                     is_identifier, state.cfg, profiled=profiled)
     except IdentifierCheckError as e:
-        why = redact_error(str(e), "\n".join(exprs), state.known_identifiers())
-        return (f"could not check which source columns its values read ({why}); a mapping that may load a direct "
-                "identifier cannot be applied until the check can run")
+        why = redact_error(str(e), known=state.known_identifiers())
+        return (f"could not check which source columns its SQL reads ({why}); a mapping that may load a direct "
+                "identifier, or select its rows by one, cannot be applied until the check can run")
     if pii:
         return (f"loads direct-identifier (PII) column(s) {', '.join(pii)} into a CDM field; direct identifiers must "
-                "never be loaded into the CDM (a person_id or visit_id key, a filter or a join may read them)")
+                "never be loaded into the CDM (only a person_id or visit_id key may read one)")
+    if selecting:
+        return f"selects its rows by direct identifier column(s) {', '.join(selecting)}; {SELECTS_BY_IDENTIFIERS}"
     return None
 
 
@@ -939,10 +1171,7 @@ def scope_issue(state: RepairState, tm: TableMapping) -> str | None:
     try:
         mapping_scope(state.conn, state.schemas, tm, state.cfg)
     except SQLScopeError as e:
-        from ..design.validate import loaded_expressions
-
-        written = [*loaded_expressions(tm), tm.where or "", tm.dedup_order or "", *(j.on for j in tm.joins)]
-        reason = redact_error(e.detail, "\n".join(written), state.known_identifiers())
+        reason = redact_error(e.detail, known=state.known_identifiers())
         return f"{SCOPE_REFUSED if e.refused else SQL_UNREADABLE}: {reason}"
     return None
 
@@ -954,9 +1183,11 @@ def validate_mapping(
     schemas: Schemas,
     cfg: ProjectConfig | None = None,
     old: TableMapping | None = None,
+    known: set[str] | None = None,
 ) -> str | None:
     """None if ``tm`` compiles and its INSERT EXPLAINs cleanly (under the build's session
-    settings), else the error. With ``old`` (the mapping ``tm`` replaces) the edit is also
+    settings), else the error, with only the names in ``known`` (``known_identifiers``) and the
+    CDM's kept in it. With ``old`` (the mapping ``tm`` replaces) the edit is also
     dry-run: a change that makes a required field whose NULL drops the row (a start date,
     year_of_birth, death_date) NULL for rows where it was not would drop those records, one that
     makes a record's visit key NULL would hide the records that lose their visit, and one that
@@ -976,7 +1207,7 @@ def validate_mapping(
             apply_session(conn, cfg)
             execute(conn, "EXPLAIN\n" + sql.rstrip().rstrip(";"))
     except psycopg.Error as e:
-        return f"EXPLAIN failed: {redact_error(short_error(e), sql, known_identifiers(None, schemas))}"
+        return f"EXPLAIN failed: {redact_error(short_error(e), known=known or known_identifiers(None, schemas))}"
     return drop_guard(old, tm, spec, conn, schemas, cfg) if old is not None else None
 
 
@@ -1313,13 +1544,13 @@ def _apply(
     if issues:
         return "REJECTED: " + "; ".join(issues)
     # before anything plans or runs the new SQL: an EXPLAIN evaluates some functions, and its
-    # errors and the guards' counts are told to the model
-    error = scope_issue(state, new_tm)
+    # errors, estimates and the guards' counts are told to the model
+    error = scope_issue(state, new_tm) or identifier_issue(state, new_tm)
     if error:
         return f"REJECTED: {error}"
     identity = identity_issues(old_tm, new_tm)
     if identity and old_tm is not None and validate_mapping(old_tm, state.spec, state.conn, state.schemas,
-                                                            state.cfg) is not None:
+                                                            state.cfg, known=state.known_identifiers()) is not None:
         identity = identity_issues(old_tm, new_tm, old_runs=False)  # it never loaded a record
     if identity:
         return (
@@ -1327,10 +1558,8 @@ def _apply(
             "by people: leave the spec as it is and describe the change you would make in your summary, for a "
             "person to decide."
         )
-    error = validate_mapping(new_tm, new_spec, state.conn, state.schemas, state.cfg, old=old_tm)
-    if error:
-        return f"REJECTED: {error}"
-    error = loaded_identifier_issue(state, new_tm)
+    error = validate_mapping(new_tm, new_spec, state.conn, state.schemas, state.cfg, old=old_tm,
+                             known=state.known_identifiers())
     if error:
         return f"REJECTED: {error}"
     state.spec = new_spec
@@ -1443,7 +1672,7 @@ def build_repair_tools(state: RepairState) -> list[AgentTool]:
         try:
             new_tm = TableMapping.model_validate(data)
         except ValidationError as e:
-            return f"REJECTED: not a valid TableMapping: {e}"[:2000]
+            return clip(f"REJECTED: not a valid TableMapping: {e}", 2000)
         pos, n = _locate(state.spec, inp.target_table, inp.mapping_index)
         if pos is None and inp.mapping_index != n:
             return f"REJECTED: {inp.target_table} has {n} mapping(s); mapping_index must be 0..{n}"
@@ -1615,7 +1844,7 @@ def build_repair_prompt(
         lines.append(f"The last ETL build failed: {len(etl_errors)} step(s) raised an error.\n\nFAILED ETL STEPS")
         for i, s in enumerate(etl_errors, 1):
             lines.append(f"{i}. step {s.step} (target table {s.target_table})")
-            lines.append(f"   error: {redact_error(s.error, s.sql, known)}")
+            lines.append(f"   error: {redact_error(s.error, known=known)}")
             if s.source_rows is not None:
                 lines.append(f"   source rows: {_small_count(s.source_rows, k)}")
             if s.sql:
@@ -1630,8 +1859,8 @@ def build_repair_prompt(
         )
         for i, r in enumerate(checks[:MAX_FAILURES_IN_PROMPT], 1):
             if r.error:  # the description of an errored check can repeat the error text
-                head = f"{r.key} ({r.severity}): ERROR {redact_error(r.error, r.sql, known)}"
-                description = redact_error(r.description, r.sql, known)
+                head = f"{r.key} ({r.severity}): ERROR {redact_error(r.error, known=known)}"
+                description = redact_error(r.description, known=known)
             else:
                 head, description = _check_summary(r, k)
             lines.append(f"{i}. {head}")

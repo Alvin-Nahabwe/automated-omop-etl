@@ -143,9 +143,9 @@ PostgreSQL does not reject it and silently returns a wrong date, so the validato
 'unknown', a number with text in it) becomes NULL and is counted per field, instead of failing \
 the whole table. Do not add regex guards only to avoid cast errors; do guard columns that \
 legitimately mix numbers and text (lab results), so that the text goes to value_as_string. \
-Casts in join conditions and in person_id, visit_id, vocab_code and concept_map expressions are \
-keys and are evaluated as written: where such a value can be unreadable, use \
-{etl}.try_date(x, 'DD/MM/YYYY') (or try_timestamp, try_integer, try_number), which gives NULL.
+Casts in join conditions and in vocab_code and concept_map expressions are evaluated as written: \
+where such a value can be unreadable, use {etl}.try_date(x, 'DD/MM/YYYY') (or try_timestamp, \
+try_integer, try_number), which gives NULL.
 - <PARTIAL_DATES>
 - <OFFSETS>
 - Empty source values, and the missing-value markers the profile counts (source.na_values, by \
@@ -162,6 +162,9 @@ DML, no functions that read server files or settings. The validator rejects them
 - Never load direct identifiers (columns marked PII in the profile: names, phone numbers, \
 national ids, addresses, GPS) into any CDM field. A patient key column may still be used with \
 kind person_id, because only the resulting integer person_id is stored.
+- A where, dedup_order or join condition never reads a direct identifier either. A join may \
+link two different source tables on one with a condition of its own, a.col = b.col, both \
+identifier columns written bare; for any other test, ask for the result to be staged as its own column.
 - Constant concept ids must come from the reference concept list, or be 0.
 - Use kind concept_map for local codes, labels and free-text categories. Name the \
 vocabulary 'SRC_<NAME>' (for example 'SRC_DRUG') and set target_domain to the OMOP domain of \
@@ -179,6 +182,15 @@ visit_occurrence uses kind visit_id with the visit key. These two keys come from
 that every other table links through, so they are never auto_id: an auto_id person_id would \
 follow row order and attach every event to the wrong person. Other tables' own primary keys \
 (condition_occurrence_id, drug_exposure_id, measurement_id, ...) use kind auto_id.
+- A person or visit key (person_key, visit_key, and every person_id and visit_id expression) is \
+written only from columns, text literals, ||, COALESCE and casts to text or varchar (::text, \
+CAST(x AS text)). The validator refuses anything else (CASE, comparisons, NULLIF, upper, trim, \
+try_* and other functions, numbers, subqueries): the build joins the key to the id map, so a key \
+that is NULL for some values drops those records. In a mapping each column is written \
+alias.column; in person_key and visit_key it is a bare column of the key table. A key reads \
+only columns of the source tables, never of a vocabulary or ETL table. A COALESCE falls back to \
+another column, never to a literal (COALESCE(x.id, 'UNKNOWN') gives every record without x.id one \
+shared key). Missing-value markers are NULL already (above).
 - Use where to keep only the rows that belong in this table when one source table feeds \
 several CDM tables, by what a row records (a visit type, a form), never by the domain of its \
 code: the build moves records by domain.
@@ -210,7 +222,9 @@ the rows of one key can disagree and one should win; otherwise the most complete
 death, a date known to the day, then the latest).
 - A record links only to a visit of its own person, and only when its visit key gives exactly the \
 text of the visit mapping's key (case, padding, separators, prefix, date format): write it the same \
-way.
+way, from a column that holds the same text. A key cannot normalise text (functions are refused): \
+where no column matches, leave the key as it is and say so in the rationale (the site can add a \
+normalised column to the extract).
 - When visit numbers restart for each person, the visit key must include the person key, e.g. \
 v.individual_id || ':' || v.visit_no (in the visit_key, the visit mapping and every record).
 """
@@ -404,7 +418,8 @@ def _keys_text(person_key: KeySpec, visit_key: KeySpec | None, drafted: list[Tab
             f"Visit key: {visit_key.table}.{visit_key.expression}. Fill visit_occurrence_id with kind "
             "visit_id and the column that holds this visit key (NULL when a record has no visit). Write it "
             "exactly as the visit mapping does: a key that gives other text (case, padding, separators, prefix, "
-            "date format) leaves the record without a visit, and a record links only to a visit of its own person."
+            "date format) leaves the record without a visit, and a record links only to a visit of its own person. "
+            "A key cannot normalise text (functions are refused): use a column that holds the same text."
         )
         visits = written("visit_occurrence", "visit_occurrence_id")
         if visits:
@@ -494,7 +509,8 @@ def _revision_prompt(base_prompt: str, previous: TableMapping, issues: list[Spec
     prev = yaml.safe_dump(previous.model_dump(mode="json"), sort_keys=False, allow_unicode=True, width=110)
     # a database error can quote a record value (an EXPLAIN folds constants and estimates filters):
     # what reaches the model keeps the identifiers and withholds the rest, as the repair agent's does
-    issues = [i.model_copy(update={"message": redact_error(i.message, prev, known)}) for i in issues]
+    # (a word of its previous mapping is not a name: echoed back, it would confirm a guess at a value)
+    issues = [i.model_copy(update={"message": redact_error(i.message, known=known)}) for i in issues]
     return f"""{base_prompt}
 YOUR PREVIOUS MAPPING FOR THIS TABLE
 {prev}

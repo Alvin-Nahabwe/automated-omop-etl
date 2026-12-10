@@ -50,6 +50,7 @@ from rapidfuzz import fuzz
 
 from ..config import PrivacyConfig, ProjectConfig
 from ..db import Schemas, execute, fetch_all, short_error
+from ..textclip import clip
 from ..etl.routing import VocabularyDomains, vocabulary_domains
 from ..llm import LLMClient, LLMError, LLMUnavailable
 from ..pii_reads import IdentifierCheckError, identifier_reads
@@ -1021,10 +1022,10 @@ class _VocabMapper:
             return out
         except LLMUnavailable as e:
             self.stats["llm_unavailable"] += 1
-            return f"LLM unavailable: {str(e)[:200]}"
+            return f"LLM unavailable: {clip(str(e), 200)}"
         except LLMError as e:
             self.stats["llm_unavailable"] += 1
-            return f"LLM answer unusable: {str(e)[:200]}"
+            return f"LLM answer unusable: {clip(str(e), 200)}"
 
     def _apply(self, t: SourceTerm, ch: TermChoice | None) -> MappingDecision:
         hits = self.hits[t.source_code]

@@ -17,6 +17,7 @@ from .config import load_config
 
 app = typer.Typer(
     add_completion=False,
+    pretty_exceptions_show_locals=False,  # a frame's locals can hold a key or a connection string
     no_args_is_help=True,
     help="AI agent for automated OMOP CDM ETL: profile -> design -> map vocabularies -> build -> check/repair -> report.",
 )
@@ -610,12 +611,17 @@ def serve(
     except ImportError as e:
         console.print(f"[red]The web app needs extra packages ({e.name}): pip install 'omop-agent[web]'[/]")
         raise typer.Exit(1)
+    from .web.security import SecretKeyError
     from .web.users import UserStore
 
-    web = create_app(
-        projects, data_dir, secure_cookies=secure_cookies, session_hours=session_hours,
-        secret_key=os.environ.get("OMOP_AGENT_WEB_SECRET"),
-    )
+    try:
+        web = create_app(
+            projects, data_dir, secure_cookies=secure_cookies, session_hours=session_hours,
+            secret_key=os.environ.get("OMOP_AGENT_WEB_SECRET"),
+        )
+    except SecretKeyError as e:
+        console.print(f"[red]{escape(str(e))}[/]", highlight=False, soft_wrap=True)
+        raise typer.Exit(1)
     if not UserStore(data_dir).list():
         console.print(f"[yellow]No accounts yet. Create one: omop-agent users add NAME --role operator --data-dir {data_dir}[/]")
     console.print(f"Serving projects from {projects.resolve()} on http://{host}:{port}")

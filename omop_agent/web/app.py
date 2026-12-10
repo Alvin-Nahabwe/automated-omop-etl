@@ -43,6 +43,7 @@ from ..approvals import (
     without_default_lines,
 )
 from ..db import Schemas, connect
+from ..textclip import clip
 from ..design.render import build_rules, tables_filled
 from ..etl.compiler import key_sources
 from ..models import ConceptCandidate, DQReport, ETLSpec, MappingDecision
@@ -449,7 +450,7 @@ def create_app(
             try:
                 ctx["spec"] = ETLSpec.model_validate(yaml.safe_load(text))
             except (ValidationError, yaml.YAMLError) as e:
-                ctx["spec_error"] = str(e)[:3000]
+                ctx["spec_error"] = clip(str(e), 3000)
             else:  # the other mappings whose keys go into the person and visit id maps
                 ctx["key_sources"] = {
                     what: [{"table": tm.source.table, "expression": expr} for tm, expr, _ in key_sources(ctx["spec"], t)]
@@ -729,7 +730,7 @@ def create_app(
         for e in reversed(proj.ws.read_audit()[-400:]):
             details = {k: v for k, v in e.items() if k not in {"ts", "event"} | AUDIT_HIDDEN}
             text = json.dumps(details, ensure_ascii=False, default=str)
-            events.append({"ts": e.get("ts"), "event": e.get("event"), "by": e.get("by"), "details": text[:400]})
+            events.append({"ts": e.get("ts"), "event": e.get("event"), "by": e.get("by"), "details": clip(text, 400)})
         return render(request, "audit.html.j2", user=user, project=proj, events=events, tab="audit")
 
     return app

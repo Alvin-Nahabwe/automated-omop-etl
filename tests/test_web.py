@@ -830,6 +830,153 @@ def test_config_errors_do_not_echo_secrets(tmp_path, monkeypatch):
     assert proj.error and "Sup3rS3cret" not in proj.error
 
 
+@pytest.mark.parametrize("content", [b"", b"  \n", b"Zq7shortkey\n", b"k" * 31 + b"\n", b"\xffZq7" + b"k" * 40,
+                                     b"\x00" * 65, b"\x01\x02" * 16 + b"\n", "\ufeff".encode() + b"k" * 31,
+                                     b"k" * 31 + "\u200b".encode(), b"k" * 20 + b"\x00" + b"k" * 20,
+                                     "Zq7\u00e9".encode() + b"k" * 40])
+def test_a_session_key_file_that_is_short_or_not_text_is_refused_and_kept(tmp_path, content):
+    from omop_agent.web.security import SecretKeyError, load_secret_key
+
+    path = tmp_path / "secret_key"
+    path.write_bytes(content)
+    with pytest.raises(SecretKeyError) as err:
+        load_secret_key(tmp_path)
+    message = str(err.value)
+    assert str(path) in message and "32" in message and "signs everyone out" in message
+    assert "Zq7" not in message and "kkkk" not in message and "0xff" not in message
+    assert path.read_bytes() == content  # never regenerated: a new key would sign everyone out
+
+
+@pytest.mark.parametrize("target", ["missing", "loop"])
+def test_a_session_key_link_to_nothing_is_refused_and_kept(tmp_path, target):
+    from omop_agent.web.security import SecretKeyError, load_secret_key
+
+    path = tmp_path / "secret_key"
+    path.symlink_to(tmp_path / "mounted" / "key" if target == "missing" else path)
+    with pytest.raises(SecretKeyError) as err:
+        load_secret_key(tmp_path)
+    assert str(path) in str(err.value)
+    assert path.is_symlink()
+
+
+def test_a_session_key_link_to_a_key_file_is_used(tmp_path):
+    from omop_agent.web.security import load_secret_key
+
+    (tmp_path / "mounted").mkdir()
+    (tmp_path / "mounted" / "key").write_text("m" * 40 + "\n")
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "secret_key").symlink_to(tmp_path / "mounted" / "key")
+    assert load_secret_key(tmp_path / "data") == "m" * 40
+
+
+def test_a_session_key_that_is_a_directory_or_a_pipe_is_refused_without_waiting(tmp_path):
+    import threading
+
+    from omop_agent.web.security import SecretKeyError, load_secret_key
+
+    for kind in ("directory", "pipe"):
+        data = tmp_path / kind
+        data.mkdir()
+        path = data / "secret_key"
+        path.mkdir() if kind == "directory" else os.mkfifo(path)
+        caught: list[BaseException] = []
+
+        def load(data=data, caught=caught):
+            try:
+                load_secret_key(data)
+            except BaseException as e:  # noqa: BLE001 - the test inspects what was raised
+                caught.append(e)
+
+        worker = threading.Thread(target=load, daemon=True)
+        worker.start()
+        worker.join(5)
+        if worker.is_alive():  # unblock the reader, then fail
+            with open(path, "w"):
+                pass
+            pytest.fail(f"reading a {kind} blocked")
+        assert len(caught) == 1 and type(caught[0]) is SecretKeyError and str(path) in str(caught[0])
+
+
+def test_a_session_key_file_that_cannot_be_read_is_refused_with_why(tmp_path, monkeypatch):
+    from omop_agent.web.security import SecretKeyError, load_secret_key
+
+    (tmp_path / "secret_key").write_text("Zq7" + "k" * 40 + "\n")
+
+    def refuse(self):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(Path, "read_bytes", refuse)
+    with pytest.raises(SecretKeyError) as err:
+        load_secret_key(tmp_path)
+    assert "Permission denied" in str(err.value) and "Zq7" not in str(err.value)
+
+
+def test_a_session_key_that_cannot_be_created_is_refused_with_why(tmp_path):
+    from omop_agent.web.security import SecretKeyError, load_secret_key
+
+    (tmp_path / "data").write_text("a file where the data directory should be\n")
+    with pytest.raises(SecretKeyError) as err:
+        load_secret_key(tmp_path / "data")
+    assert str(tmp_path / "data") in str(err.value)
+
+
+def test_a_session_key_file_of_32_characters_is_used(tmp_path):
+    from omop_agent.web.security import load_secret_key
+
+    (tmp_path / "secret_key").write_text(" " + "k" * 32 + "\n")
+    assert load_secret_key(tmp_path) == "k" * 32
+
+
+def test_a_missing_session_key_file_is_generated_private(tmp_path):
+    from omop_agent.web.security import load_secret_key
+
+    key = load_secret_key(tmp_path / "data")
+    path = tmp_path / "data" / "secret_key"
+    assert len(key) == 64 and path.read_text() == key + "\n"
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert load_secret_key(tmp_path / "data") == key
+
+
+def test_the_session_key_from_the_environment_comes_before_the_file(tmp_path):
+    from omop_agent.web.security import SecretKeyError, load_secret_key
+
+    (tmp_path / "secret_key").write_text("short\n")
+    assert load_secret_key(tmp_path, "e" * 40) == "e" * 40
+    with pytest.raises(SecretKeyError) as err:
+        load_secret_key(tmp_path, "Zq7" + "e" * 20)
+    assert "OMOP_AGENT_WEB_SECRET" in str(err.value) and "Zq7" not in str(err.value)
+    with pytest.raises(SecretKeyError):
+        load_secret_key(tmp_path, " " * 40)
+    (tmp_path / "secret_key").unlink()
+    assert len(load_secret_key(tmp_path, "")) == 64  # empty, as the bundle passes it when unset: the file is used
+
+
+def test_serve_stops_on_a_short_session_key_file_without_echoing_it(tmp_path, monkeypatch):
+    import uvicorn
+    from typer.testing import CliRunner
+
+    from omop_agent.cli import app as cli_app
+
+    monkeypatch.delenv("OMOP_AGENT_WEB_SECRET", raising=False)
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: pytest.fail("the server started"))
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "secret_key").write_text("Zq7shortkey\n")
+    (tmp_path / "projects").mkdir()
+    r = CliRunner().invoke(cli_app, ["serve", "--projects", str(tmp_path / "projects"), "--data-dir", str(data)])
+    assert r.exit_code == 1, r.output
+    flat = "".join(r.output.split())
+    assert str(data / "secret_key") in flat and "32" in flat and "Zq7" not in flat
+    assert r.exception is None or isinstance(r.exception, SystemExit)
+
+
+def test_the_command_line_never_prints_local_values_in_a_traceback():
+    """Typer releases that print every frame's locals would print the session key with them."""
+    from omop_agent.cli import app as cli_app
+
+    assert cli_app.pretty_exceptions_show_locals is False
+
+
 def test_reviewer_credit_follows_the_edit(site):
     client, ws, *_ = site
     login(client, "rita")

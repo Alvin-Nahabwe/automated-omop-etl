@@ -786,3 +786,95 @@ def test_report_says_when_an_older_version_built_the_cdm(full_ws):
         "steps": [s.model_copy(update={"kind": "insert"}) for s in run.steps]}))
     data = collect_report_data(cfg, ws)
     assert data["older_build"] == "" and "Built by an earlier version" not in render_markdown(data)
+
+
+def test_the_shareable_report_reads_an_error_an_earlier_version_cut_without_a_mark_as_cut(full_ws):
+    """Earlier versions stored errors cut with a bare slice: what follows a value is then a cut."""
+    cfg, ws = full_ws
+    dq = json.loads(ws.dq_json.read_text())  # an earlier version's blocking failure: the step error cut at 300
+    error = 'invalid input syntax for type integer: "5" Zyxq Jane ' + "y" * 3000
+    dq["blocking_failures"] = [f"etlStepError.person (step 3): {error[:300]}"]
+    ws.dq_json.write_text(json.dumps(dq))
+    assert "Zyxq" not in json.dumps(collect_report_data(cfg, ws, shareable=True))
+    assert "Zyxq" in json.dumps(collect_report_data(cfg, ws))  # the full report keeps it
+
+
+@pytest.mark.parametrize("label", ["Détail :", "Détail\xa0:", "Подробности:", "詳細:"])
+def test_the_shareable_report_reads_an_earlier_versions_r_summary_as_cut(full_ws, label):
+    """Earlier versions joined R's lines with spaces: a translated field label then no longer starts a line."""
+    cfg, ws = full_ws
+    dq = json.loads(ws.dq_json.read_text())
+    summary = f"Error in .jcall: ERROR: null value violates not-null constraint {label} (Zyxq Jane)"
+    dq["blocking_failures"] = [f"officialDqdRun.cdm: the R run failed: {summary}"]
+    ws.dq_json.write_text(json.dumps(dq))
+    assert len(dq["blocking_failures"][0]) < 200
+    assert "Zyxq" not in json.dumps(collect_report_data(cfg, ws, shareable=True))
+    assert "Zyxq" in json.dumps(collect_report_data(cfg, ws))
+
+
+def test_the_shareable_report_finds_field_labels_after_a_translated_severity(full_ws):
+    """A server in another language names the severity in it; the driver's exception comes first."""
+    cfg, ws = full_ws
+    dq = json.loads(ws.dq_json.read_text())
+    dq["blocking_failures"] = ["officialDqdRun.cdm: the R run failed: Error executing SQL: org.postgresql.util."
+                               "PSQLException: ОШИБКА: домен d не допускает значения null Подробности: Zyxq Jane"]
+    ws.dq_json.write_text(json.dumps(dq))
+    assert "Zyxq" not in json.dumps(collect_report_data(cfg, ws, shareable=True))
+
+
+def test_the_shareable_report_reads_a_stored_r_summary_as_cut(full_ws):
+    """A server in another language writes no "ERROR:", so no field line is found: what follows the
+    last quoted name is withheld as after a cut."""
+    cfg, ws = full_ws
+    dq = json.loads(ws.dq_json.read_text())
+    dq["blocking_failures"] = ['officialDqdRun.cdm: the R run failed: Error in executeSql: ОШИБКА: column "person_id" Zyxq Jane']
+    ws.dq_json.write_text(json.dumps(dq))
+    assert "Zyxq" not in json.dumps(collect_report_data(cfg, ws, shareable=True))
+    assert "Zyxq" in json.dumps(collect_report_data(cfg, ws))
+
+
+def test_joined_field_labels_are_found_in_linear_time():
+    import time
+
+    from omop_agent.quality.repair import split_joined_fields
+
+    for run in ("\u200b" * 20000, "\u200b " * 10000, " " * 20000):
+        started = time.perf_counter()
+        split_joined_fields(f"ERROR: x{run}y")  # a run with no label after it is tried from each start
+        assert time.perf_counter() - started < 1, repr(run[:2])
+
+
+@pytest.mark.parametrize("error", [
+    "java.sql.BatchUpdateException: Batch entry 0 INSERT INTO t VALUES (1) was aborted: ОШИБКА: повторяющееся "
+    "значение ключа нарушает ограничение уникальности \"t_pkey\" Подробности: Ключ \"(id)=(Zyxq)\" уже существует.",
+    "java.sql.SQLException: ОШИБКА: значение не умещается Подробности: строка (1, Zyxq).",
+    "java.sql.SQLException: ERREUR: la valeur est trop longue Détail : la ligne (1, Zyxq).",
+])
+def test_the_shareable_report_finds_field_labels_after_any_java_exception(full_ws, error):
+    cfg, ws = full_ws
+    dq = json.loads(ws.dq_json.read_text())
+    dq["blocking_failures"] = [f"officialDqdRun.cdm: the R run failed: Error in executeSql: {error}"]
+    ws.dq_json.write_text(json.dumps(dq))
+    shown = collect_report_data(cfg, ws, shareable=True)["dq"]["blocking_failures"][0]
+    assert "Zyxq" not in shown, shown
+
+
+def test_the_shareable_report_keeps_an_earlier_versions_r_summary_without_fields(full_ws):
+    cfg, ws = full_ws
+    dq = json.loads(ws.dq_json.read_text())
+    summary = 'the R run failed: Error in executeSql: ERROR: relation "person" does not exist'
+    dq["blocking_failures"] = [f"officialDqdRun.cdm: {summary}"]
+    ws.dq_json.write_text(json.dumps(dq))
+    assert summary in collect_report_data(cfg, ws, shareable=True)["dq"]["blocking_failures"][0]
+
+
+def test_the_shareable_report_names_an_unreadable_artifact_without_its_contents(full_ws):
+    """A stored file that fails to load is named with its error type; the parser's message, which
+    can quote the file's contents, stays in the full report."""
+    cfg, ws = full_ws
+    ws.dq_json.write_text(json.dumps({"run_at": "2026-01-01T00:00:00Z", "engine": "builtin", "passed": False,
+                                      "results": [{"check_name": "x", "error": 'syntax: "Zyxq Jane" and Zyxq Jane'}]}))
+    shared = collect_report_data(cfg, ws, shareable=True)["problems"]
+    assert any(p.startswith("dq_results.json: ValidationError") for p in shared), shared
+    assert "Zyxq" not in json.dumps(shared), shared
+    assert "Zyxq" in json.dumps(collect_report_data(cfg, ws)["problems"])  # the full report keeps it
