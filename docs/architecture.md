@@ -327,9 +327,10 @@ is kept only when it is one of PostgreSQL's own phrases (`does not exist`, `viol
 constraint`, ...), and a hint only when nothing was cut. So when earlier output holds such text the
 summary shows what came before it rather than the last error (docs/deferred.md row 58). The
 patterns for whitespace and numbers start a match only where a run begins, so redaction time grows
-linearly with the text (a test bounds it on runs of 30,000 characters). The R run also sets the JVM's language and display language to
-English (`JAVA_TOOL_OPTIONS`, after any value the site gives), so the labels are the driver's English
-ones unless the JVM's language is set elsewhere; the redaction does not depend on it, and is tested with the labels of every language the driver
+linearly with the text (a test bounds it on runs of 30,000 characters). The R run also sets the JVM's language, display language and number format to
+English, and clears a locale extension, script or variant the site gives (`JAVA_TOOL_OPTIONS`, after
+any value the site gives), so the labels and the numbers in the driver's messages are English unless
+the JVM's locale is set elsewhere (`_JAVA_OPTIONS`, R's `java.parameters`); the redaction does not depend on it, and is tested with the labels of every language the driver
 ships. Numbers and hex outside quoted names are withheld (with `0x`, with a digit, or four
 upper-case hex digits), because PostgreSQL prints some values unquoted (`chr`, `get_byte`, `unistr`,
 byte sequences in an encoding error), and so are the names PostgreSQL prints without quotes (a

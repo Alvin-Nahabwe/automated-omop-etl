@@ -204,7 +204,14 @@ def parse_dqd_json(path: Path, cfg: ProjectConfig) -> list[CheckResult]:
 
 R_LOG = "rscript.log"  # R's standard output, then its stderr
 STDERR_LOG = "rscript.stderr"  # R's stderr alone, besides rscript.log
-JVM_ENGLISH = "-Duser.language=en -Duser.country=US -Duser.language.display=en -Duser.country.display=US"
+# the language of the driver's messages, and the format of the numbers in them (an entry's number in a
+# failed batch); the format and display settings override the base ones when a site gives them, and
+# a site's locale extension, script or variant (u-nu-arab: Arabic digits) is cleared
+JVM_ENGLISH = (
+    "-Duser.language=en -Duser.country=US -Duser.language.display=en -Duser.country.display=US "
+    "-Duser.language.format=en -Duser.country.format=US -Duser.extensions= -Duser.extensions.format= "
+    "-Duser.script.format= -Duser.variant.format="
+)
 
 
 def _keep(path: Path, text: str) -> str | None:

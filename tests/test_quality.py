@@ -1980,8 +1980,14 @@ def test_a_value_that_spans_lines_never_reaches_the_r_summary(tmp_path, stderr):
     assert "Jane Doe" not in redact_error(r.error) and "Jane Doe" not in redact_error(r.description)
 
 
-@pytest.mark.parametrize("given, expected", [("-Xmx2g", "-Xmx2g -Duser.language=en -Duser.country=US -Duser.language.display=en -Duser.country.display=US"),
-                                             (None, "-Duser.language=en -Duser.country=US -Duser.language.display=en -Duser.country.display=US")])
+JVM_IN_ENGLISH = (
+    "-Duser.language=en -Duser.country=US -Duser.language.display=en -Duser.country.display=US "
+    "-Duser.language.format=en -Duser.country.format=US -Duser.extensions= -Duser.extensions.format= "
+    "-Duser.script.format= -Duser.variant.format="
+)
+
+
+@pytest.mark.parametrize("given, expected", [("-Xmx2g", "-Xmx2g " + JVM_IN_ENGLISH), (None, JVM_IN_ENGLISH)])
 def test_the_r_checks_run_with_the_java_driver_in_english(tmp_path, monkeypatch, given, expected):
     """The Java driver's field labels follow the JVM's language: the R run pins it to English (a
     setting the site already gives is kept, and the later one wins)."""

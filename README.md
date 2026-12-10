@@ -435,9 +435,11 @@ hint in an error of more than one line is withheld as well. The summary of a fai
 from R's error output after the whole of it is redacted (keeping the project's own table and column
 names), since a value can span lines. The R checks
 now run with `-Duser.language=en -Duser.country=US -Duser.language.display=en
--Duser.country.display=US` added to `JAVA_TOOL_OPTIONS` (after any value already set), so the driver
-writes its labels in English unless the JVM's language is set elsewhere; the redaction does not
-depend on it. Error text that is cut to fit (in the report, a step
+-Duser.country.display=US -Duser.language.format=en -Duser.country.format=US -Duser.extensions=
+-Duser.extensions.format= -Duser.script.format= -Duser.variant.format=` added to `JAVA_TOOL_OPTIONS`
+(after any value already set), so the driver writes its labels and the numbers in its messages in
+English unless the JVM's locale is set elsewhere (`_JAVA_OPTIONS`, R's `java.parameters`); the
+redaction does not depend on it. Error text that is cut to fit (in the report, a step
 result, a job message, the lines of the R log) now ends with "…". The validator's own messages sent
 back to the designing model lose their numbers the same way ("longer than <value withheld>
 characters"). On a server whose `lc_messages` is not English, everything from the first translated
