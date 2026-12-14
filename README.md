@@ -388,6 +388,16 @@ measures the build on synthetic sources of a million people and a full Athena vo
 
 ## Upgrading
 
+**The web app and `omop-agent users` refuse a `data/users.json` this program did not write.** Every
+version has written each account with six fields: `role`, `password`, `full_name` and `created_at`
+(text), `active` (true or false) and `epoch` (a whole number), under a name `omop-agent users add`
+accepts. A file that lacks one of them, gives one another type, holds another field or name, or is
+empty, is now refused instead of having the gap filled with a default: `omop-agent serve` and the
+`users` commands stop and name the account and the field, and a running app answers every page with
+"Sign-in unavailable" (`docs/deploy.md`, "Troubleshooting"). A file the program wrote is read as
+before. If a script writes the file, correct it, or move the file aside and create the accounts again
+with `omop-agent users add`.
+
 **The web app narrows the modes of its data files at start, and refuses a weak session key.** At
 start the app checks `data/secret_key`, `data/users.json` and `data/access.jsonl` (`omop-agent
 users` checks `users.json`): a file that gives any group or other account permission is narrowed to

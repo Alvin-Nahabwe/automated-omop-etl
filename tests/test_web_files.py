@@ -702,7 +702,7 @@ def test_the_cli_and_serve_stop_on_a_users_json_that_is_a_link_to_nothing(tmp_pa
 
 
 def test_users_json_that_is_a_pipe_is_refused_without_waiting(tmp_path):
-    from omop_agent.web.users import UserError, UserStore
+    from omop_agent.web.users import AccountsUnavailable, UserStore
 
     os.mkfifo(tmp_path / "users.json")
     caught: list[BaseException] = []
@@ -720,7 +720,7 @@ def test_users_json_that_is_a_pipe_is_refused_without_waiting(tmp_path):
         with open(tmp_path / "users.json", "w"):
             pass
         pytest.fail("reading a pipe blocked")
-    assert type(caught[0]) is UserError and str(tmp_path / "users.json") in str(caught[0])
+    assert type(caught[0]) is AccountsUnavailable and str(tmp_path / "users.json") in str(caught[0])
 
 
 def test_a_corrupt_stored_hash_is_logged_without_the_hash_or_password(caplog):
@@ -889,7 +889,7 @@ def test_a_corrupt_users_json_gives_a_login_error_record_for_a_real_user_name(tm
     token = re.search(r'name="csrf_token" value="([^"]+)"', client.get("/login").text).group(1)
     (data / "users.json").write_text("{not json")
     r = client.post("/login", data={"username": "rita", "password": "x", "csrf_token": token}, follow_redirects=False)
-    assert r.status_code == 500
+    assert r.status_code == 503 and "accounts file cannot be read" in r.text
     records = [json.loads(x) for x in (data / "access.jsonl").read_text().splitlines()]
     assert [r["event"] for r in records] == ["login_error"] and records[0]["user"] == "rita"
     assert "{not json" not in (data / "access.jsonl").read_text()
@@ -1224,3 +1224,632 @@ def test_a_complete_sign_out_flashes_nothing(tmp_path):
     token = re.search(r'name="csrf_token" value="([^"]+)"', client.get("/").text).group(1)
     client.post("/logout", data={"csrf_token": token}, follow_redirects=False)
     assert "could not be ended" not in client.get("/login").text
+
+
+def test_the_sign_in_page_says_the_accounts_file_cannot_be_read_and_shows_the_sign_out_note(tmp_path, caplog):
+    """A corrupt users.json: the sign-in page answers 503 with a fixed sentence (no path), and the note
+    that other sessions could not be ended is shown there while the file is still corrupt."""
+    import re
+
+    client, data, post = _login_client(tmp_path, raise_server_exceptions=False)
+    assert post().status_code == 303
+    token = re.search(r'name="csrf_token" value="([^"]+)"', client.get("/").text).group(1)
+    (data / "users.json").write_text("{broken")  # really corrupt, nothing patched
+    client.post("/logout", data={"csrf_token": token}, follow_redirects=False)
+    with caplog.at_level(logging.ERROR):
+        r = client.get("/login")
+    assert r.status_code == 503
+    assert "accounts file cannot be read" in r.text and "Tell the administrator" in r.text
+    assert "other sessions could not be ended" in r.text
+    assert str(data) not in r.text and "users.json" not in r.text
+    assert str(data / "users.json") in caplog.text  # the detail goes to the server log
+    assert 'action="/login"' not in r.text and 'action="/logout"' not in r.text  # nothing to sign in or out with
+    assert "may still be signed in" not in r.text
+
+
+def test_while_the_accounts_file_cannot_be_read_every_page_says_so_and_offers_only_a_sign_out(tmp_path, caplog):
+    """A browser still holding a session is neither shown as signed in nor as signed out: every page,
+    a sign-in posted anyway and an error page answer 503 with the same fixed sentence, tell it that it is
+    still signed in, and offer a sign-out; no sign-in form is offered. After that sign-out the browser
+    stays signed out once the file is repaired; one that did not sign out is checked normally again."""
+    import re
+
+    client, data, post = _login_client(tmp_path, raise_server_exceptions=False)
+    assert post().status_code == 303
+    token = re.search(r'name="csrf_token" value="([^"]+)"', client.get("/").text).group(1)
+    good = (data / "users.json").read_text()
+    (data / "users.json").write_text("{broken")
+    with caplog.at_level(logging.ERROR):
+        pages = {path: client.get(path, follow_redirects=False) for path in ("/", "/p/none", "/login")}
+        pages["POST /login"] = client.post(
+            "/login", data={"username": "rita", "password": "a password long enough", "csrf_token": token},
+            follow_redirects=False,
+        )
+        pages["POST /login, bad token"] = client.post(
+            "/login", data={"username": "rita", "password": "x", "csrf_token": "wrong"}, follow_redirects=False
+        )
+    for what, r in pages.items():
+        assert r.status_code == 503, what
+        assert "accounts file cannot be read" in r.text and "Tell the administrator" in r.text, what
+        assert str(data) not in r.text and "users.json" not in r.text, what
+        assert "may still be signed in" in r.text and 'action="/logout"' in r.text, what
+        assert 'action="/login"' not in r.text and 'name="password"' not in r.text, what
+    assert caplog.text.count(str(data / "users.json")) == 1  # logged, but not once per request
+    assert _events(data).count("login_error") == 1  # the sign-in posted with a good token is still recorded
+
+    # a second browser that keeps its session through the outage is checked normally once the file is back
+    other, other_data, other_post = _login_client(tmp_path / "b", raise_server_exceptions=False)
+    assert other_post().status_code == 303
+    other_good = (other_data / "users.json").read_text()
+    (other_data / "users.json").write_text("{broken")
+    assert other.get("/", follow_redirects=False).status_code == 503
+    (other_data / "users.json").write_text(other_good)
+    assert other.get("/", follow_redirects=False).status_code == 200
+
+    page = pages["/"].text
+    token = re.search(r'action="/logout".*?name="csrf_token" value="([^"]+)"', page, re.S).group(1)
+    r = client.post("/logout", data={"csrf_token": token}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/login"
+    after = client.get("/login")
+    assert after.status_code == 503 and "may still be signed in" not in after.text
+    assert "other sessions could not be ended" in after.text
+    (data / "users.json").write_text(good)
+    assert client.get("/", follow_redirects=False).status_code == 303  # signed out, and stays so
+
+
+def test_an_anonymous_visitor_sees_sign_in_unavailable_without_any_form(tmp_path):
+    client, data, _ = _login_client(tmp_path, raise_server_exceptions=False)
+    (data / "users.json").write_text("{broken")
+    r = client.get("/login")
+    assert r.status_code == 503 and "accounts file cannot be read" in r.text
+    assert "<form" not in r.text and "may still be signed in" not in r.text
+    assert client.get("/", follow_redirects=False).status_code == 303  # not signed in: sent to the sign-in page
+
+
+class _AppClock:
+    """Stands in for the ``time`` module inside ``omop_agent.web.app``: ``monotonic`` is fixed by the test,
+    everything else is the real module."""
+
+    def __init__(self, monotonic):
+        self.monotonic = monotonic
+
+    def __getattr__(self, name):
+        import time
+
+        return getattr(time, name)
+
+
+def _signed_in_client(tmp_path):
+    client, data, post = _login_client(tmp_path, raise_server_exceptions=False)
+    assert post().status_code == 303
+    return client, data
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"active": "false"},  # text, not true or false
+        {"role": "Operator"},  # not one of the roles
+        {"epoch": "0"},
+        {"password": 5},
+        {"unknown_field": 1},
+    ],
+)
+def test_an_accounts_file_with_a_wrong_value_type_is_unreadable_not_trusted(tmp_path, change):
+    import json
+
+    client, data = _signed_in_client(tmp_path)
+    raw = json.loads((data / "users.json").read_text())
+    raw["rita"].update(change)
+    (data / "users.json").write_text(json.dumps(raw))
+    r = client.get("/", follow_redirects=False)
+    assert r.status_code == 503 and "accounts file cannot be read" in r.text
+
+
+def test_a_defect_while_building_the_accounts_is_not_shown_as_an_unreadable_file(tmp_path, monkeypatch):
+    from omop_agent.web import users as users_module
+    from omop_agent.web.users import UserStore
+
+    UserStore(tmp_path).add("rita", "a password long enough", "reviewer")
+
+    def broken(**kw):
+        raise TypeError("a defect in the program")
+
+    monkeypatch.setattr(users_module, "User", broken)
+    with pytest.raises(TypeError, match="a defect in the program"):
+        UserStore(tmp_path).list()
+
+
+def test_the_outage_is_logged_again_when_its_reason_changes_and_after_a_minute(tmp_path, caplog, monkeypatch):
+    import omop_agent.web.app as app_module
+
+    client, data = _signed_in_client(tmp_path)
+    clock = [1000.0]
+    monkeypatch.setattr(app_module, "time", _AppClock(lambda: clock[0]))  # the app's clock only, not the event loop's
+    path = str(data / "users.json")
+    with caplog.at_level(logging.ERROR):
+        (data / "users.json").write_text("{broken")
+        client.get("/")
+        client.get("/")  # same reason, same minute: not logged again
+        (data / "users.json").unlink()
+        (data / "users.json").mkdir()  # another reason within the minute: logged
+        client.get("/")
+        clock[0] += 61  # the same reason a minute later: logged again
+        client.get("/")
+    lines = [r.getMessage() for r in caplog.records if path in r.getMessage()]
+    assert len(lines) == 3, lines
+    assert "not valid" in lines[0] and "not a regular file" in lines[1] and "not a regular file" in lines[2]
+
+
+def test_a_link_to_nothing_after_start_gives_the_unavailable_page(tmp_path):
+    import os
+
+    client, data = _signed_in_client(tmp_path)
+    (data / "users.json").unlink()
+    os.symlink(tmp_path / "gone.json", data / "users.json")
+    r = client.get("/", follow_redirects=False)
+    assert r.status_code == 503 and "accounts file cannot be read" in r.text
+
+
+def test_the_write_side_link_refusal_stays_a_plain_user_error(tmp_path):
+    import os
+
+    from omop_agent.web.users import AccountsUnavailable, UserError, UserStore
+
+    target = tmp_path / "elsewhere.json"
+    target.write_text("{}")
+    (tmp_path / "data").mkdir()
+    os.symlink(target, tmp_path / "data" / "users.json")
+    with pytest.raises(UserError) as err:
+        UserStore(tmp_path / "data").check_path(for_write=True)
+    assert not isinstance(err.value, AccountsUnavailable)
+
+
+def test_a_throttled_sign_in_during_the_outage_gets_the_unavailable_page(tmp_path):
+    import re
+
+    client, data, _ = _login_client(tmp_path, raise_server_exceptions=False)
+
+    def attempt():
+        token = re.search(r'name="csrf_token" value="([^"]+)"', client.get("/login").text).group(1)
+        return client.post("/login", data={"username": "NOT A NAME", "password": "x", "csrf_token": token},
+                           follow_redirects=False)
+
+    while attempt().status_code != 429:  # fill the sign-in limit while the file is good
+        pass
+    token = re.search(r'name="csrf_token" value="([^"]+)"', client.get("/login").text).group(1)
+    (data / "users.json").write_text("{broken")
+    r = client.post("/login", data={"username": "NOT A NAME", "password": "x", "csrf_token": token},
+                    follow_redirects=False)
+    assert r.status_code == 503 and 'name="password"' not in r.text
+
+
+@pytest.mark.parametrize("field", ["role", "password", "full_name", "active", "epoch", "created_at"])
+def test_an_account_with_a_field_missing_is_unreadable_not_filled_in(tmp_path, field):
+    """Every version writes all six fields; a missing one is not replaced by its default (a deleted
+    ``"active": false`` would re-enable a disabled account, a deleted ``"epoch"`` revive revoked sessions)."""
+    import json
+
+    client, data = _signed_in_client(tmp_path)
+    raw = json.loads((data / "users.json").read_text())
+    del raw["rita"][field]
+    (data / "users.json").write_text(json.dumps(raw))
+    r = client.get("/", follow_redirects=False)
+    assert r.status_code == 503 and "accounts file cannot be read" in r.text
+
+
+def test_a_disabled_account_whose_active_line_is_deleted_cannot_sign_in(tmp_path):
+    import json
+    import re
+
+    from omop_agent.web.users import UserStore
+
+    client, data, post = _login_client(tmp_path, raise_server_exceptions=False)
+    UserStore(data).set_active("rita", False)
+    assert post().status_code == 401  # disabled: refused while the file is intact
+    token = re.search(r'name="csrf_token" value="([^"]+)"', client.get("/login").text).group(1)
+    raw = json.loads((data / "users.json").read_text())
+    del raw["rita"]["active"]  # a hand edit drops the line
+    (data / "users.json").write_text(json.dumps(raw))
+    r = client.post("/login", data={"username": "rita", "password": "a password long enough",
+                                    "csrf_token": token}, follow_redirects=False)
+    assert r.status_code == 503
+    r = client.get("/", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"].startswith("/login")  # not signed in
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"\xff\xfe not utf-8",
+        b"",  # the program never writes an empty file
+        b'{"rita": {}}',
+        b'{"rita": ["role"]}',
+        b'{"rita": "x"}',
+        b"[" * 100000 + b"]" * 100000,  # nested too deep for the parser
+    ],
+    ids=["not-text", "empty", "empty-entry", "list-entry", "string-entry", "deep"],
+)
+def test_an_accounts_file_of_another_shape_gives_the_unavailable_page(tmp_path, content):
+    client, data = _signed_in_client(tmp_path)
+    (data / "users.json").write_bytes(content)
+    r = client.get("/", follow_redirects=False)
+    assert r.status_code == 503 and "accounts file cannot be read" in r.text
+
+
+@pytest.mark.parametrize("change", [{"epoch": True}, {"full_name": None}, {"active": 1}, {"epoch": 1.0}])
+def test_an_accounts_file_with_a_near_miss_type_is_unreadable(tmp_path, change):
+    import json
+
+    client, data = _signed_in_client(tmp_path)
+    raw = json.loads((data / "users.json").read_text())
+    raw["rita"].update(change)
+    (data / "users.json").write_text(json.dumps(raw))
+    assert client.get("/", follow_redirects=False).status_code == 503
+
+
+@pytest.mark.parametrize("name", ["Rita", "bad\nERROR forged line", "x"])
+def test_an_account_name_this_program_would_not_create_is_unreadable_and_quoted_safely(tmp_path, name, caplog):
+    import json
+
+    client, data = _signed_in_client(tmp_path)
+    raw = json.loads((data / "users.json").read_text())
+    raw[name] = raw.pop("rita")
+    (data / "users.json").write_text(json.dumps(raw))
+    with caplog.at_level(logging.ERROR):
+        r = client.get("/", follow_redirects=False)
+    assert r.status_code == 503
+    assert all("\n" not in rec.getMessage() for rec in caplog.records)  # a name cannot forge a log line
+
+
+def test_an_accounts_file_that_vanishes_after_accounts_were_seen_is_unavailable_not_a_first_run(tmp_path, caplog):
+    client, data = _signed_in_client(tmp_path)
+    good = (data / "users.json").read_text()
+    (data / "users.json").unlink()
+    with caplog.at_level(logging.ERROR):
+        r = client.get("/login")
+    assert r.status_code == 503 and "No accounts exist yet" not in r.text
+    assert "may still be signed in" in r.text  # the session is kept, not cleared
+    assert "missing" in caplog.text and str(data / "users.json") in caplog.text
+    (data / "users.json").write_text(good)
+    assert client.get("/", follow_redirects=False).status_code == 200  # signed in again once restored
+
+
+def test_a_first_run_without_any_accounts_file_still_shows_the_first_run_hint(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from omop_agent.web.app import create_app
+
+    (tmp_path / "projects").mkdir()
+    client = TestClient(create_app(tmp_path / "projects", tmp_path / "data", secret_key=SECRET))
+    r = client.get("/login")
+    assert r.status_code == 200 and "No accounts exist yet" in r.text
+
+
+def test_an_accounts_file_reset_to_no_accounts_shows_the_first_run_hint(tmp_path):
+    client, data = _signed_in_client(tmp_path)
+    (data / "users.json").write_text("{}\n")  # a deliberate reset by hand
+    r = client.get("/login")
+    assert r.status_code == 200 and "No accounts exist yet" in r.text
+
+
+def test_a_repaired_accounts_file_is_logged_and_the_next_outage_is_logged_again(tmp_path, caplog, monkeypatch):
+    import omop_agent.web.app as app_module
+
+    client, data = _signed_in_client(tmp_path)
+    monkeypatch.setattr(app_module, "time", _AppClock(lambda: 1000.0))  # all within one minute, the app's clock only
+    good = (data / "users.json").read_text()
+    path = str(data / "users.json")
+    with caplog.at_level(logging.WARNING):
+        (data / "users.json").write_text("{broken")
+        assert client.get("/").status_code == 503
+        (data / "users.json").write_text(good)
+        assert client.get("/").status_code == 200
+        (data / "users.json").write_text("{broken")
+        assert client.get("/").status_code == 503
+    outages = [r for r in caplog.records if r.levelno == logging.ERROR and path in r.getMessage()]
+    repaired = [r for r in caplog.records if r.levelno == logging.WARNING and "can be read again" in r.getMessage()]
+    assert len(outages) == 2 and len(repaired) == 1
+
+
+def test_the_users_commands_show_a_reason_that_looks_like_markup(tmp_path):
+    import json
+
+    from typer.testing import CliRunner
+
+    from omop_agent.cli import app as cli
+    from omop_agent.web.users import UserStore
+
+    UserStore(tmp_path).add("rita", "a password long enough", "reviewer")
+    raw = json.loads((tmp_path / "users.json").read_text())
+    raw["x[/bold]"] = dict(raw["rita"])
+    (tmp_path / "users.json").write_text(json.dumps(raw))
+    r = CliRunner().invoke(cli, ["users", "disable", "rita", "--data-dir", str(tmp_path)])
+    assert r.exit_code == 1 and isinstance(r.exception, SystemExit), repr(r.exception)  # not a MarkupError
+    assert "x[/bold]" in "".join(r.output.split())
+
+
+def test_an_accounts_file_gone_before_the_first_request_after_a_start_is_unavailable(tmp_path):
+    """The app learns at start that accounts exist, so a file missing before any request (a quiet night
+    after a restart) is an outage, not a first run, and a browser's session survives it."""
+    from fastapi.testclient import TestClient
+
+    from omop_agent.web.app import create_app
+
+    client, data = _signed_in_client(tmp_path)
+    good = (data / "users.json").read_text()
+    restarted = TestClient(create_app(tmp_path / "projects", data, secret_key=SECRET), raise_server_exceptions=False)
+    restarted.cookies.update(client.cookies)
+    (data / "users.json").unlink()
+    r = restarted.get("/login")
+    assert r.status_code == 503 and "No accounts exist yet" not in r.text
+    assert restarted.get("/", follow_redirects=False).status_code == 503
+    (data / "users.json").write_text(good)
+    assert restarted.get("/", follow_redirects=False).status_code == 200  # the session was kept
+
+
+def test_a_read_that_began_before_a_failure_is_not_logged_as_a_recovery(tmp_path, caplog):
+    import threading
+
+    from omop_agent.web.users import AccountsUnavailable, UserStore
+
+    store = UserStore(tmp_path)
+    store.add("rita", "a password long enough", "reviewer")
+    real_read, started, release = store._read, threading.Event(), threading.Event()
+
+    def slow_read():
+        users = real_read()  # a good read ...
+        started.set()
+        release.wait(5)  # ... that finishes only after another read has failed
+        return users
+
+    store._read = slow_read
+    t = threading.Thread(target=store.list)
+    t.start()
+    assert started.wait(5)
+    store._read = lambda: (_ for _ in ()).throw(AccountsUnavailable("broken"))
+    with caplog.at_level(logging.WARNING), pytest.raises(AccountsUnavailable):
+        store.list()
+    release.set()
+    t.join(5)
+    assert store.recoveries == 0 and "can be read again" not in caplog.text
+    store._read = real_read
+    with caplog.at_level(logging.WARNING):
+        store.list()  # a read that began after the failure is a recovery
+    assert store.recoveries == 1 and caplog.text.count("can be read again") == 1
+
+
+def test_an_accounts_file_reset_to_no_accounts_and_then_removed_is_a_first_run(tmp_path):
+    client, data = _signed_in_client(tmp_path)
+    (data / "users.json").write_text("{}\n")
+    assert client.get("/login").status_code == 200
+    (data / "users.json").unlink()
+    r = client.get("/login")
+    assert r.status_code == 200 and "No accounts exist yet" in r.text
+
+
+def test_an_entry_listing_the_field_names_is_unreadable_not_a_crash(tmp_path):
+    import json
+
+    client, data = _signed_in_client(tmp_path)
+    fields = ["role", "password", "full_name", "active", "epoch", "created_at"]
+    (data / "users.json").write_text(json.dumps({"rita": fields}))
+    assert client.get("/", follow_redirects=False).status_code == 503
+
+
+def test_an_account_name_with_a_trailing_newline_is_unreadable(tmp_path):
+    import json
+
+    client, data = _signed_in_client(tmp_path)
+    raw = json.loads((data / "users.json").read_text())
+    raw["rita\n"] = raw.pop("rita")
+    (data / "users.json").write_text(json.dumps(raw))
+    assert client.get("/", follow_redirects=False).status_code == 503
+
+
+def test_the_accounts_check_knows_every_field_an_account_is_written_with():
+    from dataclasses import fields
+
+    from omop_agent.web.users import _ACCOUNT_FIELDS, User
+
+    assert set(_ACCOUNT_FIELDS) == {f.name for f in fields(User)} - {"name"}
+
+
+def test_an_empty_accounts_file_is_reported_as_empty(tmp_path, caplog):
+    client, data = _signed_in_client(tmp_path)
+    (data / "users.json").write_text("  \n")
+    with caplog.at_level(logging.ERROR):
+        assert client.get("/").status_code == 503
+    assert "it is empty" in caplog.text
+
+
+def test_a_first_run_read_that_ends_late_does_not_undo_a_later_read_that_saw_accounts(tmp_path):
+    import threading
+
+    from omop_agent.web.users import AccountsUnavailable, UserStore
+
+    store = UserStore(tmp_path)  # no file yet: a first run
+    real_read, started, release = store._read, threading.Event(), threading.Event()
+
+    def slow_read():
+        users = real_read()  # sees no file ...
+        started.set()
+        release.wait(5)  # ... and finishes after a later read
+        return users
+
+    store._read = slow_read
+    t = threading.Thread(target=store.list)
+    t.start()
+    assert started.wait(5)
+    store._read = real_read
+    UserStore(tmp_path).add("rita", "a password long enough", "operator")  # another process adds the first account
+    assert [u.name for u in store.list()] == ["rita"]
+    release.set()
+    t.join(5)
+    (tmp_path / "users.json").unlink()
+    with pytest.raises(AccountsUnavailable):  # accounts were seen: an outage, not a first run
+        store.list()
+
+
+def test_a_read_that_began_first_but_saw_accounts_last_is_not_undone_by_a_later_read_of_no_file(tmp_path):
+    import threading
+
+    from omop_agent.web.users import AccountsUnavailable, UserStore
+
+    store = UserStore(tmp_path)  # no file yet: a first run
+    real_check, entered, release = store.check_path, threading.Event(), threading.Event()
+
+    def slow_check(for_write=False):
+        if threading.current_thread().name == "first":
+            entered.set()
+            release.wait(5)  # began first, but looks at the file only after the account exists
+        return real_check(for_write)
+
+    store.check_path = slow_check
+    seen = {}
+    t = threading.Thread(target=lambda: seen.setdefault("first", store.list()), name="first")
+    t.start()
+    assert entered.wait(5)
+    assert store.list() == []  # began later, looked first: no file yet
+    UserStore(tmp_path).add("rita", "a password long enough", "operator")
+    release.set()
+    t.join(5)
+    assert [u.name for u in seen["first"]] == ["rita"]
+    (tmp_path / "users.json").unlink()
+    with pytest.raises(AccountsUnavailable):  # accounts were seen: an outage, not a first run
+        store.list()
+
+
+def test_a_recovery_is_not_logged_after_a_later_failure(tmp_path, monkeypatch):
+    import threading
+
+    import omop_agent.web.users as users_module
+    from omop_agent.web.users import AccountsUnavailable, UserStore
+
+    UserStore(tmp_path).add("rita", "a password long enough", "operator")
+    path = tmp_path / "users.json"
+    good = path.read_text()
+    store = UserStore(tmp_path)
+    path.write_text("not json")
+    with pytest.raises(AccountsUnavailable):
+        store.list()
+    path.write_text(good)
+    events, logging_now, release = [], threading.Event(), threading.Event()
+
+    class Log:
+        def warning(self, msg, *args):
+            if threading.current_thread().name == "recovering":
+                logging_now.set()
+                release.wait(5)  # the recovery is counted; its line is not written yet
+            events.append("recovered")
+
+    monkeypatch.setattr(users_module, "log", Log())
+    recovering = threading.Thread(target=store.list, name="recovering")
+    recovering.start()
+    assert logging_now.wait(5)
+    path.write_text("not json")
+
+    def fail():
+        try:
+            store.list()
+        except AccountsUnavailable:
+            events.append("failed")
+
+    failing = threading.Thread(target=fail)
+    failing.start()
+    failing.join(0.5)  # a later failure may finish now, or wait for the recovery to be logged
+    release.set()
+    recovering.join(5)
+    failing.join(5)
+    assert events == ["recovered", "failed"]  # the file is broken now: no later line says it can be read
+
+
+def test_a_slow_read_that_saw_accounts_counts_even_after_a_reset_was_read_meanwhile(tmp_path):
+    import threading
+
+    from omop_agent.web.users import AccountsUnavailable, UserStore
+
+    UserStore(tmp_path).add("rita", "a password long enough", "operator")
+    path = tmp_path / "users.json"
+    store = UserStore(tmp_path)
+    real_check, entered, release = store.check_path, threading.Event(), threading.Event()
+
+    def slow_check(for_write=False):
+        if threading.current_thread().name == "slow":
+            entered.set()
+            release.wait(5)  # began first; looks at the file last
+        return real_check(for_write)
+
+    store.check_path = slow_check
+    seen = {}
+    t = threading.Thread(target=lambda: seen.setdefault("slow", store.list()), name="slow")
+    t.start()
+    assert entered.wait(5)
+    assert [u.name for u in store.list()] == ["rita"]
+    path.write_text("{}")  # reset by hand to no accounts ...
+    assert store.list() == []  # ... and read as such
+    UserStore(tmp_path).add("sam", "a password long enough", "operator")  # an account again
+    release.set()
+    t.join(5)
+    assert [u.name for u in seen["slow"]] == ["sam"]
+    path.unlink()
+    with pytest.raises(AccountsUnavailable):  # the last look found accounts: an outage, not a first run
+        store.list()
+
+
+def test_an_unavailable_line_from_before_a_recovery_is_not_logged_after_it(tmp_path, monkeypatch):
+    import logging
+    import threading
+
+    import omop_agent.web.app as app_module
+
+    lines = []
+
+    class Lines(logging.Handler):
+        def emit(self, record):
+            lines.append(record.levelname)
+
+    handler = Lines()
+    for name in ("omop_agent.web.app", "omop_agent.web.users"):
+        monkeypatch.setattr(logging.getLogger(name), "level", logging.INFO)
+        logging.getLogger(name).addHandler(handler)
+    try:
+        client, data = _signed_in_client(tmp_path)
+        good = (data / "users.json").read_text()
+        (data / "users.json").write_text("not json")
+        entered, release = threading.Event(), threading.Event()
+
+        def monotonic():
+            import time
+
+            if threading.current_thread().name != "MainThread" and not entered.is_set():
+                entered.set()
+                release.wait(5)  # the failed read has raised; its 503 line is not written yet
+            return time.monotonic()
+
+        monkeypatch.setattr(app_module, "time", _AppClock(monotonic))
+        status = {}
+        first = threading.Thread(target=lambda: status.setdefault("first", client.get("/", follow_redirects=False).status_code))
+        first.start()
+        assert entered.wait(5)
+        (data / "users.json").write_text(good)
+        assert client.get("/", follow_redirects=False).status_code == 200  # began after the failure: a recovery
+        release.set()
+        first.join(10)
+        assert status["first"] == 503  # the page still answers as the read found it ...
+        assert lines[-1:] == ["WARNING"]  # ... but the last line says the file can be read
+    finally:
+        for name in ("omop_agent.web.app", "omop_agent.web.users"):
+            logging.getLogger(name).removeHandler(handler)
+
+
+def test_a_reset_to_no_accounts_is_a_first_run_after_one_read(tmp_path):
+    from omop_agent.web.users import UserStore
+
+    UserStore(tmp_path).add("rita", "a password long enough", "operator")
+    store = UserStore(tmp_path)
+    assert [u.name for u in store.list()] == ["rita"]
+    (tmp_path / "users.json").write_text("{}")
+    assert store.list() == []  # one read of the reset ...
+    (tmp_path / "users.json").unlink()
+    assert store.list() == []  # ... and a missing file is a first run again

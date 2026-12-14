@@ -1,0 +1,17 @@
+{% extends "base.html.j2" %}
+{% block title %}Sign-in unavailable · omop-agent{% endblock %}
+{% block content %}
+<div class="card login">
+  <h1>Sign-in unavailable</h1>
+  <div class="flash error" role="alert">The accounts file cannot be read, so nobody can sign in or use the app.
+    Tell the administrator.</div>
+  {% if signed_in %}
+  <p>This browser may still be signed in. Sign out now, so that it is not signed in once the accounts file
+    is repaired.</p>
+  <form method="post" action="/logout">
+    <input type="hidden" name="csrf_token" value="{{ csrf }}">
+    <button class="btn primary" type="submit">Sign out</button>
+  </form>
+  {% endif %}
+</div>
+{% endblock %}

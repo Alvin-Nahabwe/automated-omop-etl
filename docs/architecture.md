@@ -1140,6 +1140,20 @@ warned about, not changed. A sign-in's outcome does not depend on the audit log 
 (failed writes are reported on stderr), except a successful one, which is refused (503) without its
 record, so that no session exists without one (`_login`, `web/app.py`).
 
+Decision (2026-12-14): `users.json` is read only in the shape every version has written: each account
+under a name `omop-agent users add` accepts, with its six fields (`role`, `password`, `full_name`,
+`active`, `epoch`, `created_at`) and their types, in a file that is not empty (`_accounts_problem`
+and `UserStore._read`, `web/users.py`). Anything else is refused, never completed with defaults: a
+default for `active` or `epoch` would re-enable a disabled account or revive sessions that were
+ended. While the file cannot
+be read, every page answers 503 "Sign-in unavailable" with no sign-in form, sessions are kept and a
+sign-out is offered, and the reason goes to the server log (`accounts_unavailable`, `web/app.py`); the
+app and the `users` commands do not start on such a file. A file that goes missing after the app has
+seen accounts (it reads the file at start) is an outage too; a missing file at start, or one reset by
+hand to `{}`, is a first run. When reads overlap, one that found accounts counts unless a later
+read began after it ended and found none: in doubt, a missing file is an outage (`UserStore._load`).
+A file this program wrote is read as before (README, "Upgrading").
+
 Decision (2026-12-10, the owner's answer to `docs/deferred.md` rows 21 and 63): viewers are outside
 the circle that sees record values; they see what the shareable report shows. A run's free text can
 quote a value: a database error's message and DETAIL (`short_error`, `db.py`), a line of the run's

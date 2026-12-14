@@ -407,6 +407,19 @@ approved. Things to check after an update:
 * **The `app` container keeps restarting.** `docker compose logs app` says why. When it names the
   session key file, delete `data/secret_key` (a new key is generated, which signs everyone out), or
   write a key into it as the README describes under "Upgrading".
+* **Every page says "Sign-in unavailable"** (HTTP 503). The accounts file `data/users.json` cannot
+  be read, went missing after accounts were seen, or holds something this program does not write: an
+  empty file, a missing field, a value of another type, or an account name `omop-agent users add`
+  would refuse (a hand edit, for example). `docker compose logs app` names the file, the account and
+  the field while pages are requested: again when the reason changes, otherwise at most once a minute,
+  and a `WARNING` line says when the file can be read again. Restore it from a backup, owned by
+  `OMOP_AGENT_UID` with mode 0600, or correct the named field by hand; no restart is needed. A browser
+  that stayed signed in through the outage is checked as usual once the file is back, so the page
+  offers it a sign-out meanwhile. `/healthz`, which the container's health check reads, reports only
+  that the app answers, so the container stays healthy during this. When the file cannot be read at
+  start, the app does not start: the container keeps restarting and its log gives the same reason. A
+  missing file at start is a first run: the app starts with no accounts. (Not run in this bundle; the
+  page and the log lines were seen with `omop-agent serve` outside Docker.)
 * **"The vocabulary database cannot be reached"** on the mappings page. Check
   `docker compose ps` and `docker compose logs db`.
 * **`init` scripts did not run** (no `omop` role). They only run when the database volume is

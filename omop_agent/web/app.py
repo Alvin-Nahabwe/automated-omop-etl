@@ -70,7 +70,7 @@ from .security import (
     narrow_open_file,
     safe_next,
 )
-from .users import ROLES, USERNAME, User, UserStore
+from .users import ROLES, USERNAME, AccountsUnavailable, User, UserStore
 
 HERE = Path(__file__).parent
 STAGE_ORDER = ["profile", "annotate", "vocab_load", "design", "vocab_map", "build", "quality", "report"]
@@ -219,8 +219,8 @@ def create_app(
     app = FastAPI(title="omop-agent", docs_url=None, redoc_url=None, openapi_url=None)
     signing_key = load_secret_key(data_dir, secret_key)
     users.check_path(for_write=True)  # a link to nothing, or one the app will not write through (every sign-out writes)
-    for name in ("access.jsonl", "users.json"):  # users.json is also checked at each read, by UserStore
-        narrow_file_mode(data_dir / name)
+    users.list()  # stops the start on a file that cannot be read, and learns whether accounts exist
+    narrow_file_mode(data_dir / "access.jsonl")  # users.json is narrowed at each read, by UserStore
     app.add_middleware(
         SessionMiddleware,
         secret_key=signing_key,
@@ -308,7 +308,8 @@ def create_app(
         request.session.setdefault("flash", []).append([kind, message])
 
     def render(request: Request, name: str, status_code: int = 200, **ctx: Any) -> HTMLResponse:
-        ctx.setdefault("user", current_user(request))
+        if "user" not in ctx:  # not read when given: the page shown while the accounts cannot be read passes None
+            ctx["user"] = current_user(request)
         ctx["csrf"] = csrf_token(request.session)
         ctx["flashes"] = request.session.pop("flash", [])
         return templates.TemplateResponse(request, name, ctx, status_code=status_code)
@@ -367,9 +368,35 @@ def create_app(
     async def login_required(request: Request, exc: LoginRequired):
         return redirect("/login?" + urlencode({"next": exc.next_path}))
 
+    unavailable_logged: list = []  # [when, reason, recoveries] of the last "accounts cannot be read" line
+
+    def accounts_unavailable(request: Request, exc: AccountsUnavailable) -> HTMLResponse:
+        """Every page while the accounts file cannot be read: 503 with a fixed sentence (the path and the
+        reason go to the server log, again when the reason changes or the file was readable in between, and
+        at most once a minute otherwise),
+        no sign-in form, and a sign-out for a browser that may still hold a session, which is neither
+        shown as signed in nor as signed out."""
+        now, key = time.monotonic(), [str(exc), users.recoveries]
+        # a failure read before a recovery was logged is not logged after it: the log's last word stays true
+        stale = exc.recoveries is not None and exc.recoveries < key[1]
+        if not stale and (not unavailable_logged or key != unavailable_logged[1:] or now - unavailable_logged[0] >= 60):
+            unavailable_logged[:] = [now, *key]
+            logging.getLogger(__name__).error(
+                "every page answers 503 until the accounts file is repaired (logged again when the reason "
+                "changes, otherwise at most once a minute): %s", key[0],
+            )
+        return render(request, "unavailable.html.j2", status_code=503, user=None,
+                      signed_in=bool(request.session.get("user")))
+
+    @app.exception_handler(AccountsUnavailable)
+    async def accounts_unavailable_page(request: Request, exc: AccountsUnavailable):
+        return await run_in_threadpool(accounts_unavailable, request, exc)
+
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, exc: HTTPException):
         titles = {403: "Not allowed", 404: "Not found", 409: "Project not usable"}
+        # An AccountsUnavailable raised while rendering this page reaches the handler above: Starlette
+        # wraps each route's exception handling inside the app-wide one.
         return await run_in_threadpool(
             render, request, "error.html.j2", status_code=exc.status_code,
             title=titles.get(exc.status_code, "Something went wrong"), message=str(exc.detail),
@@ -386,9 +413,10 @@ def create_app(
 
     @app.get("/login")
     def login_page(request: Request, next: str = "/"):
+        nxt = safe_next(next)
         if current_user(request):
-            return redirect(safe_next(next))
-        return render(request, "login.html.j2", next=safe_next(next), no_users=not users.list())
+            return redirect(nxt)
+        return render(request, "login.html.j2", next=nxt, no_users=not users.list())
 
     @app.post("/login")
     async def login(request: Request):
@@ -402,7 +430,11 @@ def create_app(
         ip = request.client.host if request.client else "?"
         who = name or "(not a user name)"
         try:
-            device = device_id(signing_key, request.cookies.get(DEVICE_COOKIE), users.get(name)) if name else None
+            if name:
+                device = device_id(signing_key, request.cookies.get(DEVICE_COOKIE), users.get(name))
+            else:  # read anyway, before the sign-in limit: during an outage every sign-in gets the outage page
+                users.list()
+                device = None
         except BaseException as e:  # a broken accounts file: nothing has begun, so nothing to release
             access_log("login_error", user=who, ip=ip, error=type(e).__name__)
             raise

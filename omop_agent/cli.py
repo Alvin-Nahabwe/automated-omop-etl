@@ -667,7 +667,7 @@ def _user_change(fn, *args) -> None:
     try:
         user = fn(*args)
     except UserError as e:
-        console.print(f"[red]{e}[/]")
+        console.print(f"[red]{escape(str(e))}[/]", highlight=False, soft_wrap=True)
         raise typer.Exit(1)
     if user is not None:
         console.print(f"{user.name}: {user.role}{'' if user.active else ' (disabled)'}")
