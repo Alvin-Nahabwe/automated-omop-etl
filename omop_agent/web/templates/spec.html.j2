@@ -11,7 +11,7 @@
   {% if gate.approval and gate.approval.note %}<p class="small">“{{ gate.approval.note }}”</p>{% endif %}
   {% if diff %}
     <div class="callout">The design changed since it was approved (by a hand edit, a redraft or the repair agent). Changes:</div>
-    <pre class="diff">{% for line in diff %}{% if line.startswith('@@') %}<span class="hunk">{{ line }}</span>{% elif line.startswith('+') and not line.startswith('+++') %}<span class="add">{{ line }}</span>{% elif line.startswith('-') and not line.startswith('---') %}<span class="del">{{ line }}</span>{% else %}{{ line }}
+    <pre class="diff" role="region" tabindex="0" aria-label="Changes to the ETL design since it was approved">{% for line in diff %}{% if line.startswith('@@') %}<span class="hunk">{{ line }}</span>{% elif line.startswith('+') and not line.startswith('+++') %}<span class="add">{{ line }}</span>{% elif line.startswith('-') and not line.startswith('---') %}<span class="del">{{ line }}</span>{% else %}{{ line }}
 {% endif %}{% endfor %}</pre>
   {% endif %}
   {% if not gate.ready %}<p class="muted">There is no design yet: it is drafted by the first pipeline run.</p>
@@ -33,7 +33,7 @@
 {% if repairs %}
 <section class="card">
   <h2>Changes made by the repair agent</h2>
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Changes made by the repair agent"><table>
     <thead><tr><th class="n">Round</th><th>Where</th><th>Change</th><th>Why</th></tr></thead>
     <tbody>{% for r in repairs %}
       <tr><td class="n">{{ r.iteration }}</td><td><code>{{ r.target_table }}{% if r.target_field %}.{{ r.target_field }}{% endif %}</code></td>
@@ -44,7 +44,7 @@
 {% endif %}
 
 {% if spec_error %}
-<div class="callout bad"><strong>etl_spec.yaml has errors</strong> and cannot be used until they are fixed on the server.<pre class="yaml">{{ spec_error }}</pre></div>
+<div class="callout bad"><strong>etl_spec.yaml has errors</strong> and cannot be used until they are fixed on the server.<pre class="yaml" role="region" tabindex="0" aria-label="Errors in etl_spec.yaml">{{ spec_error }}</pre></div>
 {% endif %}
 
 {% if spec %}
@@ -68,7 +68,7 @@
   {% for j in tm.joins %}<p class="small">{{ j.join_type }} join <code>{{ j.table }}</code> as {{ j.alias }} on <code>{{ j.on }}</code></p>{% endfor %}
   {% if tm.where %}<p class="small">only rows where <code>{{ tm.where }}</code></p>{% endif %}
   {% if tm.dedup_order %}<p class="small">one row per key, the best row first by <code>{{ tm.dedup_order }}</code></p>{% endif %}
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Table mapping {{ loop.index }}: field mappings for {{ tm.target_table }} from {{ tm.source.table }}"><table>
     <thead><tr><th>CDM field</th><th>How</th><th>From</th><th>Why</th></tr></thead>
     <tbody>{% for f in tm.fields %}
       <tr>
@@ -86,12 +86,12 @@
 <section class="card">
   <h2>Custom SQL: {{ c.name }} <span class="muted small">→ {{ c.target_table }}</span></h2>
   {% if c.rationale %}<p class="small">{{ c.rationale }}</p>{% endif %}
-  <pre class="yaml">{{ c.sql }}</pre>
+  <pre class="yaml" role="region" tabindex="0" aria-label="SQL of {{ c.name }}">{{ c.sql }}</pre>
 </section>
 {% endfor %}
 {% endif %}
 
 {% if spec_text %}
-<details class="card"><summary>The YAML file as it is on the server</summary><pre class="yaml">{{ spec_text }}</pre></details>
+<details class="card"><summary>The YAML file as it is on the server</summary><pre class="yaml" role="region" tabindex="0" aria-label="etl_spec.yaml as it is on the server">{{ spec_text }}</pre></details>
 {% endif %}
 {% endblock %}

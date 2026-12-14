@@ -400,6 +400,19 @@ class OpenAICompatibleLLM(LLMClient):
             return {"type": "json_object"}
         return None
 
+    def probe_without_key(self) -> int | None:
+        """The HTTP status of one chat request sent without the API key; None when no key is configured.
+        Raises LLMError when a key is configured but this client would not send it (llm.allow_http_key);
+        httpx errors propagate."""
+        if self._refused:
+            raise LLMError(self._refused)
+        if "authorization" not in self.client.headers:
+            return None
+        request = self.client.build_request("POST", f"{self.base_url}/chat/completions", timeout=30.0, json={
+            "model": self.cfg.model, "messages": [{"role": "user", "content": "ok"}], "max_tokens": 1})
+        del request.headers["authorization"]
+        return self.client.send(request).status_code
+
     def schema_accepted(self, output: type[pydantic.BaseModel]) -> tuple[bool, str]:
         """Whether the server can constrain an answer to this schema (asks for one token)."""
         if self._refused:

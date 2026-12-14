@@ -544,6 +544,8 @@ def test_cli_init(tmp_path, monkeypatch):
         assert sends_to_llm(load_config(tmp_path / "omop_agent.yaml")), url
         assert load_config(tmp_path / "omop_agent.yaml").llm.on_premises is None
     assert "# on_premises: true" in text
+    assert "# allow_http_key: true" in text  # offered, never set for the project
+    assert load_config(tmp_path / "omop_agent.yaml").llm.allow_http_key is False
     (tmp_path / "declared.yaml").write_text(text.replace("# on_premises: true", "on_premises: true"))
     assert not sends_to_llm(load_config(tmp_path / "declared.yaml"))
     # `status` says how to declare it, and doubts a declaration for a public host (warning only)

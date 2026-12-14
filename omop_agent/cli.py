@@ -184,6 +184,10 @@ llm:
   # itself runs on infrastructure you control: not when a local address forwards to a remote model
   # (an SSH tunnel, a gateway or VPN, an Ollama ":cloud" model).
   # on_premises: true
+  # A key for the model server (OMOP_AGENT_LLM_API_KEY) is sent only over https or over http to this
+  # machine. The bundle's "llm" service is another host on the compose network, reached over http:
+  # uncomment this only for a server you control on a network you trust.
+  # allow_http_key: true
   reasoning_effort: medium     # gpt-oss: low | medium (its default) | high
   # timeout_seconds: 3600      # CPU inference is slow; one call may take minutes
   # record_dir: ./recordings   # save live answers for offline replay

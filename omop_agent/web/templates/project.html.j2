@@ -71,7 +71,7 @@
 
 <section class="card">
   <h2>Stages</h2>
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Pipeline stages"><table>
     <thead><tr><th>Stage</th><th>Status</th><th>When</th><th>Note</th></tr></thead>
     <tbody>
     {% for stage, info in stage_rows %}
@@ -89,7 +89,7 @@
 <section class="card">
   <h2>Runs from this app</h2>
   {% if not jobs %}<p class="muted">None yet.</p>{% else %}
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Runs started from this app"><table>
     <thead><tr><th>Started</th><th>Kind</th><th>By</th><th>Status</th><th>Result</th></tr></thead>
     <tbody>
     {% for job, status in jobs %}

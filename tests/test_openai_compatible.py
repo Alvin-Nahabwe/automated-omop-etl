@@ -713,3 +713,83 @@ def test_ca_file_is_read_relative_to_the_project(tmp_path):
     (tmp_path / "omop_agent.yaml").write_text(
         "name: x\nsource: {type: csv, path: ./data}\ntarget: {url: 'postgresql://u@h/d'}\nllm: {ca_file: certs/ca.pem}\n")
     assert load_config(tmp_path / "omop_agent.yaml").llm.ca_file == (tmp_path / "certs/ca.pem").resolve()
+
+
+@pytest.mark.parametrize("without_key, passes", [(401, True), (403, True), (200, False), (204, False), (404, False), (503, False)])
+def test_llm_check_fails_when_the_server_accepts_a_request_without_the_key(monkeypatch, without_key, passes):
+    """With a key configured, one request is sent without it. A server that does not refuse it (an
+    image that does not read the key it was given, or a key lost on the way) is open to its network."""
+    from omop_agent.llm.check import run_checks
+
+    monkeypatch.setenv("OMOP_AGENT_LLM_API_KEY", "sk-KEYED-CHECK")
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("authorization"))
+        if "authorization" not in request.headers:
+            return httpx.Response(without_key, json={"error": "x"})
+        return httpx.Response(400, text="failed to parse grammar")  # the keyed requests: not what this tests
+
+    llm = OpenAICompatibleLLM(LLMConfig(base_url="http://127.0.0.1:8080/v1"),
+                              client=httpx.Client(transport=httpx.MockTransport(handler),
+                                                  headers={"Authorization": "Bearer sk-KEYED-CHECK"}))
+    first = run_checks(llm, schemas=False).checks[0]
+    assert first.name == "requests without the key are refused" and first.ok is passes, first
+    assert None in seen and seen.count(None) == 1  # one request without the key
+    if not passes:
+        assert "sk-KEYED-CHECK" not in first.detail
+        if 200 <= without_key < 300:
+            assert "accepts requests without a key" in first.detail
+        else:  # an answer that says nothing about the key is not "open"
+            assert "accepts" not in first.detail and f"could not tell" in first.detail and f"HTTP {without_key}" in first.detail
+            assert "expected 401" in first.detail and "503 means the model is still loading" in first.detail
+
+
+def test_llm_check_sends_no_request_without_the_key_when_none_is_configured(monkeypatch):
+    from omop_agent.llm.check import run_checks
+
+    monkeypatch.delenv("OMOP_AGENT_LLM_API_KEY", raising=False)
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(400, text="failed to parse grammar")
+
+    llm = OpenAICompatibleLLM(LLMConfig(base_url="http://127.0.0.1:8080/v1"),
+                              client=httpx.Client(transport=httpx.MockTransport(handler)))
+    report = run_checks(llm, schemas=False)
+    assert "requests without the key are refused" not in [c.name for c in report.checks]
+
+
+def _keyed_check_entry(llm):
+    from omop_agent.llm.check import CheckReport, _check_key_is_required
+
+    report = CheckReport(provider=llm.provider, model=llm.model)
+    _check_key_is_required(llm, report)
+    return [c for c in report.checks if c.name == "requests without the key are refused"]
+
+
+def _open_keyed_llm(monkeypatch):
+    monkeypatch.setenv("OMOP_AGENT_LLM_API_KEY", "sk-Q4KEY0123456789")
+    return OpenAICompatibleLLM(
+        LLMConfig(base_url="http://127.0.0.1:8080/v1"),
+        client=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={})),
+                            headers={"Authorization": "Bearer sk-Q4KEY0123456789"}))
+
+
+@pytest.mark.parametrize("how", ["method returns None", "method missing", "key would not be sent"])
+def test_llm_check_fails_when_a_key_is_configured_and_no_request_without_it_could_be_sent(monkeypatch, how):
+    """A configured key must never skip the check: nothing may pass when the probe cannot run."""
+    llm = _open_keyed_llm(monkeypatch)
+    if how == "method returns None":
+        llm.probe_without_key = lambda: None
+    elif how == "method missing":
+        class NoProbe(OpenAICompatibleLLM):
+            probe_without_key = property(lambda s: (_ for _ in ()).throw(AttributeError()))
+        llm.__class__ = NoProbe
+    else:  # http to another machine without llm.allow_http_key: the client does not send the key
+        llm = OpenAICompatibleLLM(LLMConfig(base_url="http://10.0.0.5:8080/v1"),
+                                  client=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200))))
+    (entry,) = _keyed_check_entry(llm)
+    assert entry.ok is False and "could not send a request without the key" in entry.detail, entry
+    assert "sk-Q4KEY0123456789" not in entry.detail

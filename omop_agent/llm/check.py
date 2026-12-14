@@ -12,10 +12,12 @@ and reports how long each took, which is what decides whether a model is usable 
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
+import httpx
 from pydantic import BaseModel, Field
 
 from ..models import MappingBatchDecision, SourceAnnotations, TableMapping, TablePlan
@@ -79,11 +81,40 @@ def _timed(report: CheckReport, name: str, fn) -> Any:
     return value
 
 
+def _check_key_is_required(llm: LLMClient, report: CheckReport) -> None:
+    """With a key configured, send one request without it: a server that does not refuse it is open to
+    everyone on its network (an image that does not read the key it was given, or a key lost on the way)."""
+    cfg = getattr(llm, "cfg", None)
+    if llm.provider != "openai_compatible" or not any(os.environ.get(v) for v in getattr(cfg, "api_key_env", [])):
+        return  # no key is configured: nothing to check
+    started = time.time()
+    probe = getattr(llm, "probe_without_key", None)
+    try:
+        status = probe() if probe else None
+    except httpx.HTTPError as e:  # reported as a failed check, with the kind of error and no URL
+        ok, detail = False, clip(f"could not ask the server ({type(e).__name__})", 400)
+    except LLMError as e:  # the client would not send the key (llm.allow_http_key): said by the other checks too
+        ok, detail = False, clip(f"could not send a request without the key: {e}", 400)
+    else:
+        if status is None:  # a key is configured, so a check that cannot run must not pass
+            ok, detail = False, "could not send a request without the key"
+        elif status in (401, 403):
+            ok, detail = True, f"a request without the key was refused (HTTP {status})"
+        elif 200 <= status < 300:
+            ok, detail = False, f"the model server accepts requests without a key (HTTP {status} without one)"
+        else:
+            ok, detail = False, (f"could not tell whether a request without the key is refused: HTTP {status} "
+                                 "(expected 401; 503 means the model is still loading)")
+    report.checks.append(Check("requests without the key are refused", ok, round(time.time() - started, 1), detail))
+
+
 def run_checks(llm: LLMClient, schemas: bool = True) -> CheckReport:
     report = CheckReport(provider=llm.provider, model=llm.model)
     if not llm.available:
         report.checks.append(Check("model configured", False, 0.0, f"llm.provider is {llm.provider!r}"))
         return report
+
+    _check_key_is_required(llm, report)
 
     if schemas and hasattr(llm, "schema_accepted"):
         for model in PIPELINE_SCHEMAS:

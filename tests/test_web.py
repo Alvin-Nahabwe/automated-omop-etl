@@ -400,7 +400,7 @@ def test_spec_diff_leaves_out_the_new_fields_at_their_default(site):
     assert "route_by_domain: true" in ws.spec_yaml.read_text()
     page = client.get("/p/demo/spec").text
     assert "changed since approval" in page and "edited by repair" in page
-    diff = page.split('<pre class="diff">')[1].split("</pre>")[0]
+    diff = page.split('<pre class="diff"')[1].split(">", 1)[1].split("</pre>")[0]
     assert "edited by repair" in diff
     assert "route_by_domain" not in diff and "derive_eras" not in diff and "dedup_order: null" not in diff
 
@@ -1274,3 +1274,149 @@ def test_viewers_without_a_shareable_report_are_told_who_can_open_the_full_one(s
     for path in ("/p/demo/report", "/p/demo/report?version=shareable"):
         r = client.get(path)
         assert r.status_code == 404 and CANARY not in r.text and "reviewer" in r.text, path
+
+
+def _scroll_selectors(css: str | None = None) -> list[tuple[str, str]]:
+    """(tag or '', class) of every selector in a stylesheet whose rule makes the element scroll (app.css
+    unless css is given). A selector it cannot read as `tag.class` stops the test: teach it here."""
+    if css is None:
+        css = (Path(__file__).parent.parent / "omop_agent" / "web" / "static" / "app.css").read_text()
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+    found = []
+    for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
+        if not re.search(r"overflow(-x|-y)?\s*:[^;}]*\b(auto|scroll)\b", body):
+            continue
+        for sel in selectors.split(","):
+            m = re.fullmatch(r"\s*([a-z0-9]*)\.([\w-]+)\s*", sel)
+            assert m, f"the stylesheet makes {sel.strip()!r} scroll: teach this test to find it"
+            found.append((m.group(1), m.group(2)))
+    return found
+
+
+def _scroll_containers(html: str) -> list[dict]:
+    from html.parser import HTMLParser
+
+    selectors = _scroll_selectors()
+    out: list[dict] = []
+
+    class Find(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            a = dict(attrs)
+            classes = (a.get("class") or "").split()
+            if any(c in classes and t in ("", tag) for t, c in selectors):
+                out.append({"tag": tag, **a})
+
+    Find().feed(html)
+    return out
+
+
+def test_every_scroll_container_has_an_accessible_name_and_takes_the_keyboard(site):
+    """A box that scrolls is a region with a name (`aria-label`) a screen reader can announce, and
+    can be focused (`tabindex=0`) so the keyboard can scroll it. The scroll containers are found
+    from app.css (every rule with overflow auto or scroll), on the pages that hold them."""
+    from datetime import datetime, timezone
+
+    from omop_agent.models import ColumnProfile, SourceProfile, TableProfile, ValueFreq
+    from omop_agent.workspace import utcnow
+
+    client, ws, *_ = site
+    assert ("", "tw") in _scroll_selectors() and ("pre", "log") in _scroll_selectors()
+    cfg_path = ws.root.parent / "omop_agent.yaml"
+    cfg_path.write_text(cfg_path.read_text().replace(
+        "llm: {provider: none}", "llm: {provider: openai_compatible, base_url: 'https://llm.example.org/v1', on_premises: false}"))
+    ws.save_json(ws.profile_json, SourceProfile(source_type="csv", generated_at=utcnow(), min_cell_count=5, tables=[
+        TableProfile(name="va", n_rows=100, columns=[
+            ColumnProfile(name="deceased_name", inferred_type="string", n_rows=100, n_null=0, n_distinct=80,
+                          unique=False, is_pii=True, pii_reason="the column name suggests a person's name"),
+            ColumnProfile(name="cause", inferred_type="string", n_rows=100, n_null=0, n_distinct=2, unique=False,
+                          top_values=[ValueFreq(value="Malaria", count=60)])])]))
+    job = Job(id="20261214T100000-abcdef", kind="continue", by="olive", config_path=str(cfg_path),
+              created_at=datetime(2026, 12, 14, 10, tzinfo=timezone.utc), status="failed", message="stopped")
+    store = JobStore(ws)
+    store.save(job)
+    store.log_path(job.id).write_text("build started\n")
+    ws.audit("stage_started", stage="build")
+    login(client, "rita")
+    record_approval(ws, "design", "rita")
+    ws.spec_yaml.write_text(ws.spec_yaml.read_text().replace("Sex code 9", "Sex code 9 (edited)"))  # a diff to show
+    pages = {"/": 1, "/p/demo": 1, "/p/demo/audit": 1, "/p/demo/spec": 3, "/p/demo/privacy": 2,
+             f"/p/demo/runs/{job.id}": 1}  # the least each page holds, so a page that loses them fails too
+    for path, least in pages.items():
+        found = _scroll_containers(client.get(path).text)
+        assert len(found) >= least, (path, found)
+        for el in found:
+            assert el.get("role") == "region", (path, el)
+            assert (el.get("aria-label") or "").strip(), (path, el)
+            assert el.get("tabindex") == "0", (path, el)
+    # the name says what the box holds: two boxes on one page are told apart
+    spec = _scroll_containers(client.get("/p/demo/spec").text)
+    labels = [e["aria-label"] for e in spec if e["tag"] == "pre"]
+    assert len(labels) == len(set(labels)), labels
+
+
+def test_the_privacy_page_marks_configuration_names_as_code(site):
+    client, ws, *_ = site
+    login(client, "rita")
+    assert "(<code>llm.provider: none</code>)" in client.get("/p/demo/privacy").text
+    cfg_path = ws.root.parent / "omop_agent.yaml"
+    cfg_path.write_text(cfg_path.read_text().replace(
+        "llm: {provider: none}", "llm: {provider: openai_compatible, base_url: 'http://llm:8080/v1', on_premises: true}"))
+    assert "declared on premises (<code>llm.on_premises: true</code>)" in client.get("/p/demo/privacy").text
+
+
+def test_every_scroll_container_in_every_template_is_named_whatever_branch_renders_it():
+    """The same rule as above, read from the template files, so a box in a branch no fixture renders
+    (a spec that cannot be read, custom SQL, a failed check of a derived table) is held to it too. The
+    report carries its own stylesheet: its scrolling classes count too. A scrolling class name built by a
+    template expression, an inline overflow style, and two boxes of one template with the same name, are refused."""
+    from html.parser import HTMLParser
+
+    root = Path(__file__).parent.parent / "omop_agent"
+    selectors = _scroll_selectors()
+    files = sorted((root / "web" / "templates").glob("*.j2")) + sorted((root / "report" / "templates").glob("*.j2"))
+    problems, seen = [], 0
+
+    class Find(HTMLParser):
+        def __init__(self, name, selectors):
+            super().__init__()
+            self.name, self.selectors, self.labels = name, selectors, {}
+
+        def handle_starttag(self, tag, attrs):
+            nonlocal seen
+            a = dict(attrs)
+            where = (self.name, self.getpos()[0], tag, a.get("class"))
+            for expr in re.findall(r"\{\{.*?\}\}|\{%.*?%\}", a.get("class") or ""):
+                if any(re.search(rf"\b{c}\b", expr) for _, c in self.selectors):
+                    problems.append(("a scrolling class built by an expression: this test cannot see it", *where))
+            if re.search(r"overflow", a.get("style") or ""):
+                problems.append(("inline overflow style", *where))
+            classes = (a.get("class") or "").split()
+            if any(c in classes and t in ("", tag) for t, c in self.selectors):
+                seen += 1
+                label = (a.get("aria-label") or "").strip()
+                if a.get("role") != "region" or a.get("tabindex") != "0" or not label:
+                    problems.append(("missing role, tabindex or aria-label", *where))
+                if label in self.labels:
+                    problems.append((f"same name as line {self.labels[label]}", *where))
+                self.labels[label] = self.getpos()[0]
+
+    for f in files:
+        text = f.read_text()
+        style = "".join(re.findall(r"<style[^>]*>(.*?)</style>", text, flags=re.S))
+        Find(f.name, selectors + (_scroll_selectors(style) if style else [])).feed(text)
+    assert len(files) >= 10 and seen >= 30, (len(files), seen)  # the directories moved: this looked at nothing
+    assert not problems, problems
+
+
+@pytest.mark.parametrize("css, found", [
+    (".a, .b { overflow-x: auto; }", [("", "a"), ("", "b")]),
+    ("pre.log, pre.diff { color: red; overflow: hidden auto; }", [("pre", "log"), ("pre", "diff")]),
+    (".c { overflow: hidden; } /* .d { overflow: auto } */", []),
+])
+def test_the_scroll_selector_reader_sees_lists_two_valued_overflow_and_ignores_the_rest(css, found):
+    assert _scroll_selectors(css) == found
+
+
+def test_the_scroll_selector_reader_stops_on_a_selector_it_cannot_read():
+    with pytest.raises(AssertionError, match="teach this test"):
+        _scroll_selectors(".card .box { overflow: auto; }")

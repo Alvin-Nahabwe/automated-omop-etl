@@ -909,3 +909,26 @@ def test_the_shareable_report_names_an_unreadable_artifact_without_its_contents(
     assert any(p.startswith("dq_results.json: ValidationError") for p in shared), shared
     assert "Zyxq" not in json.dumps(shared), shared
     assert "Zyxq" in json.dumps(collect_report_data(cfg, ws)["problems"])  # the full report keeps it
+
+
+def test_every_scrolling_table_of_the_report_is_a_named_region_with_its_own_name(full_ws):
+    """Rendered (loops included): a table that scrolls is a focusable region, and no two share a name."""
+    from html.parser import HTMLParser
+
+    cfg, ws = full_ws
+    for shareable in (False, True):
+        _, html_path = build_report(cfg, ws, shareable=shareable)
+        boxes: list[dict] = []
+
+        class P(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                a = dict(attrs)
+                if "tw" in (a.get("class") or "").split():
+                    boxes.append(a)
+
+        P().feed(html_path.read_text())
+        assert len(boxes) >= 10, len(boxes)
+        assert all(b.get("role") == "region" and b.get("tabindex") == "0" for b in boxes)
+        names = [(b.get("aria-label") or "").strip() for b in boxes]
+        assert all(names), names
+        assert len(names) == len(set(names)), sorted(n for n in names if names.count(n) > 1)

@@ -71,7 +71,7 @@ itself was not pulled or run here.
   server whose certificate your own certificate authority signed, set `llm.ca_file` to that CA's
   PEM file (a CA certificate with the usual extensions: Python checks them strictly); only that CA
   is then trusted. The bundle's `llm` service is reached over http inside the compose network, so
-  a key for it needs `llm.allow_http_key: true`.
+  its key (which the service requires) needs `llm.allow_http_key: true`.
 * On a two-socket server, `numactl --interleave=all llama-server ...` (or llama.cpp's `--numa`
   options) is usually 20-30 % faster. [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp), a
   CPU-optimised fork with the same command line, is often faster still.

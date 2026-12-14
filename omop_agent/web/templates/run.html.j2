@@ -28,6 +28,6 @@
 <section class="card">
   <h2>Log</h2>
   {% if log_withheld %}<p class="muted">The log is shown to reviewers and operators only: it can quote source data.</p>
-  {% else %}<pre class="log">{{ log or 'No output yet.' }}</pre>{% endif %}
+  {% else %}<pre class="log" role="region" tabindex="0" aria-label="Run log">{{ log or 'No output yet.' }}</pre>{% endif %}
 </section>
 {% endblock %}

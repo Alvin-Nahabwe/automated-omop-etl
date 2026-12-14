@@ -415,6 +415,32 @@ never replaced by the app. Concurrent sign-in attempts are now counted as they s
 wrong passwords cannot get more checks than the limit allows (docs/deferred.md rows 57 and 62). Not
 run: an upgrade of an existing install; checked with the test suite.
 
+**The bundle's model server needs a key, and the containers are locked down.** In `deploy/`, the
+`llm` service (the `llm` profile) refuses to start unless `OMOP_AGENT_LLM_API_KEY` in `.env` is
+set (at least 16 letters and digits; `deploy/.env.example` says how to make one); before, it answered
+anyone on the compose network. The app sends the same key, and omop-agent sends a key only over
+https or over http to this machine's own loopback address, so each project on the `llm` service
+needs `allow_http_key: true` under `llm:` in its `omop_agent.yaml` once the key is set (`init` writes
+it commented out; it is not set for you). Without
+the profile nothing changes: `docker compose up` needs no key. The app and model containers now
+run with a read-only root file system, all capabilities dropped and `no-new-privileges`, the
+database with `no-new-privileges`, and the database image is pinned by digest (`POSTGRES_IMAGE`
+overrides it). The model files in `models/` must be readable by everyone on the server. After
+`git pull`, run `docker compose --profile llm up -d --wait` to recreate the containers, all of them
+(`up -d llm` would leave the app without the key), and read `docker compose logs llm` if the
+model server does not become healthy: `up -d` says "Started" even when it refuses to start. The key
+must be at least 16 letters and digits. The model server's health check now also fails when a
+request without a key is not refused (it asks `/props`, which every llama.cpp release from b6000 to
+b13043 protects), and `llm-check` sends one request without the key too. A replacement `LLAMA_CPP_IMAGE`
+must contain `/bin/sh`, `curl` and `/app/llama-server`, and its server must read its key from
+`LLAMA_API_KEY`. Checked: the `docker` and `docker-r`
+steps of CI, run by hand against these settings (the app and R images, the demo, the web pages, the
+data-quality checks), `docker compose config` with and without the profile and the key, and the
+model server's start-up check, run in a container with a stand-in program, and the model server
+(llama.cpp b13043 built from source, in an image made to the project's recipe) under the read-only root file
+system and dropped capabilities with the key check and the health check as shipped. Not run: the
+pinned llama.cpp image itself (its download host was refused in that session).
+
 **A suggested concept approved in the web app stays approved in a vocabulary whose fields expect
 different domains.** In such a vocabulary no concept is approved automatically. Before, a suggestion
 a reviewer approved in the web app was also turned back to UNCHECKED the next time the mappings were
