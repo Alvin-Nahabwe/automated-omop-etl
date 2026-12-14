@@ -73,7 +73,7 @@ from ..models import (
     TableMapping,
 )
 from ..pii_reads import SCOPE_REFUSED, SQL_UNREADABLE, IdentifierCheckError, SQLScopeError, identifier_reads, mapping_scope
-from ..privacy import name_rule, pii_columns, pii_references, profile_prompt_text
+from ..privacy import _entries, name_rule, pii_columns, pii_references, profile_prompt_text
 from ..profiling.profiler import KEY_MAX_LISTED_DISTINCT, _is_key_column
 from ..sqlguard import fragment_issues, strip_literals, strip_values
 from ..workspace import Workspace, utcnow
@@ -164,7 +164,7 @@ tables are staged source table names (or {src}., {vocab}., {etl}.-qualified name
 single expression or condition: no statement separators, no catalog, file or session functions, and no
 direct identifiers (names, phone numbers, national ids, addresses, GPS): those are never loaded into the
 CDM, and a filter, dedup_order or join condition never tests one (a join may only link two tables on it,
-a.col = b.col).
+a.col = b.col, and never on a column the profile marks "a join may not link on it").
 
 How to work:
 1. Diagnose the root cause of each failure before changing anything. Read the mapping and its compiled
@@ -204,6 +204,8 @@ class RepairState:
     schemas: Schemas
     cfg: ProjectConfig
     profile: SourceProfile | None = None
+    # the columns a join may link on (privacy.link_columns: the reviewed flags only); every caller gives them
+    link_columns: dict[str, set[str]] = field(kw_only=True)
     iteration: int = 1
     actions: list[RepairAction] = field(default_factory=list)
     trigger: str = ""
@@ -1021,12 +1023,19 @@ def _table_ref_issue(state: RepairState, ref: str) -> str | None:
     return None
 
 
+def _cleared(state: RepairState) -> set[str]:
+    """``table.column`` entries ``privacy.not_pii_columns`` clears, lower case; one
+    ``privacy.pii_columns`` also lists stays an identifier, as in ``privacy.apply_overrides``."""
+    return _entries(state.cfg.privacy.not_pii_columns) - _entries(state.cfg.privacy.pii_columns)
+
+
 def _pii_tokens(state: RepairState, tm: TableMapping) -> list[str]:
     """Direct-identifier columns of the mapping's source tables named anywhere in its SQL (also
     unqualified); complements ``privacy.pii_references``, which follows alias.column references.
-    A column ``privacy.not_pii_columns`` clears is not one, whatever its name."""
+    A column ``privacy.not_pii_columns`` clears is not one, whatever its name, unless
+    ``privacy.pii_columns`` also lists it."""
     pii = pii_columns(state.profile, state.cfg.privacy)
-    cleared = {e.strip().lower() for e in state.cfg.privacy.not_pii_columns}
+    cleared = _cleared(state)
     texts = [f.expression for f in tm.fields] + [tm.where, tm.dedup_order] + [j.on for j in tm.joins]
     tokens = set().union(*(_tokens(t) for t in texts))
     hits: list[str] = []
@@ -1040,18 +1049,10 @@ def _pii_tokens(state: RepairState, tm: TableMapping) -> list[str]:
     return hits
 
 
-def _link_test(state: RepairState):
-    """``(table, column) -> bool``: a column a join may link on (``selecting_view``), as the
-    validator judges one: flagged by the reviewed profile or ``privacy.pii_columns``. The name
-    rules widen what counts as a read of an identifier, so they never widen what counts as a link."""
-    pii = pii_columns(state.profile, state.cfg.privacy)
-    return lambda table, column: column in pii.get(table, set())
-
-
 def _identifier_test(state: RepairState):
     """``(table, column) -> bool``: a direct identifier, as ``_pii_tokens`` judges one."""
     pii = pii_columns(state.profile, state.cfg.privacy)
-    cleared = {e.strip().lower() for e in state.cfg.privacy.not_pii_columns}
+    cleared = _cleared(state)
 
     def is_identifier(table: str, column: str) -> bool:
         return f"{table}.{column}" not in cleared and (column in pii.get(table, set()) or _pii_pattern(column, state))
@@ -1068,7 +1069,7 @@ _ID_MAP_KEYS = {
 def mapping_issues(state: RepairState, tm: TableMapping) -> list[str]:
     """Why ``tm`` may not be applied (empty when it may); checked before compiling."""
     from ..design.validate import (SELECTS_BY_IDENTIFIERS, _staged_name, key_column_refs, key_grammar_issue,
-                                   loading_view, selecting_view)
+                                   link_refusal, link_test, loading_view, selecting_view)
 
     issues: list[str] = []
     aliases = {tm.source.alias.lower(): tm.source.table, **{j.alias.lower(): j.table for j in tm.joins}}
@@ -1116,7 +1117,7 @@ def mapping_issues(state: RepairState, tm: TableMapping) -> list[str]:
         loading = loading_view(tm)
         pii = list(dict.fromkeys(pii_references(loading, state.profile, state.cfg.privacy)
                                  + _pii_tokens(state, loading)))
-        selecting = selecting_view(tm, _link_test(state))
+        selecting = selecting_view(tm, link_test(state.link_columns))
         selecting_pii = list(dict.fromkeys(pii_references(selecting, state.profile, state.cfg.privacy)
                                            + _pii_tokens(state, selecting)))
     if pii:
@@ -1125,7 +1126,8 @@ def mapping_issues(state: RepairState, tm: TableMapping) -> list[str]:
             "be loaded into the CDM (only a person_id or visit_id key may read one)"
         )
     if selecting_pii:
-        issues.append(f"selects its rows by direct identifier column(s) {', '.join(selecting_pii)}; {SELECTS_BY_IDENTIFIERS}")
+        issues.append(f"selects its rows by direct identifier column(s) {', '.join(selecting_pii)}; {SELECTS_BY_IDENTIFIERS}"
+                      + link_refusal(tm, _identifier_test(state), state.link_columns, state.profile, cfg=state.cfg))
     target = tm.target_table.lower()
     for fm in tm.fields:
         name = fm.target_field.lower()
@@ -1143,14 +1145,15 @@ def identifier_issue(state: RepairState, tm: TableMapping) -> str | None:
     (``pii_reads``): it also finds the spellings ``mapping_issues`` cannot see in the text (a whole
     row, a quoted name). Run right after ``scope_issue``, before anything plans or counts the
     mapping; a mapping that cannot be checked is refused."""
-    from ..design.validate import SELECTS_BY_IDENTIFIERS, loaded_expressions, selecting_expressions
+    from ..design.validate import (SELECTS_BY_IDENTIFIERS, link_refusal, link_test, loaded_expressions,
+                                   selecting_expressions)
 
     is_identifier = _identifier_test(state)
     profiled = [t.name for t in state.profile.tables] if state.profile else None
     try:
         pii = identifier_reads(state.conn, state.schemas, tm, loaded_expressions(tm), is_identifier, state.cfg,
                                profiled=profiled)
-        selecting = identifier_reads(state.conn, state.schemas, tm, selecting_expressions(tm, _link_test(state)),
+        selecting = identifier_reads(state.conn, state.schemas, tm, selecting_expressions(tm, link_test(state.link_columns)),
                                      is_identifier, state.cfg, profiled=profiled)
     except IdentifierCheckError as e:
         why = redact_error(str(e), known=state.known_identifiers())
@@ -1160,7 +1163,8 @@ def identifier_issue(state: RepairState, tm: TableMapping) -> str | None:
         return (f"loads direct-identifier (PII) column(s) {', '.join(pii)} into a CDM field; direct identifiers must "
                 "never be loaded into the CDM (only a person_id or visit_id key may read one)")
     if selecting:
-        return f"selects its rows by direct identifier column(s) {', '.join(selecting)}; {SELECTS_BY_IDENTIFIERS}"
+        return (f"selects its rows by direct identifier column(s) {', '.join(selecting)}; {SELECTS_BY_IDENTIFIERS}"
+                + link_refusal(tm, is_identifier, state.link_columns, state.profile, cfg=state.cfg))
     return None
 
 
@@ -1617,7 +1621,7 @@ def build_repair_tools(state: RepairState) -> list[AgentTool]:
         if state.profile.table(inp.table) is None:
             names = ", ".join(t.name for t in state.profile.tables)
             return f"ERROR: no source table named {inp.table!r}. Profiled tables: {names}"
-        return profile_prompt_text(state.profile, state.cfg.privacy, tables=[inp.table])
+        return profile_prompt_text(state.profile, state.cfg.privacy, tables=[inp.table], link_columns=state.link_columns)
 
     def count(inp: CountRecordsInput) -> str:
         return count_records(state, inp)
@@ -1965,8 +1969,10 @@ def repair_spec(
     cfg: ProjectConfig,
     ws: Workspace | None,
     profile: SourceProfile | None,
+    link_columns: dict[str, set[str]],
 ) -> tuple[ETLSpec, list[RepairAction]]:
-    """Let the repair agent fix ``spec`` for the current failures. Returns (new spec, actions)."""
+    """Let the repair agent fix ``spec`` for the current failures. Returns (new spec, actions).
+    ``link_columns``: the columns a join may link on (``privacy.link_columns``: the reviewed flags only)."""
     etl_errors, checks = repair_triggers(dq, etl_result, cfg, spec)
     if not etl_errors and not checks:
         return spec, []
@@ -1986,6 +1992,7 @@ def repair_spec(
         schemas=schemas,
         cfg=cfg,
         profile=profile,
+        link_columns=link_columns,
         iteration=iteration,
         actions=[],
         trigger=", ".join(keys)[:500],

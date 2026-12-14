@@ -212,6 +212,13 @@ class Pipeline:
         profile = self.ws.load_json(self.ws.profile_json, SourceProfile)
         return apply_overrides(profile, self.cfg.privacy, self.load_annotations())
 
+    def link_columns(self) -> dict[str, set[str]]:
+        """The columns a join may link on: the reviewed flags only (``privacy.link_columns`` of the
+        profile as staged, without the model's labels). Its callers run on a profiled source."""
+        from .privacy import link_columns
+
+        return link_columns(self.ws.load_json(self.ws.profile_json, SourceProfile), self.cfg.privacy)
+
     def load_annotations(self) -> SourceAnnotations | None:
         p = self.ws.annotations_json
         return self.ws.load_json(p, SourceAnnotations) if p.exists() else None
@@ -314,7 +321,7 @@ class Pipeline:
                 try:
                     spec = design_etl(
                         self.load_profile(), self.load_annotations(), self.cfg, self.llm, self.conn, self.schemas,
-                        self.ws,
+                        self.ws, link_columns=self.link_columns(),
                     )
                 except Exception:
                     kept = len(AnswerJournal(self.ws, "design"))
@@ -543,12 +550,20 @@ class Pipeline:
     def validated_spec(self) -> ETLSpec:
         """Load etl_spec.yaml and validate it again: it may have been edited by hand since it was
         designed. Errors (unsafe SQL, identifiers loaded into the CDM, events not linked through
-        the id maps, unknown fields, ...) stop the build; warnings are logged."""
+        the id maps, unknown fields, ...) stop the build; warnings are logged. A source never
+        profiled is refused, as by the design gate: without the profile the columns that identify
+        people cannot be told apart."""
         from .design.validate import format_issues, validate_spec
 
         spec = self.load_spec()
-        profile = self.load_profile() if self.ws.profile_json.exists() else None
-        issues = validate_spec(spec, profile, self.conn, self.schemas, privacy=self.cfg.privacy, cfg=self.cfg)
+        if not self.ws.profile_json.exists():
+            message = (f"the source has not been profiled ({self.ws.profile_json.name} is missing), so the columns "
+                       "that identify people cannot be checked; run `omop-agent profile` first")
+            self.ws.audit("spec_invalid", errors=[message])
+            raise SpecInvalid(message)
+        profile = self.load_profile()
+        issues = validate_spec(spec, profile, self.conn, self.schemas, privacy=self.cfg.privacy, cfg=self.cfg,
+                               link_columns=self.link_columns())
         self.conn.rollback()
         errors = [i for i in issues if i.severity == "error"]
         for i in issues:
@@ -692,7 +707,8 @@ class Pipeline:
         if self.ws.spec_yaml.exists():  # the spec exactly as reviewed, before any automatic repair
             (self.ws.root / "etl_spec.before_repair.yaml").write_text(self.ws.spec_yaml.read_text())
         spec = self.validated_spec()
-        profile = self.load_profile() if self.ws.profile_json.exists() else None
+        profile = self.load_profile()
+        link_cols = self.link_columns()
         max_iter = self.cfg.quality.max_repair_iterations
         iteration = 0
         best: tuple[tuple, ETLSpec, int] | None = None  # (score, spec, iteration)
@@ -728,6 +744,7 @@ class Pipeline:
             spec, actions = repair_spec(
                 spec, iteration=iteration, dq=report, etl_result=etl, llm=self.llm, conn=self.conn,
                 schemas=self.schemas, cfg=self.cfg, ws=self.ws, profile=profile,
+                link_columns=link_cols,
             )
             for a in actions:
                 self.log(f"  ✎ {a.target_table}.{a.target_field or '*'}: {a.change}")

@@ -786,3 +786,141 @@ def test_the_vocabulary_re_measure_runs_only_what_the_build_would(designed, monk
         assert [t for t in measured[0].table_mappings if t.target_table == "person"]
     finally:
         p.close()
+
+
+def _linked_on(designed, reviewed: list[str], labelled: list[str]):
+    """The demo project with the death mapping joined to individuals on individual_id
+    (``q.individual_id = x.individual_id``), ``reviewed`` listed in ``privacy.pii_columns`` and
+    ``labelled`` labelled as identifiers by the model only: (config, workspace)."""
+    from omop_agent.models import ColumnAnnotation, SourceAnnotations
+
+    cfg = load_config(designed)
+    cfg = cfg.model_copy(update={"privacy": cfg.privacy.model_copy(update={"pii_columns": reviewed})})
+    ws = Workspace(cfg.workdir)
+    ann = ws.load_json(ws.annotations_json, SourceAnnotations)
+    keys = {k.lower() for k in labelled}
+    columns = [c for c in ann.columns if f"{c.table}.{c.column}".lower() not in keys]
+    columns += [ColumnAnnotation(table=k.split(".")[0], column=k.split(".")[1], semantic_type="pii",
+                                 description="An identifier.", origin="llm") for k in labelled]
+    ws.save_json(ws.annotations_json, ann.model_copy(update={"columns": columns}))
+    spec = yaml.safe_load(ws.spec_yaml.read_text())
+    death = next(m for m in spec["table_mappings"] if m["target_table"] == "death")
+    death["joins"] = [{"table": "individuals", "alias": "q", "on": "q.individual_id = x.individual_id"}]
+    ws.spec_yaml.write_text(yaml.safe_dump(spec, sort_keys=False))
+    return cfg, ws
+
+
+_SELECTS = "selects its rows by direct identifier column(s)"
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("reviewed, labelled, refused", [
+    # a reviewed identifier compared with a column only the model labelled: not a link, a read
+    (["individuals.individual_id"], ["deaths.individual_id"], True),
+    (["deaths.individual_id"], ["individuals.individual_id"], True),
+    # both labelled by the model only: still identifiers when read, never a link
+    ([], ["individuals.individual_id", "deaths.individual_id"], True),
+    # both flagged by the review, whatever the model said of them: a link
+    (["individuals.individual_id", "deaths.individual_id"], [], False),
+    (["individuals.individual_id", "deaths.individual_id"], ["deaths.individual_id"], False),
+], ids=["reviewed-to-labelled", "labelled-to-reviewed", "both-labelled", "both-reviewed", "reviewed-and-labelled"])
+def test_a_join_links_only_on_the_reviewed_flags(designed, reviewed, labelled, refused):
+    """docs/architecture.md, "Keeping direct identifiers out of the CDM": which columns may link
+    is judged by the reviewed flags only (the profile and privacy.pii_columns). The model's labels
+    widen what counts as a read of an identifier, never what counts as a link: in the design
+    gate's check and in the build's re-validation alike."""
+    from omop_agent.db import Schemas
+    from omop_agent.design import gate
+
+    cfg, ws = _linked_on(designed, reviewed, labelled)
+    opened: list = []
+    try:
+        check = gate.check_design(cfg, ws, Schemas.from_config(cfg.target), _open(opened))
+    finally:
+        for c in opened:
+            c.close()
+    death = [i for i in check.issues if i.target_table == "death" and i.severity == "error"]
+    assert any(_SELECTS in i.message for i in death) is refused, death
+    p = Pipeline(cfg, log=lambda m: None)
+    try:
+        if refused:
+            with pytest.raises(SpecInvalid) as e:
+                p.validated_spec()
+            assert _SELECTS in str(e.value) and "death" in str(e.value), str(e.value)
+        else:
+            try:
+                p.validated_spec()
+            except SpecInvalid as e:  # the person mapping loads individual_id: only death is judged here
+                assert not [line for line in str(e).splitlines() if "death" in line and _SELECTS in line], str(e)
+    finally:
+        p.close()
+
+
+class _Stop(Exception):
+    pass
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("stage", ["design", "repair"])
+def test_the_pipeline_gives_the_reviewed_link_columns(designed, monkeypatch, stage):
+    """What ``Pipeline.design`` hands ``design_etl`` and what ``build_check_repair`` hands
+    ``repair_spec``: ``privacy.link_columns`` of profile.json, never the profile with the model's
+    labels applied (a column only the model labelled is not in it)."""
+    from types import SimpleNamespace
+
+    from omop_agent.design import designer
+    from omop_agent.models import ETLSpec
+    from omop_agent.privacy import link_columns
+    from omop_agent.quality import repair
+
+    cfg, ws = _linked_on(designed, ["individuals.individual_id"], ["deaths.individual_id"])
+    expected = link_columns(ws.load_json(ws.profile_json, SourceProfile), cfg.privacy)
+    assert "individual_id" in expected["individuals"] and "individual_id" not in expected.get("deaths", set())
+    seen: dict = {}
+
+    def capture(*args, **kwargs):
+        seen.update(kwargs)
+        raise _Stop
+
+    p = Pipeline(cfg, log=lambda m: None)
+    try:
+        if stage == "design":
+            monkeypatch.setattr(designer, "design_etl", capture)
+            with pytest.raises(_Stop):
+                p.design(redraft=True)
+        else:
+            monkeypatch.setattr(repair, "repair_spec", capture)
+            spec = ws.load_yaml(ws.spec_yaml, ETLSpec)
+            monkeypatch.setattr(p, "validated_spec", lambda: spec)
+            monkeypatch.setattr(p, "build", lambda s: SimpleNamespace(ok=False, steps=[]))
+            monkeypatch.setattr(p, "_score", lambda *a: (0,))
+            monkeypatch.setattr(p, "_privacy_gate", lambda: None)
+            with pytest.raises(_Stop):
+                p.build_check_repair()
+    finally:
+        p.close()
+    assert seen["link_columns"] == expected, seen.get("link_columns")
+
+
+@pytest.mark.postgres
+def test_the_build_refuses_a_source_never_profiled(designed):
+    """As the design gate: without profile.json the validator cannot tell which columns identify
+    people, so the build's own validation refuses instead of passing a filter on one."""
+    cfg = load_config(designed)
+    ws = Workspace(cfg.workdir)
+    spec = yaml.safe_load(ws.spec_yaml.read_text())
+    next(m for m in spec["table_mappings"] if m["target_table"] == "person")["where"] = "i.phone IS NOT NULL"
+    ws.spec_yaml.write_text(yaml.safe_dump(spec, sort_keys=False))
+    ws.profile_json.unlink()
+    p = Pipeline(cfg, log=lambda m: None)
+    try:
+        with pytest.raises(SpecInvalid, match="has not been profiled .* run `omop-agent profile` first"):
+            p.validated_spec()
+        # the stage command with repair on goes through build_check_repair; the refusal is audited
+        events = len(ws.read_audit())
+        with pytest.raises(SpecInvalid, match="has not been profiled"):
+            p.build_check_repair()
+    finally:
+        p.close()
+    refused = [e for e in ws.read_audit()[events:] if e["event"] == "spec_invalid"]
+    assert len(refused) == 1 and "has not been profiled" in refused[0]["errors"][0], ws.read_audit()[events:]

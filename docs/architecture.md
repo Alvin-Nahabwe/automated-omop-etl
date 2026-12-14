@@ -153,8 +153,9 @@ A mapping may read a direct identifier only in a person or visit key resolved th
 and in a join condition that links two tables on it. No value it loads into a CDM field may read
 one (`loading_view` in `design/validate.py`), and neither may its filter, its dedup order or any
 other join condition (`selecting_view`; decision of 2026-12-10 below). Which columns are identifiers comes from the reviewed
-profile and `privacy.pii_columns`; the mapper and the repair agent also apply the identifier name
-rules.
+profile and `privacy.pii_columns`, and from the columns the model labelled as identifiers or free text
+when it interpreted the profile (`privacy.apply_overrides`); the mapper and the repair agent also
+apply the identifier name rules.
 
 Decision (2026-12-09): the database decides what a loaded value reads. The SQL text is still
 scanned for `alias.column` references first (`privacy.pii_references`), but SQL has other ways
@@ -235,8 +236,13 @@ it in) and every join condition. Left out is a link: an operand of a top-level A
 `a.x = b.y`, both names written bare, between flagged columns of two different staged source
 tables. The AND of a `BETWEEN` is not a top-level AND, and a condition with an `OR` at the top
 level, a `CASE` or brackets has no link left out. Which columns may link is judged by the reviewed
-flags only (the profile and `privacy.pii_columns`); the repair agent's name rules widen what counts
-as a read of an identifier, never what counts as a link. Joining records on a clinic's record
+flags only (the profile and `privacy.pii_columns`, as the privacy review lists them:
+`privacy.link_columns`, which every caller of the validator and the repair agent passes as
+`link_columns`, a required argument with no default); the repair agent's name rules and
+the model's labels widen what counts as a read of an identifier, never what counts as a link. The
+profile text the designer and the repair agent read marks each identifier column a join may not
+link on (names only; the privacy review's text carries no mark, so its digest does not move), and a
+refused link names that column and the columns of the mapping's tables that may link. Joining records on a clinic's record
 number stays possible; comparing it with anything else does not. The check runs where the
 identifier check on loaded values runs, and now before the mapping is planned: in the design
 validator a mapping it refuses, or cannot check, is never `EXPLAIN`ed, and in the repair agent it

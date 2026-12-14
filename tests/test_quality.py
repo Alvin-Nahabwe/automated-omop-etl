@@ -774,8 +774,11 @@ def _profile() -> SourceProfile:
 @pytest.fixture
 def repair_env(staged):
     conn, schemas, cfg = staged
-    state = RepairState(spec=load_ref(), conn=conn, schemas=schemas, cfg=cfg,
-                        profile=complete_profile(_profile(), conn, schemas, cfg), iteration=1,
+    from omop_agent.privacy import link_columns
+
+    profile = complete_profile(_profile(), conn, schemas, cfg)
+    state = RepairState(spec=load_ref(), conn=conn, schemas=schemas, cfg=cfg, profile=profile,
+                        link_columns=link_columns(profile, cfg.privacy), iteration=1,
                         actions=[], trigger="isRequired.visit_occurrence.visit_end_date")
     tools = {t.name: t for t in build_repair_tools(state)}
     assert set(tools) == {"get_table_mapping", "get_cdm_table", "get_source_profile", "count_records",
@@ -1393,7 +1396,7 @@ def test_repair_spec_replay(staged, tmp_path):
     ])
     llm = ReplayLLM(replay_dir, ws)
     new_spec, actions = repair_spec(spec, iteration=1, dq=None, etl_result=etl, llm=llm, conn=conn, schemas=schemas,
-                                    cfg=cfg, ws=ws, profile=None)
+                                    cfg=cfg, ws=ws, profile=None, link_columns={})
 
     (action,) = actions
     assert action.target_field == "visit_end_date" and action.trigger == "etl:05_visit_occurrence"
@@ -1418,7 +1421,7 @@ def test_repair_spec_replay(staged, tmp_path):
     reviewed = "# reviewed by a human\n" + ws.spec_yaml.read_text()
     ws.spec_yaml.write_text(reviewed)
     same_spec, no_actions = repair_spec(new_spec, iteration=1, dq=None, etl_result=etl, llm=llm, conn=conn,
-                                        schemas=schemas, cfg=cfg, ws=ws, profile=None)
+                                        schemas=schemas, cfg=cfg, ws=ws, profile=None, link_columns={})
     assert no_actions == [] and same_spec == new_spec and ws.spec_yaml.read_text() == reviewed
     unchanged = [json.loads(p.read_text()) for p in sorted((ws.root / "llm_calls").glob("*repair*.json"))][-1]
     assert unchanged["tool_calls"][2]["result"].startswith("UNCHANGED:")
@@ -1435,7 +1438,7 @@ def test_repair_spec_replay(staged, tmp_path):
                           "ELSE d.icd10 END",
             "vocabulary": "ICD10", "rationale": "normalise codes written without the dot"}}]})
     new_spec2, actions2 = repair_spec(new_spec, iteration=2, dq=dq, etl_result=None, llm=llm, conn=conn,
-                                      schemas=schemas, cfg=cfg, ws=ws, profile=None)
+                                      schemas=schemas, cfg=cfg, ws=ws, profile=None, link_columns={})
     assert actions2[0].trigger == "standardConceptRecordCompleteness.condition_occurrence.condition_concept_id"
     assert [r["iteration"] for r in json.loads(ws.repairs_json.read_text())] == [1, 2]
     assert new_spec2.mapping_for("visit_occurrence") == new_spec.mapping_for("visit_occurrence")
@@ -1447,7 +1450,7 @@ def test_repair_spec_without_llm_or_failures(staged, tmp_path):
     ws = Workspace(tmp_path / "ws")
     spec = load_ref()
     etl = ETLRunResult(started_at=NOW, steps=[TableLoadResult(target_table="visit_occurrence", step="05_v", error="x")])
-    kwargs = dict(llm=NullLLM(ws), conn=conn, schemas=schemas, cfg=cfg, ws=ws, profile=None)
+    kwargs = dict(llm=NullLLM(ws), conn=conn, schemas=schemas, cfg=cfg, ws=ws, profile=None, link_columns={})
     assert repair_spec(spec, iteration=1, dq=None, etl_result=etl, **kwargs) == (spec, [])
     assert [e["event"] for e in ws.read_audit()] == ["repair_skipped"]
     # nothing to repair: the model is not called
@@ -1669,16 +1672,66 @@ def test_the_name_rules_widen_what_is_an_identifier_never_what_is_a_link(repair_
     """The repair agent counts a column the name rules match as an identifier when it is read,
     but a join links only on the columns the validator links on: the reviewed flags."""
     import omop_agent.quality.repair as repair
+    from omop_agent.design.validate import link_test
 
     state, _ = repair_env
     for name in ("full_name", "concept_name"):  # matched by a name rule, flagged by no review
-        assert repair._identifier_test(state)("persons", name) and not repair._link_test(state)("persons", name)
-    assert repair._link_test(state)("individuals", "phone")
+        assert repair._identifier_test(state)("persons", name) and not link_test(state.link_columns)("persons", name)
+    assert link_test(state.link_columns)("individuals", "phone")
     # both of the repair agent's checks judge links by it
     source = inspect.getsource(repair)
-    assert source.count("selecting_view(tm, _link_test(state))") == 1
-    assert source.count("selecting_expressions(tm, _link_test(state))") == 1
+    assert source.count("selecting_view(tm, link_test(state.link_columns))") == 1
+    assert source.count("selecting_expressions(tm, link_test(state.link_columns))") == 1
     assert "selecting_view(tm, _identifier_test" not in source and "selecting_expressions(tm, is_identifier" not in source
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("reviewed, labelled, refused", [
+    (["individuals.individual_id"], ["clinic_visits.individual_id"], True),  # one side only the model labelled
+    ([], ["individuals.individual_id", "clinic_visits.individual_id"], True),
+    (["individuals.individual_id", "clinic_visits.individual_id"], [], False),
+    (["individuals.individual_id", "clinic_visits.individual_id"], ["clinic_visits.individual_id"], False),
+], ids=["reviewed-to-labelled", "both-labelled", "both-reviewed", "reviewed-and-labelled"])
+def test_the_repair_agent_links_only_on_the_reviewed_flags(repair_env, reviewed, labelled, refused):
+    """As the validator: a column only the model labelled is an identifier when read, never a
+    column a join may link on (docs/architecture.md, "Keeping direct identifiers out of the CDM")."""
+    from omop_agent.models import ColumnAnnotation, SourceAnnotations
+    from omop_agent.privacy import apply_overrides, link_columns
+
+    state, tools = repair_env
+    privacy = state.cfg.privacy.model_copy(update={"pii_columns": reviewed})
+    state.cfg = state.cfg.model_copy(update={"privacy": privacy})
+    staged = state.profile
+    labels = SourceAnnotations(tables=[], columns=[
+        ColumnAnnotation(table=k.split(".")[0], column=k.split(".")[1], semantic_type="pii",
+                         description="An identifier.", origin="llm") for k in labelled])
+    state.profile = apply_overrides(staged, privacy, labels)  # as Pipeline.load_profile gives it
+    state.link_columns = link_columns(staged, privacy)  # as Pipeline.link_columns gives them
+    tm = state.spec.mapping_for("person").model_dump(mode="json")
+    join = {"table": "clinic_visits", "alias": "v", "join_type": "left", "on": "v.individual_id = i.individual_id"}
+    out = tools["replace_table_mapping"].invoke({"target_table": "person", "rationale": "x",
+                                                 "mapping_yaml": yaml.safe_dump({**tm, "joins": [join]})})
+    assert ("selects its rows by direct identifier column(s)" in out) is refused, out
+    if refused:
+        assert out.startswith("REJECTED:"), out
+
+
+def test_an_empty_set_of_link_columns_links_nothing():
+    """The repair state cannot be made without link columns, and an empty set links nothing,
+    whatever the profile flags."""
+    from omop_agent.design.validate import link_test, selecting_expressions
+    from omop_agent.models import JoinSpec
+    from omop_agent.quality.repair import RepairState
+
+    cfg = ProjectConfig.model_validate(
+        {"name": "t", "source": {"type": "csv", "path": "."}, "target": {"url": "postgresql://x/y"}})
+    with pytest.raises(TypeError, match="link_columns"):
+        RepairState(spec=load_ref(), conn=None, schemas=None, cfg=cfg, profile=_profile())
+    state = RepairState(spec=load_ref(), conn=None, schemas=None, cfg=cfg, profile=_profile(), link_columns={})
+    assert not link_test(state.link_columns)("individuals", "phone")
+    tm = load_ref().mapping_for("person").model_copy(update={
+        "joins": [JoinSpec(table="clinic_visits", alias="v", on="v.individual_id = i.individual_id")]})
+    assert selecting_expressions(tm, link_test(state.link_columns))[-1] == "v.individual_id = i.individual_id"
 
 
 @pytest.mark.postgres
@@ -2683,3 +2736,87 @@ def test_a_value_cut_by_r_never_reaches_the_r_summary(tmp_path, stderr):
     (ws.root / "dqd").mkdir(parents=True)
     (ws.root / "dqd" / dqd_r.STDERR_LOG).write_text(stderr)
     assert "Zyxq" not in dqd_r.r_failure_summary(ws), dqd_r.r_failure_summary(ws)
+
+
+@pytest.mark.postgres
+def test_privacy_pii_columns_wins_over_not_pii_columns_in_the_repair_agent(repair_env):
+    """A column listed in both privacy.pii_columns and privacy.not_pii_columns is an identifier,
+    as ``privacy.apply_overrides`` and the validator decide: the repair agent never accepts what
+    the validator refuses."""
+    from omop_agent.models import JoinSpec
+    from omop_agent.privacy import link_columns
+    from omop_agent.quality.repair import identifier_issue, mapping_issues
+
+    state, _ = repair_env
+    privacy = state.cfg.privacy.model_copy(update={"pii_columns": ["individuals.individual_id"],
+                                                   "not_pii_columns": ["individuals.individual_id"]})
+    state.cfg = state.cfg.model_copy(update={"privacy": privacy})
+    state.link_columns = link_columns(state.profile, privacy)
+    tm = state.spec.mapping_for("person").model_copy(deep=True)
+    tm.joins = [JoinSpec(table="clinic_visits", alias="v", join_type="left", on='v.individual_id = i."individual_id"')]
+    assert any("selects its rows" in i for i in mapping_issues(state, tm)), mapping_issues(state, tm)
+    assert identifier_issue(state, tm)  # refused too (it reads the column, now an identifier)
+
+
+@pytest.mark.postgres
+def test_the_repair_agents_database_check_links_only_on_the_reviewed_flags(repair_env):
+    """The repair agent's database check (``identifier_issue``) refuses a join that links a reviewed
+    identifier to a column only the model labelled, and names the side that may not link; once the
+    review flags that column too, the same join is a link and passes."""
+    from omop_agent.models import JoinSpec
+    from omop_agent.quality.repair import identifier_issue
+
+    state, _ = repair_env
+    reviewed = {t: set(c) for t, c in state.link_columns.items()}
+    assert "phone" in reviewed["individuals"] and "individual_id" not in reviewed.get("clinic_visits", set())
+    state.profile = state.profile.model_copy(deep=True)
+    for t in state.profile.tables:  # the model labels clinic_visits.individual_id: an identifier when read only
+        if t.name == "clinic_visits":
+            for c in t.columns:
+                if c.name == "individual_id":
+                    c.is_pii, c.pii_reason = True, "labelled by the model"
+    tm = state.spec.mapping_for("person").model_copy(deep=True)
+    tm.joins = [JoinSpec(table="clinic_visits", alias="v", join_type="left", on="v.individual_id = i.phone")]
+    issue = identifier_issue(state, tm) or ""
+    assert issue.startswith("selects its rows by direct identifier column(s)"), issue
+    assert "clinic_visits.individual_id is treated as a direct identifier when read" in issue, issue
+    state.link_columns = {**reviewed, "clinic_visits": {"individual_id"}}
+    assert identifier_issue(state, tm) is None
+
+
+@pytest.mark.postgres
+def test_the_repair_agents_profile_tool_marks_the_columns_a_join_may_not_link_on(repair_env):
+    """The profile the repair agent reads through its tool carries the same mark as the designer's:
+    a column only the model labelled is marked, a reviewed one is not."""
+    from omop_agent.quality.repair import build_repair_tools
+
+    state, _ = repair_env
+    state.profile = state.profile.model_copy(deep=True)
+    for t in state.profile.tables:
+        if t.name == "clinic_visits":
+            for c in t.columns:
+                if c.name == "individual_id":
+                    c.is_pii, c.pii_reason = True, "labelled by the model"
+    tools = {t.name: t for t in build_repair_tools(state)}
+
+    def line(table: str, column: str) -> str:
+        out = tools["get_source_profile"].invoke({"table": table})
+        return next(x for x in out.splitlines() if x.startswith(f"  - {column}:"))
+
+    assert "a join may not link on it" in line("clinic_visits", "individual_id")
+    assert "PII" in line("individuals", "phone") and "a join may not link on it" not in line("individuals", "phone")
+
+
+def test_the_repair_agent_clears_entries_as_privacy_normalises_them():
+    """``_cleared`` reads both lists as ``privacy`` does: stripped, lower case, and an entry
+    privacy.pii_columns also lists stays an identifier."""
+    from types import SimpleNamespace
+
+    from omop_agent.config import PrivacyConfig
+    from omop_agent.quality.repair import _cleared
+
+    privacy = PrivacyConfig(pii_columns=[" Individuals.Phone "],
+                            not_pii_columns=["individuals.phone", " Deaths.Cause ", "visits.ID"])
+    state = SimpleNamespace(cfg=SimpleNamespace(privacy=privacy))
+    assert _cleared(state) == {"deaths.cause", "visits.id"}
+

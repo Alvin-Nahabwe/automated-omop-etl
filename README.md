@@ -441,6 +441,28 @@ model server's start-up check, run in a container with a stand-in program, and t
 system and dropped capabilities with the key check and the health check as shipped. Not run: the
 pinned llama.cpp image itself (its download host was refused in that session).
 
+**A join links only on columns the privacy review flags.** A link (a join condition `a.col = b.col`
+between direct-identifier columns of two staged source tables, the one comparison of an identifier a
+mapping may make) is judged by the identifiers the privacy review lists as withheld: the profiler's
+flags, with `privacy.pii_columns` and `privacy.not_pii_columns` applied (`link_columns` in
+`omop_agent/privacy.py`). The design validator, the design gate, the validation that starts a build
+and the repair agent all judge links this way. A spec whose join compares any other column with an
+identifier is refused at validation with "selects its rows by direct identifier column(s)"; the
+message names the column a join may not link on and lists the columns of the mapping's tables that
+may link. If that column really is a record number to join on, add it to `privacy.pii_columns`.
+Where the privacy review applies, that changes the review, which then needs a fresh approval before
+the next run sends anything to the model. The source profile the designer and the repair agent read
+marks each identifier column a join may not link on; the privacy review's own text is unchanged, so
+an approved review stays approved. Not run: an upgrade of an existing install; checked with the test
+suite.
+
+**`omop-agent build` refuses a source that has not been profiled.** Without `work/profile.json` the
+build used to validate the spec without knowing which columns identify people; it now stops with
+"the source has not been profiled" and asks for `omop-agent profile` first, as the design gate
+already did. `run` and the web app profile the source before they build, so only a project whose
+`work/profile.json` was deleted is affected. Not run: an upgrade of an existing install; checked
+with `tests/test_design_gate.py::test_the_build_refuses_a_source_never_profiled`.
+
 **A suggested concept approved in the web app stays approved in a vocabulary whose fields expect
 different domains.** In such a vocabulary no concept is approved automatically. Before, a suggestion
 a reviewer approved in the web app was also turned back to UNCHECKED the next time the mappings were

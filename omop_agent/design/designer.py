@@ -164,7 +164,8 @@ national ids, addresses, GPS) into any CDM field. A patient key column may still
 kind person_id, because only the resulting integer person_id is stored.
 - A where, dedup_order or join condition never reads a direct identifier either. A join may \
 link two different source tables on one with a condition of its own, a.col = b.col, both \
-identifier columns written bare; for any other test, ask for the result to be staged as its own column.
+identifier columns written bare, but never on a column the profile marks "a join may not link on it"; \
+for any other test, ask for the result to be staged as its own column.
 - Constant concept ids must come from the reference concept list, or be 0.
 - Use kind concept_map for local codes, labels and free-text categories. Name the \
 vocabulary 'SRC_<NAME>' (for example 'SRC_DRUG') and set target_domain to the OMOP domain of \
@@ -476,6 +477,8 @@ def _table_prompt(
     annotations: SourceAnnotations | None,
     cfg: ProjectConfig,
     drafted: list[TableMapping] | None = None,
+    *,
+    link_columns: dict[str, set[str]],
 ) -> str:
     cdm = load_cdm_spec()
     others = [f"{t.target_table} <- {', '.join(t.source_tables)}" for t in plan.tables if t is not pt]
@@ -494,7 +497,7 @@ TARGET TABLE
 {cdm.describe(pt.target_table)}
 
 SOURCE PROFILE (aggregates only)
-{profile_prompt_text(profile, cfg.privacy, tables=pt.source_tables)}
+{profile_prompt_text(profile, cfg.privacy, tables=pt.source_tables, link_columns=link_columns)}
 INTERPRETATION
 {_annotations_text(annotations, pt.source_tables)}
 
@@ -614,8 +617,13 @@ def design_etl(
     ws: Workspace | None = None,
     max_revisions: int = 2,
     resume: bool = True,
+    *,
+    link_columns: dict[str, set[str]],
 ) -> ETLSpec:
     """Plan, map each table, validate and revise. Returns the spec (also saved to ``ws``).
+
+    ``link_columns`` are the columns a join may link on (``privacy.link_columns``: the reviewed
+    flags only); every caller gives them. The prompts mark the PII columns a join may not link on.
 
     With ``ws``, each answer is kept until the design is saved (``work/llm_answers/design``), so a
     design that failed part-way (the model server was killed) resumes on the next run: a request
@@ -640,7 +648,8 @@ def design_etl(
             stage="design",
             key="plan",
             system=system,
-            prompt=_plan_prompt(profile_prompt_text(profile, cfg.privacy), _annotations_text(annotations)),
+            prompt=_plan_prompt(profile_prompt_text(profile, cfg.privacy, link_columns=link_columns),
+                                _annotations_text(annotations)),
             output=TablePlan,
         )
     except LLMUnavailable as e:
@@ -663,7 +672,8 @@ def design_etl(
     tidied: list[str] = []  # the mechanical fixes (design/tidy.py), for the reviewer
     for i in draft_order:
         pt = plan.tables[i]
-        prompt = _table_prompt(pt, plan, profile, annotations, cfg, [drafted[j] for j in sorted(drafted)])
+        prompt = _table_prompt(pt, plan, profile, annotations, cfg, [drafted[j] for j in sorted(drafted)],
+                               link_columns=link_columns)
         try:
             tm = llm.structured(stage="design", key=keys[i], system=system, prompt=prompt, output=TableMapping)
         except LLMUnavailable as e:
@@ -693,7 +703,8 @@ def design_etl(
     # validate each mapping; send the ones with errors back with the findings
     for i in range(len(mappings)):
         for n in range(1, max_revisions + 1):
-            issues = validate_table_mapping(spec.table_mappings[i], spec, profile, conn, schemas, cfg.privacy, cfg=cfg)
+            issues = validate_table_mapping(spec.table_mappings[i], spec, profile, conn, schemas, cfg.privacy, cfg=cfg,
+                                            link_columns=link_columns)
             errors = [x for x in issues if x.severity == "error"]
             if not errors:
                 break
@@ -722,7 +733,7 @@ def design_etl(
 
     if tidied:
         spec.assumptions += ["Fixed automatically: " + n for n in dict.fromkeys(tidied)]
-    issues = validate_spec(spec, profile, conn, schemas, cfg.privacy, cfg=cfg)
+    issues = validate_spec(spec, profile, conn, schemas, cfg.privacy, cfg=cfg, link_columns=link_columns)
     if ws is not None:
         save_design(ws, spec, issues)
         ws.audit(

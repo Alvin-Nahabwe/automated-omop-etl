@@ -282,7 +282,7 @@ def test_union_for_routed_shared_vocab():
     vd = vocabulary_domains(lab)["SRC_LAB"]
     assert vd.target_domain == "Measurement" and vd.accepted == ["Measurement", "Observation", "Unit"]
     assert "measurement.unit_concept_id (Unit)" in vd.conflict
-    issues = [i.message for i in validate_spec(lab) if "source vocabulary SRC_LAB" in i.message]
+    issues = [i.message for i in validate_spec(lab, link_columns={}) if "source vocabulary SRC_LAB" in i.message]
     assert len(issues) == 1 and "Give each field a source vocabulary of its own" in issues[0]
     # without routing the routed field accepts its target domain only, so the intersection decides
     off = vocabulary_domains(spec.model_copy(update={"route_by_domain": False}))["SRC_DX"]
@@ -429,7 +429,7 @@ def test_vocabulary_shared_by_tables_of_different_domains(tmp_path):
     assert vd.target_domain == "Condition" and not vd.auto_approve
     assert ("measurement.measurement_concept_id: Measurement" in vd.conflict
             and "no concept is approved for them without a reviewer" in vd.conflict)
-    assert [i for i in validate_spec(spec) if "expect concepts of different domains" in i.message]
+    assert [i for i in validate_spec(spec, link_columns={}) if "expect concepts of different domains" in i.message]
     assert vocabulary_domains(load_ref())["SRC_LAB"].auto_approve
     term = SourceTerm(source_vocabulary_id="SRC_LAB", source_code="HB", source_name="Haemoglobin", frequency=40,
                       target_domain="Condition", accepted_domains=vd.accepted, auto_approve=False)
@@ -627,7 +627,7 @@ def test_validator_warns_about_hand_routing():
     spec = fixed_ref()
     obs = _hand_routed_observation(spec)
     spec = spec.model_copy(update={"table_mappings": spec.table_mappings + [obs]})
-    issues = validate_spec(spec)
+    issues = validate_spec(spec, link_columns={})
     assert not [i for i in issues if i.severity == "error"], [str(i) for i in issues if i.severity == "error"]
     routing = [i for i in issues if "routing by hand loads such records twice" in i.message]
     assert [(i.severity, i.target_table) for i in routing] == [("warning", "observation")]
@@ -636,7 +636,7 @@ def test_validator_warns_about_hand_routing():
     assert "the mappings from diagnoses into condition_occurrence and observation read the same codes (d.icd10)" in (
         twice[0].message)
     # without routing by the build, hand-made routing is the way to do it
-    off = validate_spec(spec.model_copy(update={"route_by_domain": False}))
+    off = validate_spec(spec.model_copy(update={"route_by_domain": False}), link_columns={})
     assert not [i for i in off if "routing by hand" in i.message or "read the same codes" in i.message]
     # the repair agent may not add either
     added = routing_issues(None, obs, fixed_ref(), spec)
@@ -664,7 +664,7 @@ def test_lookups_and_disjoint_splits_are_not_hand_routing():
                     on="u.concept_code = r.unit AND u.vocabulary_id = 'UCUM' AND u.domain_id = 'Unit'")
     looked_up = meas.model_copy(deep=True, update={"joins": [*meas.joins, unit]})
     spec = base.model_copy(update={"table_mappings": [looked_up if tm is meas else tm for tm in base.table_mappings]})
-    assert not [i for i in validate_spec(spec) if "routing by hand" in i.message]
+    assert not [i for i in validate_spec(spec, link_columns={}) if "routing by hand" in i.message]
     assert routing_issues(meas, looked_up, base, spec) == []
     # an inner join on the domain of an event concept, or a WHERE on a LEFT-joined concept's domain, is
     inner = unit.model_copy(update={"join_type": "inner", "on": "u.concept_code = r.test AND u.domain_id = 'Observation'"})
@@ -681,7 +681,7 @@ def test_lookups_and_disjoint_splits_are_not_hand_routing():
     text.fields = [f.model_copy(update={"target_field": names.get(f.target_field, f.target_field)})
                    for f in text.fields if f.target_field != "value_as_number"]
     split = base.model_copy(update={"table_mappings": [numeric if tm is meas else tm for tm in base.table_mappings]})
-    assert not [i for i in validate_spec(_with(split, text)) if "read the same codes" in i.message]
+    assert not [i for i in validate_spec(_with(split, text), link_columns={}) if "read the same codes" in i.message]
     assert routing_issues(None, text, split, _with(split, text)) == []
     # the same filter, or none on one side, selects the same rows: loaded twice
     same = text.model_copy(update={"where": numeric.where})
@@ -708,7 +708,7 @@ def test_the_same_fix_to_both_mappings_of_a_pair_is_not_refused():
     step2 = step1.model_copy(update={"table_mappings": step1.table_mappings[:-1] + [obs2]})
     assert routing_issues(obs, obs2, step1, step2) == []
     # the pair is still reported by the validator and by every build
-    assert [i for i in validate_spec(step2) if "read the same codes" in i.message]
+    assert [i for i in validate_spec(step2, link_columns={}) if "read the same codes" in i.message]
 
 
 def test_hand_routing_is_reported_by_the_build():

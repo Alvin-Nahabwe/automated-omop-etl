@@ -654,7 +654,7 @@ def test_repair_may_not_open_or_close_episodes(staged):
     assert edit("r.end_date::date") == (None, [])
     # through the agent's tool: refused, and the spec is unchanged
     state = RepairState(spec=spec, conn=conn, schemas=schemas, cfg=cfg, profile=_profile(), iteration=1, actions=[],
-                        trigger="etlObservationPeriodMerge.observation_period.observation_period_merge")
+                        trigger="etlObservationPeriodMerge.observation_period.observation_period_merge", link_columns={})
     update = {t.name: t for t in build_repair_tools(state)}["update_field_mapping"].invoke
     out = update({"target_table": "observation_period", "target_field": "observation_period_end_date",
                   "kind": "expression", "expression": "GREATEST(r.start_date::date, r.end_date::date)",
@@ -860,7 +860,7 @@ def test_normalise_plan_follows_the_planned_tables():
 
 def test_validator_observation_period_rules():
     def op_issues(spec) -> list[tuple[str, str | None, str]]:
-        return [(i.severity, i.target_field, i.message) for i in validate_spec(spec)
+        return [(i.severity, i.target_field, i.message) for i in validate_spec(spec, link_columns={})
                 if i.target_table == "observation_period"]
 
     assert op_issues(load_ref()) == []

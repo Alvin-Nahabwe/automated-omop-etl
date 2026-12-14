@@ -268,7 +268,7 @@ def test_one_row_per_key_tables_are_deduplicated():
 
 def test_validator_key_warnings():
     def keyed(spec) -> list[str]:
-        return [str(i) for i in validate_spec(spec) if "id space" in i.message or "another form" in i.message
+        return [str(i) for i in validate_spec(spec, link_columns={}) if "id space" in i.message or "another form" in i.message
                 or "key table" in i.message or "dedup_order" in i.message]
 
     assert keyed(multi_spec()) == []  # prefixed keys, visit keys written as the visit mappings do
@@ -294,7 +294,7 @@ def test_validator_key_warnings():
         spec = fixed_ref()
         spec.mapping_for("death").dedup_order = bad
         assert any(i.severity == "error" and i.target_table == "death" and "dedup_order" in i.message
-                   for i in validate_spec(spec)), bad
+                   for i in validate_spec(spec, link_columns={})), bad
 
 
 def test_dedup_order_paren_refused_at_runtime():
@@ -320,7 +320,7 @@ def test_dedup_order_must_not_draw():
         assert "changes from call to call" in dedup_order_issue(order), order
         spec = multi_spec(order)
         assert any(i.severity == "error" and i.target_table == "death" and "changes from call to call" in i.message
-                   for i in validate_spec(spec)), order
+                   for i in validate_spec(spec, link_columns={})), order
     for order in ("w.verified = '1' DESC", "to_date(w.va_date, 'DD/MM/YYYY') DESC", "'random()'", None):
         assert dedup_order_issue(order) is None, order
 
@@ -823,7 +823,7 @@ def test_validator_explains_the_generated_steps(staged, monkeypatch):
     conn, schemas, cfg = staged
     stage_extra(conn, schemas.src)
     spec = multi_spec()
-    assert [str(i) for i in validate_spec(spec, conn=conn, schemas=schemas, cfg=cfg) if i.severity == "error"] == []
+    assert [str(i) for i in validate_spec(spec, conn=conn, schemas=schemas, cfg=cfg, link_columns={}) if i.severity == "error"] == []
 
     def explained(clean: list[TableMapping]) -> list[str]:
         with rollback_only(conn):  # a visit map table that is not there: its steps cannot run
@@ -928,7 +928,7 @@ def test_key_texts_compare_as_the_id_maps_do():
     for written in ("i.individual_id::text", "(i.individual_id)::varchar", "( I.individual_id :: TEXT )"):
         spec = set_field(fixed_ref(), "person", "person_id", expression=written)
         assert key_sources(spec, "person") == [], written
-        assert not any("person key table" in i.message for i in validate_spec(spec)), written
+        assert not any("person key table" in i.message for i in validate_spec(spec, link_columns={})), written
     spec = set_field(fixed_ref(), "person", "person_id", expression="i.individual_id::int")
     assert [tm.source.table for tm, _, _ in key_sources(spec, "person")] == ["individuals"]
 
@@ -937,7 +937,7 @@ def test_visit_key_shapes_follow_the_visit_mappings():
     # the visit mapping writes the key in another form than the visit_key: records written like the
     # visit_key link to nothing, so their shape is reported
     spec = set_field(fixed_ref(), "visit_occurrence", "visit_occurrence_id", expression="'OPD:' || v.visit_id")
-    msgs = [str(i) for i in validate_spec(spec) if "another form than the visit keys" in i.message]
+    msgs = [str(i) for i in validate_spec(spec, link_columns={}) if "another form than the visit keys" in i.message]
     assert any(m.startswith("WARNING condition_occurrence.visit_occurrence_id: the visit key is written as d.visit_id")
                for m in msgs), msgs
     assert not any("(visit_key, clinic_visits)" in m for m in msgs)
@@ -1128,4 +1128,4 @@ def test_prompts_say_the_first_mapping_wins():
     key = next(f for f in emr.fields if f.target_field == "person_id")
     key.expression = "e.patient_no"  # no prefix: a key found in both registers is one person
     spec.table_mappings.append(emr)
-    assert any("loaded from the mapping that comes first in the spec" in i.message for i in validate_spec(spec))
+    assert any("loaded from the mapping that comes first in the spec" in i.message for i in validate_spec(spec, link_columns={}))

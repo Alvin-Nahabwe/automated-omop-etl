@@ -617,6 +617,15 @@ _UNSPLIT = re.compile(r"[\[\]]|[^\x00-\x7f]|(?<![\w$])case(?![\w$])"
 _STAGED_REF = re.compile(r"[ \t\n\r\f]*(?:\{src\}\.)?(?:([A-Za-z_][A-Za-z0-9_$]*)|\"([^\"]+)\")[ \t\n\r\f]*", re.A)
 
 IdentifierTest = Callable[[str, str], bool]
+# The columns a join may link on, per staged source table (``privacy.link_columns``: the reviewed
+# flags only). Every caller gives them; there is no default.
+LinkColumns = dict[str, set[str]]
+
+
+def link_test(link_columns: LinkColumns) -> IdentifierTest:
+    """``(table, column) -> bool``: a column ``link_columns`` lets a join link on. The only
+    predicate ``selecting_view`` and ``selecting_expressions`` are given in the package."""
+    return lambda table, column: column in link_columns.get(table, set())
 
 
 def _conjuncts(text: str) -> list[tuple[int, int]] | None:
@@ -678,13 +687,10 @@ def _staged_table(ref: str) -> str | None:
 def selecting_view(tm: TableMapping, is_link_column: IdentifierTest) -> TableMapping:
     """The parts of a mapping that decide which source rows reach the CDM, with no value: the
     filter, the dedup order and the join conditions without their links (``_without_links``,
-    judged by ``is_link_column``: the reviewed identifier flags, never a name rule). A direct
+    judged by ``is_link_column``: the reviewed identifier flags, never a name rule or a label
+    the model gave). A direct
     identifier they read decides which records load, so none may."""
-    declared = [tm.source.alias.lower()] + [j.alias.lower() for j in tm.joins]
-    aliases = {a.lower(): t for a, t in [(tm.source.alias, _staged_table(tm.source.table))]
-               + [(j.alias, _staged_table(j.table)) for j in tm.joins] if t}
-    if len(set(declared)) != len(declared):  # q and Q are two tables to the build: judge no link
-        aliases = {}
+    aliases = _staged_aliases(tm)  # q and Q are two tables to the build: judge no link
     return tm.model_copy(update={
         "fields": [],
         "joins": [j.model_copy(update={"on": _without_links(j.on, aliases, is_link_column)}) for j in tm.joins],
@@ -703,10 +709,68 @@ def selecting_expressions(tm: TableMapping, is_link_column: IdentifierTest) -> l
 
 SELECTS_BY_IDENTIFIERS = (
     "a filter, the dedup_order or a join condition may not read a direct identifier. A join may link two staged "
-    "source tables on one: a.col = b.col, both direct-identifier columns of different tables, names written "
+    "source tables on one: a.col = b.col, both direct-identifier columns that the profiler flags or "
+    "privacy.pii_columns lists (privacy.not_pii_columns applied), of different tables, names written "
     "bare (no cast, quotes or parentheses), as its own condition joined to the rest by AND and outside any CASE. "
     "Any other test needs its result staged as a column of its own, which only a person can do"
 )
+
+
+def _staged_aliases(tm: TableMapping) -> dict[str, str]:
+    """alias -> staged source table of a mapping, lower case; empty when two aliases differ only
+    in case (two tables to the build: no link is judged)."""
+    declared = [tm.source.alias.lower()] + [j.alias.lower() for j in tm.joins]
+    if len(set(declared)) != len(declared):
+        return {}
+    return {a.lower(): t for a, t in [(tm.source.alias, _staged_table(tm.source.table))]
+            + [(j.alias, _staged_table(j.table)) for j in tm.joins] if t}
+
+
+def link_refusal(
+    tm: TableMapping, is_identifier: IdentifierTest, link_columns: LinkColumns, profile: SourceProfile | None,
+    *, cfg: ProjectConfig | None,
+) -> str:
+    """What a refusal of ``tm`` for selecting by identifiers adds about the links its join
+    conditions try (empty when none has the shape of one): each side of an ``a.x = b.y`` between two
+    staged tables, one an identifier, that a join may not link on, and why; the columns of the
+    mapping's tables a join may link on; and the remedy. It names columns of the profile only (no
+    value, and no name the profile does not hold), and speaks of the privacy review only in a
+    project that has one."""
+    from ..privacy_review import sends_to_llm
+
+    known = {t.name.lower(): {c.name.lower() for c in t.columns} for t in profile.tables} if profile else {}
+    aliases = _staged_aliases(tm)
+    allowed = link_test(link_columns)
+    sides: list[str] = []
+    for j in tm.joins:
+        for start, end in _conjuncts(j.on) or []:
+            m = _LINK.fullmatch(j.on[start:end])
+            if m is None:
+                continue
+            a, x, b, y = (g.lower() for g in m.groups())
+            pair = [(aliases.get(a), x), (aliases.get(b), y)]
+            if not (pair[0][0] and pair[1][0] and pair[0][0] != pair[1][0]):
+                continue
+            if not any(is_identifier(t, c) for t, c in pair) or all(allowed(t, c) for t, c in pair):
+                continue
+            for t, c in pair:
+                if allowed(t, c) or c not in known.get(t, set()):
+                    continue
+                why = ("is treated as a direct identifier when read, but the profiler did not flag it and "
+                       "privacy.pii_columns does not list it" if is_identifier(t, c)
+                       else "is not a direct-identifier column")
+                side = f"{t}.{c} {why}, so a join may not link on it"
+                if side not in sides:
+                    sides.append(side)
+    if not sides:
+        return ""
+    tables = list(dict.fromkeys(aliases.values()))
+    linkable = [f"{t}.{c}" for t in tables for c in sorted(link_columns.get(t, set()) & known.get(t, set()))]
+    remedy = "a person adds it to privacy.pii_columns"
+    if cfg is not None and sends_to_llm(cfg):
+        remedy += ", and the privacy review is then approved again"
+    return (f". {'; '.join(sides)}. Columns of this mapping's tables a join may link on: "
+            f"{', '.join(linkable) or 'none'}. If a column is a record number to link on, {remedy}")
 
 
 def _pii_loaded(tm: TableMapping, profile: SourceProfile | None, privacy: PrivacyConfig) -> list[str]:
@@ -714,10 +778,12 @@ def _pii_loaded(tm: TableMapping, profile: SourceProfile | None, privacy: Privac
     return pii_references(loading_view(tm), profile, privacy)
 
 
-def _pii_selecting(tm: TableMapping, profile: SourceProfile | None, privacy: PrivacyConfig) -> list[str]:
-    """Direct-identifier columns that decide which rows a mapping loads (``selecting_view``)."""
-    pii = pii_columns(profile, privacy)
-    return pii_references(selecting_view(tm, lambda t, c: c in pii.get(t, set())), profile, privacy)
+def _pii_selecting(
+    tm: TableMapping, profile: SourceProfile | None, privacy: PrivacyConfig, link_columns: LinkColumns,
+) -> list[str]:
+    """Direct-identifier columns that decide which rows a mapping loads (``selecting_view``, its
+    links judged by ``link_columns``)."""
+    return pii_references(selecting_view(tm, link_test(link_columns)), profile, privacy)
 
 
 def loaded_expressions(tm: TableMapping) -> list[str]:
@@ -727,12 +793,14 @@ def loaded_expressions(tm: TableMapping) -> list[str]:
 
 def _pii_loaded_db(
     tables: list[TableMapping], profile: SourceProfile | None, privacy: PrivacyConfig | None,
-    conn: psycopg.Connection, schemas: Schemas, cfg: ProjectConfig | None = None,
+    conn: psycopg.Connection, schemas: Schemas, cfg: ProjectConfig | None, link_columns: LinkColumns,
 ) -> tuple[list[SpecIssue], list[TableMapping]]:
     """Direct-identifier columns that the mappings load into the CDM or select their rows by, as
     the database records what their SQL reads (``pii_reads``): it also finds the reads that
-    ``_pii_loaded`` and ``_pii_selecting`` cannot see in the text. A mapping that cannot be
-    checked is refused. Returns the issues and the refused mappings, which nothing may plan."""
+    ``_pii_loaded`` and ``_pii_selecting`` cannot see in the text. A read is judged by the
+    profile's flags (the model's labels included), a link by ``link_columns`` only. A mapping
+    that cannot be checked is refused. Returns the issues and the refused mappings, which nothing
+    may plan."""
     pii = pii_columns(profile, privacy or PrivacyConfig())
 
     def is_identifier(table: str, column: str) -> bool:
@@ -744,8 +812,8 @@ def _pii_loaded_db(
     for tm in tables:
         try:
             read = identifier_reads(conn, schemas, tm, loaded_expressions(tm), is_identifier, cfg, profiled=profiled)
-            selecting = identifier_reads(conn, schemas, tm, selecting_expressions(tm, is_identifier), is_identifier,
-                                         cfg, profiled=profiled)
+            selecting = identifier_reads(conn, schemas, tm, selecting_expressions(tm, link_test(link_columns)),
+                                         is_identifier, cfg, profiled=profiled)
         except IdentifierCheckError as e:
             _stop_on_lock_wait(e.__cause__)
             out.append(SpecIssue(severity="error", target_table=tm.target_table, message=(
@@ -759,7 +827,8 @@ def _pii_loaded_db(
                 "loaded (leave these fields unmapped or NULL)")))
         if selecting:
             out.append(SpecIssue(severity="error", target_table=tm.target_table, message=(
-                f"selects its rows by direct identifier column(s) {', '.join(selecting)}; {SELECTS_BY_IDENTIFIERS}")))
+                f"selects its rows by direct identifier column(s) {', '.join(selecting)}; {SELECTS_BY_IDENTIFIERS}"
+                f"{link_refusal(tm, is_identifier, link_columns, profile, cfg=cfg)}")))
         if read or selecting:
             refused.append(tm)
     return out, refused
@@ -1037,7 +1106,8 @@ def _observation_period_issues(tm: TableMapping, aliases: dict[str, str]) -> lis
 
 
 def _static_mapping(
-    tm: TableMapping, spec: ETLSpec, cat: _SourceCatalog, privacy: PrivacyConfig | None = None
+    tm: TableMapping, spec: ETLSpec, cat: _SourceCatalog, privacy: PrivacyConfig | None,
+    link_columns: LinkColumns, cfg: ProjectConfig | None = None,
 ) -> list[SpecIssue]:
     cdm = load_cdm_spec()
     privacy = privacy or PrivacyConfig()
@@ -1139,9 +1209,11 @@ def _static_mapping(
             f"loads direct identifier column(s) {', '.join(pii)} into the CDM; direct identifiers must never be "
             "loaded (leave these fields unmapped or NULL)"
         )
-    selecting = _pii_selecting(tm, cat.profile, privacy)
+    selecting = _pii_selecting(tm, cat.profile, privacy, link_columns)
     if selecting:
-        err(f"selects its rows by direct identifier column(s) {', '.join(selecting)}; {SELECTS_BY_IDENTIFIERS}")
+        read = pii_columns(cat.profile, privacy)
+        err(f"selects its rows by direct identifier column(s) {', '.join(selecting)}; {SELECTS_BY_IDENTIFIERS}"
+            + link_refusal(tm, lambda t, c: c in read.get(t, set()), link_columns, cat.profile, cfg=cfg))
 
     # tables and aliases
     aliases: dict[str, str] = {tm.source.alias.lower(): tm.source.table}
@@ -1751,18 +1823,20 @@ def validate_table_mapping(
     privacy: PrivacyConfig | None = None,
     *,
     cfg: ProjectConfig | None = None,
+    link_columns: LinkColumns,
 ) -> list[SpecIssue]:
     """Issues of one table mapping, in the context of ``spec`` (its keys). ``cfg`` gives the
-    session settings the EXPLAIN runs under (defaults without it)."""
+    session settings the EXPLAIN runs under (defaults without it); ``link_columns`` as in
+    ``validate_spec``."""
     cat = _SourceCatalog(profile, conn, schemas)
-    issues = _static_mapping(tm, spec, cat, privacy)
+    issues = _static_mapping(tm, spec, cat, privacy, link_columns, cfg)
     if conn is not None and schemas is not None:
         issues += _db_concepts(tm, conn, schemas)
         if not any(i.severity == "error" for i in issues):
             scope, _, _ = _scope_db([tm], [], conn, schemas, cfg)
             issues += scope
             if not scope:  # then the identifiers: an EXPLAIN's errors and estimates can tell what a filter found
-                identifiers, refused = _pii_loaded_db([tm], profile, privacy, conn, schemas, cfg)
+                identifiers, refused = _pii_loaded_db([tm], profile, privacy, conn, schemas, cfg, link_columns)
                 issues += identifiers
                 if not refused:
                     issues += _explain_all(spec, [tm], [], conn, schemas, keys=False, cfg=cfg)
@@ -1777,12 +1851,15 @@ def validate_spec(
     privacy: PrivacyConfig | None = None,
     *,
     cfg: ProjectConfig | None = None,
+    link_columns: LinkColumns,
 ) -> list[SpecIssue]:
     """All issues found in ``spec``. Errors block the build; warnings are for review.
 
     ``privacy`` (default ``PrivacyConfig()``) decides, with the profile's PII flags, which
-    source columns are direct identifiers that must not be loaded. ``cfg`` gives the session
-    settings the EXPLAINs run under (defaults without it).
+    source columns are direct identifiers that must not be loaded. ``link_columns`` are the
+    columns a join may link on (``privacy.link_columns`` of the profile as staged: the reviewed
+    flags only, never the model's labels); every caller gives them. ``cfg`` gives
+    the session settings the EXPLAINs run under (defaults without it).
     """
     cat = _SourceCatalog(profile, conn, schemas)
     issues = _static_spec(spec, cat)
@@ -1791,7 +1868,7 @@ def validate_spec(
     issues += _offset_issues(spec, cat, cfg.etl.timezone if cfg is not None else None)
     clean: list[TableMapping] = []
     for tm in spec.table_mappings:
-        table_issues = _static_mapping(tm, spec, cat, privacy)
+        table_issues = _static_mapping(tm, spec, cat, privacy, link_columns, cfg)
         if conn is not None and schemas is not None:
             table_issues += _db_concepts(tm, conn, schemas)
         issues += table_issues
@@ -1807,7 +1884,7 @@ def validate_spec(
         issues += scope
         clean = [tm for tm in clean if not any(tm is r for r in refused_tables)]
         # then the identifiers: an EXPLAIN's errors and estimates can tell what a filter found
-        identifiers, refused_tables = _pii_loaded_db(clean, profile, privacy, conn, schemas, cfg)
+        identifiers, refused_tables = _pii_loaded_db(clean, profile, privacy, conn, schemas, cfg, link_columns)
         issues += identifiers
         clean = [tm for tm in clean if not any(tm is r for r in refused_tables)]
         issues += _explain_all(spec, clean, customs, conn, schemas, cfg=cfg, refused_keys=refused_keys)

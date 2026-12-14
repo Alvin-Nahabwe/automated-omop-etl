@@ -346,8 +346,13 @@ def _value_bits(c: ColumnProfile, k: int) -> list[str]:
     return bits
 
 
-def profile_prompt_text(profile: SourceProfile, cfg: PrivacyConfig, tables: list[str] | None = None) -> str:
-    """Compact, privacy-filtered text rendering of the profile for prompts."""
+def profile_prompt_text(
+    profile: SourceProfile, cfg: PrivacyConfig, tables: list[str] | None = None,
+    link_columns: dict[str, set[str]] | None = None,
+) -> str:
+    """Compact, privacy-filtered text rendering of the profile for prompts. Given ``link_columns``
+    (``link_columns``: the reviewed flags only), a PII column that is not among them is marked "a
+    join may not link on it"; without them, as in the privacy review, nothing is marked."""
     view = llm_view(profile, cfg)
     k = max(profile.min_cell_count, cfg.min_cell_count)
     lines: list[str] = []
@@ -369,7 +374,10 @@ def profile_prompt_text(profile: SourceProfile, cfg: PrivacyConfig, tables: list
             if c.min_value is not None or c.max_value is not None:
                 bits.append(f"range [{c.min_value} .. {c.max_value}]")
             if c.is_pii:
-                bits.append(f"PII - values withheld ({c.pii_reason})")
+                pii = f"PII - values withheld ({c.pii_reason})"
+                if link_columns is not None and c.name.lower() not in link_columns.get(t.name.lower(), set()):
+                    pii += "; a join may not link on it"
+                bits.append(pii)
             bits += _value_bits(c, k)
             line = f"  - {c.name}: " + ", ".join(bits)
             if c.top_values:
@@ -412,6 +420,17 @@ def pii_columns(profile: SourceProfile | None, cfg: PrivacyConfig) -> dict[str, 
             table, col = entry.lower().rsplit(".", 1)
             out.setdefault(table, set()).add(col)
     return out
+
+
+def link_columns(staged: SourceProfile | None, cfg: PrivacyConfig) -> dict[str, set[str]]:
+    """The columns a join may link on, per source table: the reviewed flags only, which are the
+    identifiers the privacy review lists as withheld (the profiler's flags, with
+    ``privacy.pii_columns`` and ``privacy.not_pii_columns`` applied) and ``privacy.pii_columns``.
+
+    ``staged`` is the profile as the profiler wrote it (``profile.json``), never one with the
+    model's labels applied: a column only the model labelled is an identifier when it is read
+    (``pii_columns`` of the labelled profile), but it is not a column a link may compare."""
+    return pii_columns(apply_overrides(staged, cfg) if staged is not None else None, cfg)
 
 
 _ALIAS_COL = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b")
