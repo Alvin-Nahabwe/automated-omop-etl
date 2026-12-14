@@ -278,9 +278,11 @@ Health data is sensitive, so these rules are enforced in code rather than left t
   records, add inner joins or blank fields, nor change who exists in the CDM (person keys, the
   visit key, new person, visit or death mappings, their filters): those are left to a person. An
   edit is dry-run first, and refused when it would make a required value whose NULL drops the row
-  (a start date, birth year, death date) or a record's visit key NULL for rows where it was not,
-  or change which observation-period episodes are open. A repair that
-  makes results worse, or loads fewer records, is rolled back; and DQ verdicts come from SQL.
+  (a start date, birth year, death date) or a record's visit key NULL for at least
+  `privacy.min_cell_count` rows where it was not, or change which observation-period episodes are
+  open for that many. A repair after which any CDM table loads fewer rows than the build before it
+  is undone and ends the repair loop, with no further prompt to the model; a repair that makes
+  results worse is rolled back too; and DQ verdicts come from SQL.
 * **A PASS means the data is there.** The gate passes only when no blocking build step failed, no
   check of a blocking severity (`quality.blocking_severities`, default `fatal`) failed, and no
   check listed in `quality.blocking_checks` failed (by default: persons without an observation
@@ -472,6 +474,36 @@ build used to validate the spec without knowing which columns identify people; i
 already did. `run` and the web app profile the source before they build, so only a project whose
 `work/profile.json` was deleted is affected. Not run: an upgrade of an existing install; checked
 with `tests/test_design_gate.py::test_the_build_refuses_a_source_never_profiled`.
+
+**The repair agent's dry run refuses an edit only when it affects at least `privacy.min_cell_count`
+records.** An edit that would make a required value (a start date, birth year, death date) or a
+record's visit key NULL for fewer records, or open or close fewer observation-period episodes, was
+refused before and is now applied: the dry run answers as the record counts do, which show fewer
+than `privacy.min_cell_count` as `<k`. **A repair after which any CDM table loads fewer rows than the
+build before it is undone, and the repair loop ends** (before, only a loss of more than 5% of a
+table was rolled back, and the loop then also ended): the spec before the repair is restored and
+rebuilt, the model gets no further prompt, and the report's repair section and the audit log say the
+repair was undone because records were lost. This also undoes a repair whose fix legitimately loads
+fewer rows (fewer duplicates, or a code mapped to fewer concepts); a person makes such a change.
+Two refusals are new: an edit that gives such a required
+value a fallback that reads a table (a subquery), or that cannot be evaluated on a row whose source
+columns are all NULL, is refused, where it was applied before; and a placeholder exit date that
+may become NULL must be shared by at least `privacy.min_cell_count` of the episodes an edit opens.
+**A dry-run count that fails or times out now refuses the edit and ends the repair loop**, as
+undo-and-stop does: the model gets no answer for that call and no further turn, the edits made
+before it in that iteration are recorded as reverted in `repairs.json` and not applied, and the
+build before them stands. The run's log, the audit log (`repair_guard_failed`, cause
+`count_failed`) and the report say so, with the error's type only. A count that cannot be built
+refuses the edit with one fixed text. An error of the dry run's own setup refuses the edit. When a
+current mapping never loaded a record (it does not compile, or names a table, column, function or
+schema that is not there), an edit of it is not counted, and a changed key of it is not refused as
+an identity change; either is now logged and audited (`repair_guard_skipped`).
+An edit of a required value (or a visit key) whose current expression reads an alias the new
+mapping renames or removes is now refused too, with its own fixed text: the dry run cannot pair
+the records of the two mappings. Keep the aliases in the edit, or leave it to a person.
+An edit whose value is slow to evaluate on large tables can be refused for that reason, and is left
+to a person. A repair tool that raises tells the model the error's type only (`repair_tool_failed`
+in the audit log). Nothing under `work/` changes. Not run: an upgrade of an existing install; checked with the test suite.
 
 **A suggested concept approved in the web app stays approved in a vocabulary whose fields expect
 different domains.** In such a vocabulary no concept is approved automatically. Before, a suggestion

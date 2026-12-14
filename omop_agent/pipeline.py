@@ -700,7 +700,7 @@ class Pipeline:
         A repair iteration that makes the result worse (an ETL error or more failing checks) is
         rolled back: the last best spec is restored, rebuilt and re-checked.
         """
-        from .quality.repair import repair_spec
+        from .quality.repair import RepairStopped, repair_spec
 
         if self.ws.repairs_json.exists():  # repairs.json describes this build session only
             self.ws.repairs_json.replace(self.ws.root / "repairs.previous.json")
@@ -719,9 +719,17 @@ class Pipeline:
             losses = seen.losses(etl, report) if iteration > 0 else []
             score = self._score(etl, report, losses, spec)
             if best is not None and score < best[0]:
+                # what the build lost goes to this run's records only: the loop ends here, so the
+                # model gets no further prompt or tool result after a build that lost records
+                lost = seen.lost_rows(etl) if iteration > 0 else []
                 why = f" ({'; '.join(losses[:3])})" if losses else ""
-                self.log(f"  repair iteration {iteration} made the result worse{why}; restoring the previous spec")
-                self.ws.audit("repair_reverted", iteration=iteration, reasons=losses[:20])
+                if lost:
+                    self.log(f"  repair iteration {iteration} lost records{why}; the repair is undone and the "
+                             "repair loop ends")
+                else:
+                    self.log(f"  repair iteration {iteration} made the result worse{why}; restoring the previous spec")
+                self.ws.audit("repair_reverted", iteration=iteration, reasons=losses[:20],
+                              cause="records_lost" if lost else "worse")
                 _mark_reverted(self.ws, after_iteration=best[2])
                 spec = best[1]
                 self.ws.save_yaml(self.ws.spec_yaml, spec, header=SPEC_HEADER)
@@ -741,11 +749,18 @@ class Pipeline:
             iteration += 1
             self._privacy_gate()
             self.log(f"▶ repair (iteration {iteration})")
-            spec, actions = repair_spec(
-                spec, iteration=iteration, dq=report, etl_result=etl, llm=self.llm, conn=self.conn,
-                schemas=self.schemas, cfg=self.cfg, ws=self.ws, profile=profile,
-                link_columns=link_cols,
-            )
+            try:
+                spec, actions = repair_spec(
+                    spec, iteration=iteration, dq=report, etl_result=etl, llm=self.llm, conn=self.conn,
+                    schemas=self.schemas, cfg=self.cfg, ws=self.ws, profile=profile,
+                    link_columns=link_cols, log=self.log,
+                )
+            except RepairStopped:
+                # as after undo-and-stop: no further prompt or tool result, and the build of the spec
+                # before this iteration stands (``spec`` and the CDM are unchanged)
+                self.log(f"  repair iteration {iteration}: a dry run could not count the records an edit "
+                         "changes; the edit is refused and the repair loop ends")
+                break
             for a in actions:
                 self.log(f"  ✎ {a.target_table}.{a.target_field or '*'}: {a.change}")
             if not actions:
@@ -895,7 +910,8 @@ REDESIGN_SPEC_KEY = "redesign_over_spec"
 
 SPEC_HEADER = "# ETL specification (restored by the repair loop). Edit and re-run `omop-agent build`."
 
-# A table that keeps less than this share of the rows an earlier build loaded has lost data.
+# A table whose records with a visit key (or linked to their visit) fall below this share of an
+# earlier build's has lost links. Rows are compared exactly: any decrease is a loss (lost_rows).
 LOSS_TOLERANCE = 0.95
 
 
@@ -967,13 +983,16 @@ class _BuildHistory:
         if report is not None:
             self.applicable |= {r.key for r in report.results if not r.not_applicable and r.check_level != "ETL"}
 
-    def losses(self, etl: ETLRunResult, report: DQReport | None) -> list[str]:
-        out: list[str] = []
+    def lost_rows(self, etl: ETLRunResult) -> list[str]:
+        """The CDM tables that loaded fewer rows than before: any decrease is a loss. Each build the
+        history holds was kept only because it lost nothing, so the counts never decrease from one
+        kept build to the next, and the highest count is that of the build before the repair."""
         now = self._rows(etl)
-        for table, before in sorted(self.rows.items()):
-            n = now.get(table, 0)
-            if before > 0 and n < LOSS_TOLERANCE * before:
-                out.append(f"{table} loaded {n} rows, {before} before")
+        return [f"{table} loaded {now.get(table, 0)} rows, {before} before"
+                for table, before in sorted(self.rows.items()) if now.get(table, 0) < before]
+
+    def losses(self, etl: ETLRunResult, report: DQReport | None) -> list[str]:
+        out = self.lost_rows(etl)
         links = self._links(etl)
         for table, (with_key, linked) in sorted(self.links.items()):
             now_key, now_linked = links.get(table, (0, 0))

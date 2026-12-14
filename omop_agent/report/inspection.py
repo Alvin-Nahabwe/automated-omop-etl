@@ -999,13 +999,23 @@ def _repair_events(audit: list[dict[str, Any]]) -> list[dict[str, Any]]:
             detail = f"skipped: {_short(e.get('reason') or '', 400)}"
         elif kind == "repair_error":
             detail = f"error: {_short(e.get('error') or '', 400)}"
+        elif kind == "repair_guard_failed" and e.get("cause") == "count_failed":
+            detail = ("stopped: a dry run could not count the records an edit changes; the edit was refused, "
+                      "the edits before it in that iteration were not kept, and the repair loop ended")
+        elif kind == "repair_reverted":  # which tables and counts stay in the audit log
+            detail = ("undone: the build after it loaded fewer records into a CDM table than the build before; "
+                      "the spec before it was restored and rebuilt, and the repair loop ended"
+                      if e.get("cause") == "records_lost" else
+                      "undone: the build after it was worse than the build before; the spec before it was restored "
+                      "and rebuilt, and the repair loop ended")
         else:
             continue
         events.append(
             {
                 "at": fmt_dt(e.get("ts")),
                 "iteration": e.get("iteration", ""),
-                "outcome": {"repair": "done", "repair_skipped": "skipped", "repair_error": "failed"}[kind],
+                "outcome": {"repair": "done", "repair_skipped": "skipped", "repair_error": "failed",
+                            "repair_reverted": "undone", "repair_guard_failed": "stopped"}[kind],
                 "trigger": _short(e.get("trigger") or "", 200),
                 "detail": detail,
             }

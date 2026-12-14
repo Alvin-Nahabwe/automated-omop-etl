@@ -590,6 +590,193 @@ def test_harmful_repair_is_reverted(demo_project, tmp_path):
 
 
 @pytest.mark.postgres
+def test_repair_that_loses_records_is_undone_and_ends_the_loop(demo_project, tmp_path):
+    """An accepted repair after which a CDM table loads fewer rows than the build before it is undone
+    and the repair loop ends: the model gets no further prompt, and the run's records say why. Here
+    the repair makes one visit's start date NULL, fewer records than the dry run refuses."""
+    import shutil
+
+    from omop_agent.demo import FIXTURE_REPLAY
+
+    replay = tmp_path / "replay"
+    shutil.copytree(FIXTURE_REPLAY, replay)
+    it1 = replay / "repair" / "iteration_1.json"
+    data = json.loads(it1.read_text())
+    data["tool_calls"].append({"name": "update_field_mapping", "input": {
+        "target_table": "visit_occurrence", "target_field": "visit_start_date", "kind": "expression",
+        "expression": "CASE WHEN v.visit_id = 'V0000001' THEN NULL ELSE v.visit_date::date END",
+        "rationale": "a change that drops one visit",
+    }})
+    it1.write_text(json.dumps(data))
+    cfg = load_config(demo_project)
+    cfg.llm.replay_dir = replay
+    logs: list[str] = []
+    p = Pipeline(cfg, log=logs.append)
+    prompts: list[str] = []
+    run_agent = p.llm.run_agent
+
+    def counting(**kwargs):
+        prompts.append(kwargs["prompt"])
+        return run_agent(**kwargs)
+
+    p.llm.run_agent = counting  # type: ignore[method-assign]
+    p.run_all()
+    p.close()
+    assert len(prompts) == 1, "no prompt after the build that lost a record"
+    events = [json.loads(line) for line in (cfg.workdir / "audit.jsonl").read_text().splitlines()]
+    (undone,) = [e for e in events if e["event"] == "repair_reverted"]
+    assert undone["iteration"] == 1 and undone["cause"] == "records_lost"
+    actions = [RepairAction.model_validate(a) for a in json.loads((cfg.workdir / "repairs.json").read_text())]
+    assert any(a.target_field == "visit_start_date" for a in actions) and all(a.reverted for a in actions)
+    spec = ETLSpec.model_validate(__import__("yaml").safe_load((cfg.workdir / "etl_spec.yaml").read_text()))
+    start = next(f for f in spec.mapping_for("visit_occurrence").fields if f.target_field == "visit_start_date")
+    assert "V0000001" not in start.expression  # the spec before the repair, rebuilt
+    conn = connect(DB_URL, autocommit=True)  # type: ignore[arg-type]
+    try:
+        n = scalar(conn, f"SELECT COUNT(*) FROM {qi(cfg.target.cdm_schema)}.visit_occurrence vo "
+                         f"JOIN {qi(cfg.target.etl_schema)}.visit_map m USING (visit_occurrence_id) "
+                         "WHERE m.source_value = 'V0000001'")
+    finally:
+        conn.close()
+    assert n == 1, "the CDM is the build of the restored spec"
+    report = (cfg.workdir / "report.md").read_text()
+    assert "undone" in report and "fewer records" in report
+
+
+def _stopping_replay(tmp_path: Path) -> Path:
+    """The demo's recorded answers, with an edit whose dry-run count fails on one visit (and a call
+    after it) added to the first repair iteration, after an edit that is accepted."""
+    import shutil
+
+    from omop_agent.demo import FIXTURE_REPLAY
+
+    replay = tmp_path / "replay"
+    shutil.copytree(FIXTURE_REPLAY, replay)
+    it1 = replay / "repair" / "iteration_1.json"
+    data = json.loads(it1.read_text())
+    assert any(c["name"] == "update_field_mapping" for c in data["tool_calls"])  # an edit before the failing one
+    data["tool_calls"] += [
+        {"name": "update_field_mapping", "input": {
+            "target_table": "visit_occurrence", "target_field": "visit_start_date", "kind": "expression",
+            "expression": "v.visit_date::date + CASE WHEN v.visit_id = 'V0000001' "
+                          "THEN 1 / (length(v.visit_id) - length(v.visit_id)) ELSE 0 END",
+            "rationale": "a change whose count fails on one visit"}},
+        {"name": "get_table_mapping", "input": {"target_table": "person"}},
+    ]
+    it1.write_text(json.dumps(data))
+    return replay
+
+
+@pytest.mark.postgres
+def test_a_dry_run_count_that_fails_stops_the_repair_loop(demo_project, tmp_path):
+    """When a dry-run count fails while it runs, the edit is refused and the repair loop ends at
+    once: the model gets no result for that call and no further prompt, the edits made before it in
+    that iteration are not kept (the build before it stands), and the run's records say that the loop
+    stopped because a dry run could not count, without values."""
+    cfg = load_config(demo_project)
+    cfg.llm.replay_dir = _stopping_replay(tmp_path)
+    logs: list[str] = []
+    p = Pipeline(cfg, log=logs.append)
+    prompts: list[str] = []
+    run_agent = p.llm.run_agent
+
+    def counting(**kwargs):
+        prompts.append(kwargs["prompt"])
+        return run_agent(**kwargs)
+
+    p.llm.run_agent = counting  # type: ignore[method-assign]
+    p.run_all()
+    p.close()
+    assert len(prompts) == 1, "no prompt after the failed count"
+    events = [json.loads(line) for line in (cfg.workdir / "audit.jsonl").read_text().splitlines()]
+    (failed,) = [e for e in events if e["event"] == "repair_guard_failed"]
+    assert (failed["iteration"], failed["cause"], failed["error"]) == (1, "count_failed", "DivisionByZero")
+    assert "V0000001" not in json.dumps(failed)
+    assert not [e for e in events if e["event"] == "repair" and e.get("iteration") == 1]
+    (record,) = [json.loads(f.read_text()) for f in (cfg.workdir / "llm_calls").glob("*.json")
+                 if json.loads(f.read_text())["stage"] == "repair"]
+    assert record["tool_calls"][-1]["input"].get("target_field") == "visit_start_date"  # nothing after it ran
+    actions = [RepairAction.model_validate(a) for a in json.loads((cfg.workdir / "repairs.json").read_text())]
+    assert actions and all(a.reverted and a.iteration == 1 for a in actions)
+    assert (cfg.workdir / "etl_spec.yaml").read_text() == (cfg.workdir / "etl_spec.before_repair.yaml").read_text()
+    assert any("could not count" in line and "repair loop" in line for line in logs), logs
+    report = (cfg.workdir / "report.md").read_text()
+    assert "stopped" in report and "could not count" in report and "V0000001" not in report
+
+
+@pytest.mark.postgres
+def test_the_repair_loop_stops_cleanly_when_the_stopped_call_cannot_be_logged(demo_project, tmp_path, monkeypatch):
+    """A failure to log the model call that a dry-run stop ended (the llm_calls record cannot be
+    written) does not abort the run: the repair loop ends as after undo-and-stop, the edits of that
+    iteration are recorded as reverted, and the build before them stands."""
+    import errno
+
+    from omop_agent.llm.base import LLMClient
+
+    cfg = load_config(demo_project)
+    cfg.llm.replay_dir = _stopping_replay(tmp_path)
+    real = LLMClient._log_call
+
+    def log_call(self, **kwargs):
+        if kwargs.get("error") == "stopped by a tool":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(self, **kwargs)
+
+    monkeypatch.setattr(LLMClient, "_log_call", log_call)
+    logs: list[str] = []
+    p = Pipeline(cfg, log=logs.append)
+    p.run_all()
+    p.close()
+    actions = [RepairAction.model_validate(a) for a in json.loads((cfg.workdir / "repairs.json").read_text())]
+    assert actions and all(a.reverted and a.iteration == 1 for a in actions)
+    assert (cfg.workdir / "etl_spec.yaml").read_text() == (cfg.workdir / "etl_spec.before_repair.yaml").read_text()
+    assert any("could not count" in line and "repair loop" in line for line in logs), logs
+    assert (cfg.workdir / "report.md").exists()
+
+
+@pytest.mark.postgres
+def test_the_repair_loop_stops_cleanly_when_neither_the_record_nor_the_log_can_be_written(
+        demo_project, tmp_path, monkeypatch, caplog):
+    """When a dry-run stop's record of reverted edits cannot be written and the run's log fails on
+    that line too, the repair still stops: the model gets no further prompt, the run goes on as after
+    undo-and-stop with the spec from before the repair, and the failure is logged by its type."""
+    import errno
+
+    import omop_agent.quality.repair as repair
+
+    def save(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device AL 20/120 tabs")
+
+    monkeypatch.setattr(repair, "_save_repairs", save)
+    cfg = load_config(demo_project)
+    cfg.llm.replay_dir = _stopping_replay(tmp_path)
+    logs: list[str] = []
+
+    def log(line: str) -> None:
+        if "could not be recorded" in line:
+            raise OSError(errno.ENOSPC, "No space left on device (log)")
+        logs.append(line)
+
+    p = Pipeline(cfg, log=log)
+    prompts: list[str] = []
+    run_agent = p.llm.run_agent
+
+    def counting(**kwargs):
+        prompts.append(kwargs["prompt"])
+        return run_agent(**kwargs)
+
+    p.llm.run_agent = counting  # type: ignore[method-assign]
+    p.run_all()
+    p.close()
+    assert len(prompts) == 1, "no prompt after the stop"
+    assert (cfg.workdir / "etl_spec.yaml").read_text() == (cfg.workdir / "etl_spec.before_repair.yaml").read_text()
+    assert any("could not count" in line and "repair loop" in line for line in logs), logs
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("could not be recorded" in m and "OSError" in m for m in messages), messages
+    assert not any("20/120" in m for m in messages + logs)
+
+
+@pytest.mark.postgres
 def test_unsafe_hand_edit_is_refused_at_build(demo_project):
     import yaml
 

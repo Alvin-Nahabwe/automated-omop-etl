@@ -40,7 +40,7 @@ import pydantic
 from ..config import LLMConfig
 from ..textclip import clip
 from ..workspace import Workspace, without_lone_surrogates
-from .base import AgentResult, AgentTool, LLMClient, LLMError, LLMUnavailable, T
+from .base import STOPPED_RESULT, AgentResult, AgentStopped, AgentTool, LLMClient, LLMError, LLMUnavailable, T
 from .replay import save_recording
 
 log = logging.getLogger(__name__)
@@ -522,7 +522,7 @@ class OpenAICompatibleLLM(LLMClient):
         messages: list[dict[str, Any]] = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
         limit = max_iterations or self.cfg.max_agent_iterations
         text = ""
-        error: LLMError | LLMUnavailable | None = None
+        error: LLMError | LLMUnavailable | AgentStopped | None = None
         stopped_at_limit = False
         try:
             for i in range(limit):
@@ -565,6 +565,9 @@ class OpenAICompatibleLLM(LLMClient):
                         else:
                             try:
                                 result = tool.invoke(args)
+                            except AgentStopped:  # no result for the model, and no further turn
+                                calls.append({"name": name, "input": args, "result": STOPPED_RESULT})
+                                raise
                             except pydantic.ValidationError as e:
                                 result = f"REJECTED: invalid arguments for {name}: {e}"
                             except Exception as e:  # a tool bug must not abort the run; the model sees the error
@@ -574,7 +577,7 @@ class OpenAICompatibleLLM(LLMClient):
                 text = content
             else:
                 stopped_at_limit = True
-        except (LLMError, LLMUnavailable) as e:
+        except (LLMError, LLMUnavailable, AgentStopped) as e:
             error = e
         if stopped_at_limit:
             text = (text + "\n" if text else "") + f"(stopped: iteration limit of {limit} reached)"
@@ -583,7 +586,7 @@ class OpenAICompatibleLLM(LLMClient):
         self._log_call(
             stage=stage, key=key, kind="agent", system=system, prompt=prompt, response=text,
             started=started, usage=usage, tool_calls=calls, transcript=transcript,
-            error=str(error) if error else None,
+            error=("stopped by a tool" if isinstance(error, AgentStopped) else str(error)) if error else None,
         )
         if error is not None:
             # Tool calls already made (e.g. applied repairs) stay visible to the caller via the log.

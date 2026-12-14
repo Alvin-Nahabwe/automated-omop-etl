@@ -492,6 +492,36 @@ def test_agent_stops_at_the_iteration_limit(tmp_path):
     assert any(e["event"] == "agent_iteration_limit" for e in ws.read_audit())
 
 
+def test_a_tool_can_stop_the_agent_at_once(tmp_path):
+    """A tool that raises ``AgentStopped`` ends the run at that call: the model gets no result for it
+    (nor for the calls after it in the same answer) and no further turn. The call is logged with a
+    fixed note in place of a result, and the exception reaches the caller."""
+    from omop_agent.llm.base import STOPPED_RESULT, AgentStopped
+
+    server = Server(
+        reply("", [call("double", {"value": 2}, "c1")], finish="tool_calls"),
+        reply("", [call("double", {"value": 3}, "c2"), call("double", {"value": 4}, "c3")], finish="tool_calls"),
+        reply("never asked"),
+    )
+    seen: list[int] = []
+
+    def double(a: Answer) -> str:
+        seen.append(a.value)
+        if a.value == 3:
+            raise AgentStopped("a reason that is not logged")
+        return str(a.value * 2)
+
+    ws = Workspace(tmp_path / "w")
+    with pytest.raises(AgentStopped):
+        llm_for(server, ws).run_agent(stage="repair", key="k", system="s", prompt="p",
+                                      tools=[AgentTool("double", "d", Answer, double)])
+    assert seen == [2, 3] and len(server.requests) == 2
+    assert [m["content"] for m in server.requests[-1]["messages"] if m["role"] == "tool"] == ["4"]
+    record = json.loads(next((ws.root / "llm_calls").glob("*.json")).read_text())
+    assert [c["input"] for c in record["tool_calls"]] == [{"value": 2}, {"value": 3}]
+    assert record["tool_calls"][1]["result"] == STOPPED_RESULT and "not logged" not in json.dumps(record)
+
+
 def test_agent_error_is_raised_after_logging(tmp_path):
     ws = Workspace(tmp_path / "w")
     tool = AgentTool("double", "d", Answer, lambda a: "2")

@@ -476,7 +476,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
   <h3>Repair agent runs (audit log)</h3>
   <div class="tw" role="region" tabindex="0" aria-label="Repair agent runs (audit log)"><table>
     <thead><tr><th>Time</th><th class="n">Iteration</th><th>Outcome</th><th>Trigger</th><th>Detail</th></tr></thead>
-    <tbody>{% for e in repairs.events %}<tr><td class="n">{{ e.at }}</td><td class="n">{{ e.iteration }}</td><td>{{ badge(e.outcome, {'done': 'ok', 'skipped': 'warn', 'failed': 'fail'}[e.outcome]) }}</td><td class="wrap"><code>{{ e.trigger }}</code></td><td class="wrap">{{ e.detail }}</td></tr>{% endfor %}</tbody>
+    <tbody>{% for e in repairs.events %}<tr><td class="n">{{ e.at }}</td><td class="n">{{ e.iteration }}</td><td>{{ badge(e.outcome, {'done': 'ok', 'skipped': 'warn', 'failed': 'fail', 'undone': 'warn', 'stopped': 'warn'}[e.outcome]) }}</td><td class="wrap"><code>{{ e.trigger }}</code></td><td class="wrap">{{ e.detail }}</td></tr>{% endfor %}</tbody>
   </table></div>
   {% endif %}
   {% endif %}

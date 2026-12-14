@@ -1502,7 +1502,8 @@ def _visit_link_checks(s: TableLoadResult, label: str, min_retention_pct: float)
     not load) (convention, 5%); and the fatal ``etlVisitLinkLoss`` when more than 100 -
     ``min_retention_pct`` percent of them name a visit key that no visit mapping reads: a visit key
     written in another form than in the visit mappings, which drops the links of most records.
-    The agent cannot pass them by making visit keys NULL (``repair.drop_guard``)."""
+    The repair agent cannot pass them by making the visit keys of ``privacy.min_cell_count`` or more
+    records NULL (``repair.drop_guard``)."""
     links = s.stats.get("visit_links") or {}
     with_key, linked = int(links.get("with_key") or 0), int(links.get("linked") or 0)
     other, filtered = int(links.get("other_person") or 0), int(links.get("filtered") or 0)

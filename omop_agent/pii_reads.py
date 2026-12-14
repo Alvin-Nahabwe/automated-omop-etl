@@ -339,6 +339,26 @@ def source_reads(
     return reads
 
 
+def relations_read(conn: psycopg.Connection, select: str) -> set[tuple[str, str]]:
+    """``(schema, table)`` of every relation ``select`` names, subqueries included, as the database
+    records it: the query is put in a temporary view (never executed) and its stored form read. A
+    table read inside a called function is not seen: refusing such functions is the scope check's
+    job (``mapping_scope``), which runs before. Run
+    it inside a transaction that is rolled back. Raises ``psycopg.Error`` when the query does not
+    compile."""
+    view = _create_view(conn, f"omop_agent_relations_{uuid.uuid4().hex[:12]}", select)
+    rels = sorted(r for r in _calls_and_reads(_stored_query(conn, view))[2] if r and r != view)
+    if not rels:
+        return set()
+    with conn.cursor(row_factory=tuple_row) as cur:
+        cur.execute("SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE c.oid = ANY(%s::oid[])", [rels])
+        found = {(n, t) for n, t in cur.fetchall()}
+    if len(found) < len(rels):  # a relation the catalog no longer has: report it as read, unnamed
+        found.add(("", ""))
+    return found
+
+
 # The id maps keep a copy of every source key, and a key may read an identifier (cdm/ddl.py).
 KEY_COPIES = {(t, c) for t in ("person_map", "visit_map", "person_map_retired", "visit_map_retired")
               for c in ("source_value", "person_source_value")}

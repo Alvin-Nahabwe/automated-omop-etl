@@ -890,10 +890,41 @@ tools:
 Before an edit is applied it is dry-run: an edit that makes a required value whose NULL drops the
 row (a start date, `year_of_birth`, `death_date`) NULL for rows where it was not, that makes a
 record's visit key NULL, or that opens closed observation-period episodes (or closes open ones on
-their start date) is refused. A count that times out lets the edit through; the build history
-still rolls back a build that lost records. For open ends one placeholder exit date shared by all
-the episodes may become NULL, and an old fallback onto the start date may be removed; a correct
-fix of unreadable exits that gives episodes of one day is refused too, and left to a person.
+their start date) is refused when it affects at least `privacy.min_cell_count` (k) records. Fewer
+than k affected records give the same answer as none, as `count_records` shows counts below k only
+as `<k` (the owner's decision of 2026-12-14), so an edit that drops fewer than k records is applied, and the build counts what
+it drops (`etlRequiredFieldNull`, `etlRecordRetention`). A build after a repair that loads fewer
+rows into any CDM table than the build before it (any decrease, `_BuildHistory.lost_rows`) undoes
+the repair and ends the repair loop (the owner's decision of 2026-12-14, "undo and stop"): the spec
+before it is restored and rebuilt, and the model gets no further prompt or tool result, so nothing
+about the loss reaches it; the audit log and the report say the repair was undone because records
+were lost. The comparison is with the build before the repair: a build is kept only when it lost
+nothing, so the counts the history keeps are those of the last kept build. Rows are counted as
+loaded per mapping, before the build moves records to the table of their concept's domain, so a
+move is not a loss; a fix that loads fewer rows (fewer duplicates, a code mapped to fewer concepts)
+is undone too, and left to a person. A count that cannot be built refuses the edit with one fixed
+text, without its error or a count. A count that fails or times out while it runs
+(`COUNT_TIMEOUT_MS`) refuses the edit and ends the repair loop at once, as undo-and-stop does
+(`RepairStopped`): the model gets no result for that call and no further turn, in that iteration
+or a later one; the edits made before it in that iteration are not kept (`repairs.json` marks them
+reverted) and the build before them stands. A count that cannot be planned because the old value
+reads a name the new mapping does not have (a renamed or removed alias) cannot pair the records of
+the two mappings, so it cannot count what the edit drops: that edit is refused with its own fixed
+text, whatever the data holds (`_unpaired_issue`; the edit can keep the aliases, or be left to a
+person). A current mapping that does not compile, or whose plan names a table, column, function or
+schema that is not there, never loaded a record, so an edit of it is not counted, and a changed key
+of it is not refused as an identity change; either is written to the run's log and the audit log
+(`repair_guard_skipped`). An error of the dry run's own setup refuses the edit. Each failure is
+written to the run's log and the audit log (`repair_guard_failed`, with its cause, `count_failed`
+for a count that failed while it ran) by the error's type, never its text, and the report says
+when the repair loop stopped because a dry run could not count; a repair tool that raises (a bug)
+is refused, and the model gets only the error's type (`repair_tool_failed`). For open ends one placeholder exit date, shared
+by at least k of the episodes, may become NULL, and an old fallback onto the start date may be
+removed; a correct fix of unreadable exits that gives episodes of one day is refused too, and left
+to a person. An edit that gives such a required value a value of its own where the source has none
+(a literal, a constant, the build date) is refused; whether it does is decided on one row whose
+source and joined columns are all NULL, without reading a record, and an expression that reads a
+table (a subquery), or that cannot be evaluated on that row, is refused with a fixed text.
 
 Some failures are never given to the repair agent, because its tools cannot fix their cause, or
 because a person has to decide:

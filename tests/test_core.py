@@ -146,6 +146,32 @@ def test_replay_structured_and_agent(tmp_path):
     assert [e["event"] for e in ws.read_audit()] == ["llm_call", "llm_call"]
 
 
+def test_replay_stops_where_a_tool_stops_the_agent(tmp_path):
+    """A replayed run ends at the call whose tool raises ``AgentStopped``, as a live one does: the
+    recorded calls after it are not made."""
+    from omop_agent.llm.base import STOPPED_RESULT, AgentStopped
+
+    ws = Workspace(tmp_path / "work")
+    save_recording(tmp_path / "rec", "stage", "agent", {"kind": "agent", "tool_calls": [
+        {"name": "add", "input": {"value": v}} for v in (1, 2, 3)], "final_text": "done"})
+    seen = []
+
+    def add(a):
+        seen.append(a.value)
+        if a.value == 2:
+            raise AgentStopped("not logged")
+        return f"added {a.value}"
+
+    with pytest.raises(AgentStopped):
+        ReplayLLM(tmp_path / "rec", ws).run_agent(stage="stage", key="agent", system="s", prompt="p",
+                                                  tools=[AgentTool("add", "add", Answer, add)])
+    assert seen == [1, 2]
+    record = json.loads(next((ws.root / "llm_calls").glob("*.json")).read_text())
+    assert [c["result"] for c in record["tool_calls"]] == ["added 1", STOPPED_RESULT]
+    assert record["error"] == "stopped by a tool"  # as the live client logs it
+    assert [e["error"] for e in ws.read_audit() if e["event"] == "llm_call"] == ["stopped by a tool"]
+
+
 def test_null_llm():
     llm = make_llm(LLMConfig(provider="none"))
     assert isinstance(llm, NullLLM) and not llm.available

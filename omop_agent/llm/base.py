@@ -43,6 +43,15 @@ class LLMError(RuntimeError):
     """The model answered but the answer is unusable (refusal, truncation, invalid output)."""
 
 
+class AgentStopped(Exception):
+    """Raised by a tool to end the agent run at that call: the model gets no result for it and no
+    further turn. The loop logs the call with ``STOPPED_RESULT`` in place of a result (never the
+    exception's text) and re-raises it to the caller."""
+
+
+STOPPED_RESULT = "(the run was stopped at this call; the model was given no result)"
+
+
 @dataclass
 class AgentTool:
     """A function the agent may call. ``fn`` receives the validated input model, returns text."""

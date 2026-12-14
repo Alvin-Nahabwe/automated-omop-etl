@@ -1094,16 +1094,10 @@ class NullingCount:
     for more rows (see ``nulling_count_sql``). Rendered SQL."""
 
     rows: str  # COUNT(*) AS n of the rows where the new value is NULL and the old one is not
-    new_totals: str  # COUNT(*) AS n, COUNT(<new value>) AS v over the new mapping's rows
-    old_totals: str | None  # the same for the old value over the old mapping's rows (None: it does not compile)
     # 'drop': a required field whose NULL drops the row; 'visit_key': the visit key of a record's
     # optional visit link, whose NULL takes the record out of the link checks; 'open': an end
     # whose NULL means the episode is still open (``rows`` gives n, v and m, see nulling_count_sql)
     what: Literal["drop", "visit_key", "open"] = "drop"
-
-
-def _totals(tm: TableMapping, id_lines: list[str], value: str, etl: EtlConfig | None) -> str:
-    return _source_count(tm, id_lines, etl, what=f"COUNT(*) AS n, COUNT({_p(value)}) AS v")
 
 
 def _key_value(fm: FieldMapping) -> str | None:
@@ -1118,24 +1112,21 @@ def nulling_count_sql(
     """For an edit of a table mapping, per required field whose NULL drops the row (``etl.policies``,
     policy 'drop') and whose value changed: the count of the new mapping's source rows (joins,
     id-map joins, WHERE) where the field is NULL with the new value and was not with the old one,
-    i.e. the records the edit would drop; and, for an old value that does not fit the new
-    mapping's sources (a renamed alias), the NULL totals of each mapping over its own rows. The
+    i.e. the records the edit would drop. Both values are read on the same source rows, so the
+    count does not plan when the old value reads a name the new mapping does not have (a renamed or
+    removed alias); the caller refuses such an edit. The
     same for an optional visit_id field (a record's visit link): a record whose visit key becomes
     NULL leaves the link checks without a visit, so an edit that does that hides lost links; an
     old key that is blank or one of the source's ``na_values`` (compared without case) is no key,
     and may become NULL. For an end whose NULL means "still open" (policy 'open',
     observation_period_end_date) one count gives ``n``, the episodes the edit opens (the new end is
     NULL or a placeholder on or after ``OPEN_FROM`` where the old one was a real exit, other than
-    the start date an old fallback gave), ``v``, the distinct old exits among them (one value is a
-    placeholder exit that may become NULL), and ``m``, the open episodes it closes on their start
-    date (a new fallback onto the start). Raises ``CompileError`` when the new mapping does not
+    the start date an old fallback gave), ``v``, how many of them share the most common old exit
+    date (a placeholder exit, one date for many episodes, may become NULL), and ``m``, the open
+    episodes it closes on their start date (a new fallback onto the start). Raises ``CompileError`` when the new mapping does not
     compile."""
     table = _check_mapping(new)
     c = _compile(new, spec, etl)
-    try:
-        old_lines: list[str] | None = _compile(old, spec, etl).id_lines
-    except CompileError:
-        old_lines = None
     before = {fm.target_field: fm for fm in old.fields}
     after = {fm.target_field: fm for fm in new.fields}
     out: dict[str, NullingCount] = {}
@@ -1150,7 +1141,7 @@ def nulling_count_sql(
         if c.required.get(f.name) == "open":
             counts = _open_end_count(new, old, before, after, f, table, c.id_lines, etl)
             if counts is not None:
-                out[f.name] = NullingCount(schemas.render(counts), schemas.render(counts), None, what="open")
+                out[f.name] = NullingCount(schemas.render(counts), what="open")
             continue
         new_value = _key_value(fm) if fm.kind == "visit_id" else _uncounted_value(fm, f, table, etl, new)
         if visit_key:
@@ -1164,36 +1155,8 @@ def nulling_count_sql(
             markers = ", ".join(ql(v.strip().upper()) for v in ("", *na_values))
             also.append(f"upper(btrim({_p(old_value)}::text)) NOT IN ({markers})")
         rows = _source_count(new, c.id_lines, etl, also=also)
-        out[f.name] = NullingCount(
-            schemas.render(rows), schemas.render(_totals(new, c.id_lines, new_value, etl)),
-            schemas.render(_totals(old, old_lines, old_value, etl)) if old_lines is not None else None,
-            what="visit_key" if visit_key else "drop",
-        )
+        out[f.name] = NullingCount(schemas.render(rows), what="visit_key" if visit_key else "drop")
     return out
-
-
-def _without_source(sql: str, aliases: set[str]) -> str | None:
-    """``sql`` with every column of the ``aliases`` read as a NULL text (staged columns are text);
-    None when the scan cannot read it."""
-    try:
-        toks = lex(sql)
-    except LexError:
-        return None
-    sig = [i for i, t in enumerate(toks) if t.kind not in ("ws", "comment")]
-    cut: list[tuple[int, int]] = []
-    for n, i in enumerate(sig[:-2]):
-        a, d, c = toks[i], toks[sig[n + 1]], toks[sig[n + 2]]
-        alias = a.text[1:-1] if a.kind == "qid" else a.text.lower()
-        if a.kind in ("id", "qid") and alias in aliases and d.text == "." and c.kind in ("id", "qid"):
-            follows = toks[sig[n + 3]].text if n + 3 < len(sig) else ""
-            before = toks[sig[n - 1]].text if n > 0 else ""
-            if follows != "(" and before != ".":
-                cut.append((a.start, c.end))
-    out, pos = [], 0
-    for a, b in cut:
-        out += [sql[pos:a], "NULL::text"]
-        pos = b
-    return "".join(out) + sql[pos:]
 
 
 def filled_without_source_sql(
@@ -1203,18 +1166,22 @@ def filled_without_source_sql(
     and whose value changed: a query (new, old) that tells whether the field still has a value when
     every column of the mapping's source and joined tables is NULL (``filled``), i.e. whether its
     expression gives rows without a source value one of its own: a literal (a birth year 1900), a
-    constant or the build date. The old query is None when the old mapping has no such field.
-    Fields whose value cannot be read this way are left out."""
+    constant or the build date. Each query reads no table row: it evaluates the value over one
+    synthetic row per source and joined table, ``(NULL::<table>).*`` under the table's alias, which
+    has the table's columns and types, all NULL (columns resolve as in the build, qualified or not).
+    A subquery inside the value still reads its tables: the caller checks what the query reads
+    before running it. The old query is None when the old mapping has no such field. Fields whose
+    value is not computed from the source (other kinds) are left out."""
     table = _check_mapping(new)
     before = {fm.target_field: fm for fm in old.fields}
 
     def filled(tm: TableMapping, fm: FieldMapping | None, f: CdmField) -> str | None:
-        if fm is None:
+        value = _uncounted_value(fm, f, table, etl, tm) if fm is not None else None
+        if value is None:
             return None
-        value = _uncounted_value(fm, f, table, etl, tm)
-        aliases = {tm.source.alias.lower()} | {j.alias.lower() for j in tm.joins}
-        nulled = _without_source(value, aliases) if value is not None else None
-        return schemas.render(f"SELECT ({_p(nulled)}) IS NOT NULL AS filled") if nulled is not None else None
+        rows = [(tm.source.table, tm.source.alias)] + [(j.table, j.alias) for j in tm.joins]
+        from_ = "\n  CROSS JOIN ".join(f"(SELECT (NULL::{source_ref(t)}).*) {qi(a)}" for t, a in rows)
+        return schemas.render(f"SELECT ({_p(value)}) IS NOT NULL AS filled\nFROM {from_}")
 
     out: dict[str, tuple[str, str | None]] = {}
     for fm in new.fields:
@@ -1256,10 +1223,10 @@ def _open_end_count(
         opened += f" AND {old_end} IS DISTINCT FROM {old_start}"  # an old fallback onto the start date
     closed = (f"({old_end} IS NULL OR {old_end} >= {OPEN_FROM}) AND {new_end} < {OPEN_FROM} AND {new_end} = {new_start}"
               if new_start is not None else "false")
-    what = (f"COUNT(*) FILTER (WHERE {opened}) AS n,\n"
-            f"       COUNT(DISTINCT ({old_end})::date) FILTER (WHERE {opened}) AS v,\n"
-            f"       COUNT(*) FILTER (WHERE {closed}) AS m")
-    return _source_count(new, id_lines, etl, what=what)
+    what = f"COUNT(*) FILTER (WHERE {opened}) AS n,\n       COUNT(*) FILTER (WHERE {closed}) AS m"
+    per_exit = _source_count(new, id_lines, etl, what=what) + f"\nGROUP BY ({old_end})::date"
+    return ("SELECT COALESCE(SUM(e.n), 0) AS n, COALESCE(MAX(e.n), 0) AS v, COALESCE(SUM(e.m), 0) AS m\n"
+            f"FROM (\n{per_exit}\n) e")
 
 
 def compile_table(tm: TableMapping, spec: ETLSpec, schemas: Schemas, *, etl: EtlConfig | None = None) -> str:
