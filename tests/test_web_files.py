@@ -565,13 +565,16 @@ def test_a_narrowing_that_worked_is_not_reported_as_failed_when_the_check_after_
     path.write_text(SECRET + "\n")
     path.chmod(0o644)
 
-    real, calls = os.fstat, []
+    real, calls, inode = os.fstat, [], path.stat().st_ino
 
     def broken(fd):  # the check after the change fails; the first one, before it, works
+        st = real(fd)
+        if st.st_ino != inode:  # another descriptor (pytest's own capture files on Python 3.11)
+            return st
         calls.append(fd)
         if len(calls) > 1:
             raise OSError(5, "Input/output error")
-        return real(fd)
+        return st
 
     monkeypatch.setattr(os, "fstat", broken)
     with caplog.at_level(logging.WARNING, logger=LOGGER):
