@@ -815,7 +815,6 @@ def _pii_loaded_db(
             selecting = identifier_reads(conn, schemas, tm, selecting_expressions(tm, link_test(link_columns)),
                                          is_identifier, cfg, profiled=profiled)
         except IdentifierCheckError as e:
-            _stop_on_lock_wait(e.__cause__)
             out.append(SpecIssue(severity="error", target_table=tm.target_table, message=(
                 f"could not check which source columns its SQL reads ({e}); a mapping that may load a direct "
                 "identifier, or select its rows by one, is refused until the check can run")))
@@ -840,7 +839,8 @@ def _scope_db(
 ) -> tuple[list[SpecIssue], list[TableMapping], list[KeySpec]]:
     """What the mappings' and keys' SQL reads and calls, as the database records it
     (``pii_reads.mapping_scope``): only the project's source, ETL and vocabulary schemas and the
-    allowed functions. A mapping or key that cannot be checked is refused. Run before anything
+    allowed functions. A mapping or key whose SQL the database cannot read is refused; a database
+    that cannot run the check raises its own error (pii_reads), which is not a spec issue. Run before anything
     plans or executes the same SQL (an EXPLAIN evaluates some functions, and its errors can quote
     what they read). Returns the issues, the mappings refused and the keys refused."""
     out: list[SpecIssue] = []
@@ -850,7 +850,6 @@ def _scope_db(
         try:
             mapping_scope(conn, schemas, tm, cfg)
         except SQLScopeError as e:
-            _stop_on_lock_wait(e.__cause__)
             refused_tables.append(tm)
             out.append(SpecIssue(severity="error", target_table=tm.target_table,
                                  message=str(e)))
@@ -858,7 +857,6 @@ def _scope_db(
         try:
             key_scope(conn, schemas, key, cfg)
         except SQLScopeError as e:
-            _stop_on_lock_wait(e.__cause__)
             refused.append(key)
             out.append(SpecIssue(severity="error", message=f"key {key.table}.{key.expression}: {e}"))
     return out, refused_tables, refused

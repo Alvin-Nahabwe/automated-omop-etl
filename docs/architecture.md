@@ -818,11 +818,59 @@ only while the project's privacy review is not needed or is approved for what it
 puts the text in a prompt only when the flag is set, the term was seen at least its own
 `privacy.min_cell_count` times, and its own prompts stay on the site (`sends_to_llm` is false);
 otherwise the prompt
-gets the concept without the text. The flag is the project's setting when it last recorded, so a
-withdrawal takes effect at its next record (`docs/deferred.md`, row 42); what the flag is used for
-across projects is row 16. The file holds reviewed descriptions and reviewer names, so other
+gets the concept without the text. The flag is the project's setting when it last recorded,
+cleared earlier when those settings change (the decision below); what the flag is used for across
+projects is row 16. The file holds reviewed descriptions and reviewer names, so other
 accounts get no access to it. Mapping only reads it, read-only, so a site can share it through a
 group or mount it read-only; only a record creates or upgrades it, in one write transaction.
+
+Decision (2026-12-14, the owner's): a project's "may be shared" flag is cleared when its privacy
+settings change, not only at its next record. Only the project's own processes see its config, so
+"when they change" means the next time any omop-agent command loads that config and finds settings
+that differ from those recorded with its entries. Each entry carries a fingerprint
+(`privacy_fingerprint`, `vocab/memory.py`) of what decides sharing: the `privacy` settings named in
+`_SHARING_SETTINGS` (whether values reach a model, the small-cell threshold, which columns are
+identifiers), and `llm.provider`, `llm.on_premises` and `llm.model` (whether the privacy review is
+needed, and what an approved review covers). The settings are named rather than taken as the whole
+`privacy` section, so a setting added to `privacy` later does not change any fingerprint; adding one
+to `_SHARING_SETTINGS` changes every project's fingerprint, and so withholds every shared
+description at the upgrade until each project records again, which a change must expect. The digest
+of the named settings equals the one an earlier build of this decision recorded for the whole
+section, so entries it wrote keep their fingerprints. One function, `withhold_on_privacy_change`, compares and clears; it is
+called at the end of `config.load_config`, the one config loader, which every command that takes a
+project config calls: each CLI command (through `_pipeline` or directly: `init`, `vocab-download`,
+`status`, `approve`, `llm-check`, `show-spec`), the web worker (`web/worker.py`) and the web app's
+project list (`web/projects.py`). It reads the file first and writes only when an entry must
+change, waits at most two seconds for another process's write, and never creates the file. Each
+withhold, and each failure, is printed on stderr as a warning and recorded in the project's audit
+log; a failure does not stop the command, since loading a config must not fail on a shared file
+another process holds, and the next load tries again. The project's workspace keeps where it last
+recorded (`mapping_memory.json`: memory path and key; other keys are ignored), and the entries
+written there are withheld when that location changes. A location file that cannot be read or
+used is reported with its path and the remedy (check it, remove it, and the next record writes it
+again), and a recording writes nothing while it stands; a recording first withholds the project's
+entries in the memory, so nothing it stops on leaves them offered to other projects' prompts, then
+saves the location before any entry is written: a location that cannot be saved stops the
+recording, logged and audited, with nothing written. A recording first withholds the entries at the recorded
+location when it is not the current one, and writes nothing while it cannot. Each recording that
+succeeds names in the audit log the memory file it wrote (resolved path, device and inode) and the
+key it wrote under: fields added to `audit.jsonl`, so `mapping_memory.json` keeps its format
+(decided for row 57's fix, 2026-12-14). A recording first withholds the project's entries in every
+file so named that it finds again, other than the current one, under the key each was written
+under (a key that is another live project's own, as in a copied workspace, is left alone); one it
+cannot withhold is logged and audited and does not stop it, since the audit log keeps it for the
+next. A failed recording's `withheld` is true only when every such file was found and withheld and
+the current file offers none: a file not found again, a record that names no file (an earlier
+release's), a location no record names, an audit log that cannot be read and a line of it that is
+not a JSON object all count as entries that may still be offered. A config load withholds in the
+current file and at the location the workspace keeps. A missing fingerprint
+counts as changed, and the reader enforces that by itself (`Remembered.text_allowed`), so entries
+an earlier version wrote are withheld at once, everywhere, until their project records again. Any
+difference counts, so a change that would not alter the decision (a reordered list, a new model
+whose review is approved) also withholds until the next record: clearing errs toward withholding.
+A recording withholds the project's earlier entries in a transaction of its own before replacing
+them, so a replacement that fails leaves them withheld. When the shared mapping memory cannot be
+written, a privacy change may not take effect at once; details are kept with the maintainers.
 
 Consequences for existing sites are in the README, "Upgrading". Not changed here: the near-miss
 similarity score, and the order of the small-cell check against reuse (`docs/deferred.md`, row 2).

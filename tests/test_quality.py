@@ -3986,3 +3986,88 @@ def test_the_repair_agent_clears_entries_as_privacy_normalises_them():
     state = SimpleNamespace(cfg=SimpleNamespace(privacy=privacy))
     assert _cleared(state) == {"deaths.cause", "visits.id"}
 
+
+
+@pytest.mark.parametrize("stop", ["tool_stopped", "credentials_refused"])
+def test_a_database_or_credential_stop_records_the_iterations_edits_as_reverted(monkeypatch, tmp_path, stop):
+    """A repair that stops because the database failed under a tool (ToolStopped) or the model server
+    refused the credentials (LLMCredentialsRefused) keeps none of that iteration's edits, and says so in
+    repairs.json as a dry-run stop does: each edit made before the stop is recorded as reverted, the
+    spec is not written, and the stop is raised."""
+    from types import SimpleNamespace
+
+    import omop_agent.quality.repair as repair
+    from omop_agent.llm.base import AgentResult, LLMCredentialsRefused, ToolStopped
+    from omop_agent.models import RepairAction
+
+    class Inp(pydantic.BaseModel):
+        n: int = 0
+
+    error = (ToolStopped("the database could not run the check of this edit (OperationalError)")
+             if stop == "tool_stopped" else LLMCredentialsRefused("the model server refused the credentials"))
+
+    def tools(state):
+        def edit(i):
+            if i.n == 0:
+                state.actions.append(RepairAction(iteration=1, target_table="person", target_field="gender_concept_id",
+                                                  change="c", rationale="r", trigger="t"))
+                return "APPLIED"
+            raise error
+        return [repair._refused_on_error(state, repair.AgentTool("edit", "d", Inp, edit))]
+
+    class TwoCalls:
+        provider = "fake"
+
+        def run_agent(self, *, tools, **_kw):
+            tools[0].invoke({"n": 0})
+            if stop == "tool_stopped":
+                tools[0].invoke({"n": 1})
+            raise error
+            return AgentResult(final_text="")  # pragma: no cover
+
+    monkeypatch.setattr(repair, "repair_triggers", lambda *a: ([], [SimpleNamespace(key="k1", table="person")]))
+    monkeypatch.setattr(repair, "build_repair_prompt", lambda *a, **k: "p")
+    monkeypatch.setattr(repair, "build_repair_tools", tools)
+    monkeypatch.setattr(repair, "repair_system", lambda cfg: "s")
+    ws = Workspace(tmp_path / "w")
+    cfg = SimpleNamespace(llm=SimpleNamespace(max_agent_iterations=5))
+    with pytest.raises(type(error)):
+        repair.repair_spec("SPEC", iteration=1, dq=None, etl_result=None, llm=TwoCalls(), conn=None, schemas=None,
+                           cfg=cfg, ws=ws, profile=None, link_columns={})
+    saved = json.loads(ws.repairs_json.read_text())
+    assert len(saved) == 1 and saved[0]["reverted"] is True
+    assert not ws.spec_yaml.exists()
+    assert [e["event"] for e in ws.read_audit() if e["event"].startswith("repair")] == ["repair_stopped"]
+
+
+def test_a_database_or_credential_stop_survives_a_failing_audit(monkeypatch, tmp_path, caplog):
+    """The stop is what is raised even when its audit cannot be written; the audit's failure is logged
+    by type on the module logger."""
+    from types import SimpleNamespace
+
+    import omop_agent.quality.repair as repair
+    from omop_agent.llm.base import ToolStopped
+
+    error = ToolStopped("the database could not run the check of this edit (OperationalError)")
+
+    class Stops:
+        provider = "fake"
+
+        def run_agent(self, **_kw):
+            raise error
+
+    monkeypatch.setattr(repair, "repair_triggers", lambda *a: ([], [SimpleNamespace(key="k1", table="person")]))
+    monkeypatch.setattr(repair, "build_repair_prompt", lambda *a, **k: "p")
+    monkeypatch.setattr(repair, "build_repair_tools", lambda state: [])
+    monkeypatch.setattr(repair, "repair_system", lambda cfg: "s")
+    ws = Workspace(tmp_path / "w")
+
+    def audit(*_a, **_k):
+        raise PermissionError("audit.jsonl")
+
+    monkeypatch.setattr(ws, "audit", audit)
+    with caplog.at_level(logging.ERROR, logger="omop_agent.quality.repair"), pytest.raises(ToolStopped):
+        repair.repair_spec("SPEC", iteration=1, dq=None, etl_result=None, llm=Stops(), conn=None, schemas=None,
+                           cfg=SimpleNamespace(llm=SimpleNamespace(max_agent_iterations=5)), ws=ws, profile=None,
+                           link_columns={})
+    assert any("PermissionError" in r.getMessage() for r in caplog.records)

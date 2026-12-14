@@ -60,7 +60,7 @@ from ..db import SHORT_ERROR_LIMIT, Schemas, execute, fetch_one, rollback_only, 
 from ..textclip import clip
 from ..etl.compiler import LAYER_1_MARKER, SPEC_KINDS
 from ..etl.session import apply_session
-from ..llm.base import AgentStopped, AgentTool, LLMClient, LLMError, LLMUnavailable
+from ..llm.base import AgentStopped, AgentTool, LLMClient, LLMCredentialsRefused, LLMError, LLMUnavailable, ToolStopped
 from ..models import (
     CheckResult,
     DQReport,
@@ -1243,6 +1243,8 @@ def identifier_issue(state: RepairState, tm: TableMapping) -> str | None:
         why = redact_error(str(e), known=state.known_identifiers())
         return (f"could not check which source columns its SQL reads ({why}); a mapping that may load a direct "
                 "identifier, or select its rows by one, cannot be applied until the check can run")
+    except psycopg.Error as e:  # raised only when the database could not run the check (pii_reads)
+        raise _database_stopped(e) from e
     if pii:
         return (f"loads direct-identifier (PII) column(s) {', '.join(pii)} into a CDM field; direct identifiers must "
                 "never be loaded into the CDM (only a person_id or visit_id key may read one)")
@@ -1252,15 +1254,24 @@ def identifier_issue(state: RepairState, tm: TableMapping) -> str | None:
     return None
 
 
+def _database_stopped(e: psycopg.Error) -> ToolStopped:
+    """What a check that the database could not run raises: the run stops, and the model is told
+    nothing (the error is not about its SQL, and only its type is named)."""
+    return ToolStopped(f"the database could not run the check of this edit ({type(e).__name__}); this is not a "
+                       "problem of the spec, and the repair stops")
+
+
 def scope_issue(state: RepairState, tm: TableMapping) -> str | None:
     """Why ``tm`` may not be applied because its SQL reads or calls something outside the project,
     as the database records it (``pii_reads.mapping_scope``); a mapping that cannot be checked is
-    refused."""
+    refused. A database that could not run the check raises :class:`ToolStopped`."""
     try:
         mapping_scope(state.conn, state.schemas, tm, state.cfg)
     except SQLScopeError as e:
         reason = redact_error(e.detail, known=state.known_identifiers())
         return f"{SCOPE_REFUSED if e.refused else SQL_UNREADABLE}: {reason}"
+    except psycopg.Error as e:  # raised only when the database could not run the check (pii_reads)
+        raise _database_stopped(e) from e
     return None
 
 
@@ -2249,6 +2260,28 @@ def _save_repairs(ws: Workspace, actions: list[RepairAction]) -> None:
     ws.save_json(ws.repairs_json, existing + actions)
 
 
+def _record_reverted(state: RepairState, ws: Workspace | None, iteration: int) -> None:
+    """After a stop, record the iteration's edits in repairs.json as reverted: none of them is kept.
+    A failure to record them is logged and audited by type and never changes the stop."""
+    if ws is None or not state.actions:
+        return
+    try:
+        _save_repairs(ws, [a.model_copy(update={"reverted": True}) for a in state.actions])
+    except Exception as save_error:  # noqa: BLE001 - the stop is what is raised; this is logged
+        line = (f"  ! repair iteration {iteration} stopped, and its {len(state.actions)} edit(s) could "
+                f"not be recorded as reverted in repairs.json ({type(save_error).__name__})")
+        try:
+            state._say(line, loud=True)
+        except Exception as log_error:  # noqa: BLE001 - the run's log failed too: the module logger has it
+            _log_last_resort(logging.ERROR, "%s; the run's log failed too (%s)", line.strip(),
+                             type(log_error).__name__)
+        try:
+            ws.audit("repairs_not_recorded", iteration=iteration, error=type(save_error).__name__)
+        except Exception as audit_error:  # noqa: BLE001 - recording it never changes the outcome
+            _log_last_resort(logging.ERROR, "repair: the audit of the unrecorded edits could not be "
+                             "written (%s)", type(audit_error).__name__)
+
+
 def repair_spec(
     spec: ETLSpec,
     *,
@@ -2313,22 +2346,7 @@ def repair_spec(
             # the run stopped at a tool call (and may then have failed to log it): the edits made
             # before the stop are not kept, the spec (and the build) stand as they were, and the
             # repair loop ends as after undo-and-stop
-            if ws is not None and state.actions:
-                try:
-                    _save_repairs(ws, [a.model_copy(update={"reverted": True}) for a in state.actions])
-                except Exception as save_error:  # noqa: BLE001 - the stop is what is raised; this is logged
-                    line = (f"  ! repair iteration {iteration} stopped, and its {len(state.actions)} edit(s) could "
-                            f"not be recorded as reverted in repairs.json ({type(save_error).__name__})")
-                    try:
-                        state._say(line, loud=True)
-                    except Exception as log_error:  # noqa: BLE001 - the run's log failed too: the module logger has it
-                        _log_last_resort(logging.ERROR, "%s; the run's log failed too (%s)", line.strip(),
-                                         type(log_error).__name__)
-                    try:
-                        ws.audit("repairs_not_recorded", iteration=iteration, error=type(save_error).__name__)
-                    except Exception as audit_error:  # noqa: BLE001 - recording it never changes the outcome
-                        _log_last_resort(logging.ERROR, "repair: the audit of the unrecorded edits could not be "
-                                         "written (%s)", type(audit_error).__name__)
+            _record_reverted(state, ws, iteration)
             if isinstance(e, RepairStopped):
                 raise
             # on the module logger: ``log`` here is the run's log, which may be what failed
@@ -2341,6 +2359,17 @@ def repair_spec(
                     _log_last_resort(logging.ERROR, "repair: the audit of that stop could not be written (%s)",
                                      type(audit_error).__name__)
             raise RepairStopped() from e
+        if isinstance(e, (ToolStopped, LLMCredentialsRefused)):
+            # the database failed under a tool, or the model server refused the credentials: the run
+            # stops, the spec as it was: the edits made before it are recorded as reverted
+            _record_reverted(state, ws, iteration)
+            if ws is not None:
+                try:
+                    ws.audit("repair_stopped", iteration=iteration, error=str(e), trigger=state.trigger)
+                except Exception as audit_error:  # noqa: BLE001 - recording it never changes the outcome
+                    _log_last_resort(logging.ERROR, "repair: the audit of the stop (%s) could not be written (%s)",
+                                     type(e).__name__, type(audit_error).__name__)
+            raise
         if isinstance(e, LLMUnavailable):
             if ws is not None:
                 ws.audit("repair_skipped", iteration=iteration, reason=str(e), trigger=state.trigger)

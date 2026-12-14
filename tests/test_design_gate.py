@@ -784,6 +784,43 @@ def test_the_vocabulary_re_measure_runs_only_what_the_build_would(designed, monk
         p._refresh_vocab_evaluation(spec)
         assert measured and not [t for t in measured[0].table_mappings if t.target_table == "measurement"]
         assert [t for t in measured[0].table_mappings if t.target_table == "person"]
+        # what was left out is recorded in the result and the audit log, by table and kind only: no
+        # reason text (it can quote the spec's SQL), and nothing of the data
+        issues = json.loads(p.ws.vocab_eval_json.read_text())["issues"]
+        [left] = [i for i in issues if "left out of this re-measure" in i]
+        assert "1 mapping" in left and "measurement (refused by the scope check)" in left
+        assert "table_to_xml" not in left and p.schemas.src not in left
+        [event] = [e for e in p.ws.read_audit() if e["event"] == "vocab_remeasure_left_out"]
+        assert event["mappings"] == 1 and event["left_out"] == [{"target_table": "measurement", "why": "refused"}]
+    finally:
+        p.close()
+
+
+@pytest.mark.postgres
+def test_a_vocabulary_re_measure_the_database_could_not_run_is_recorded(designed):
+    """A lost connection during the re-measure does not discard a finished build's report: the
+    earlier measure is kept, marked as not re-measured, and the failure is in the audit log."""
+    p = Pipeline(load_config(designed), log=lambda m: None)
+    try:
+        p.ws.vocab_eval_json.write_text(json.dumps({"issues": []}))
+        admin = connect(DB_URL, autocommit=True)  # type: ignore[arg-type]
+        execute(admin, "SELECT pg_terminate_backend(%s)", [p.conn.info.backend_pid])
+        admin.close()
+        p._refresh_vocab_evaluation(p.load_spec())  # does not raise
+        [event] = [e for e in p.ws.read_audit() if e["event"] == "vocab_remeasure_failed"]
+        assert issubclass(getattr(psycopg.errors, event["error"], psycopg.OperationalError), psycopg.OperationalError)
+        issues = json.loads(p.ws.vocab_eval_json.read_text())["issues"]
+        assert any("could not be re-measured after the build" in i and event["error"] in i for i in issues)
+        # the measure kept may be an earlier build's re-measure: the note does not call it the mapping
+        # stage's, and a failure that repeats does not repeat the note
+        assert not any("measure of the mapping stage" in i for i in issues)
+        admin = connect(DB_URL, autocommit=True)  # type: ignore[arg-type]
+        execute(admin, "SELECT pg_terminate_backend(%s)", [p.conn.info.backend_pid])  # and again
+        admin.close()
+        p._refresh_vocab_evaluation(p.load_spec())
+        issues = json.loads(p.ws.vocab_eval_json.read_text())["issues"]
+        assert sum("could not be re-measured" in i for i in issues) == 1
+        assert any("last measure saved" in i for i in issues)
     finally:
         p.close()
 

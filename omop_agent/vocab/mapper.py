@@ -203,7 +203,8 @@ def _db_reads_pii(
     profile: SourceProfile | None, privacy: PrivacyConfig | None, cfg: ProjectConfig | None = None,
 ) -> str | None:
     """What makes ``expr`` unfit to read for the LLM, as the database records the columns it
-    reads (``pii_reads``), or None. A read that cannot be checked is unfit."""
+    reads (``pii_reads``), or None. A read the database cannot read is unfit; a database that cannot
+    run the check raises its own error, which stops the stage."""
     try:
         refs = identifier_reads(conn, schemas, tm, [expr], _identifier_test(profile, privacy), cfg,
                                 profiled=[t.name for t in profile.tables] if profile else None)

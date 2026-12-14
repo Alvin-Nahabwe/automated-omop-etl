@@ -423,4 +423,9 @@ def load_config(path: str | Path) -> ProjectConfig:
     cfg.llm.record_dir = _resolve(base, cfg.llm.record_dir)
     cfg.llm.ca_file = _resolve(base, cfg.llm.ca_file)
     cfg.mapping.memory_path = _resolve(base, cfg.mapping.memory_path)
+    # every command (the command line, a web run, the web app's pages) loads a project's config
+    # here: its mapping-memory entries stop being shared as soon as its privacy settings change
+    from .vocab.memory import withhold_on_privacy_change
+
+    withhold_on_privacy_change(cfg)
     return cfg

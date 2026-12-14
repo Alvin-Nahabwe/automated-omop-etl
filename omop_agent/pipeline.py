@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import sqlite3
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -39,6 +41,16 @@ from .workspace import Workspace
 Approver = Callable[[str, str, list[str]], bool]
 
 
+def _log_quietly(msg: str, *args: object) -> None:
+    """An error on the module logger that never raises: it is used where a stop is being raised, and
+    a logging filter or handler that fails must not replace it."""
+    try:
+        logging.getLogger(__name__).error(msg, *args)
+    except Exception:  # noqa: BLE001, S110 - logging must never change what is raised
+        pass
+
+
+
 def auto_approve(stage: str, message: str, paths: list[str]) -> bool:
     return True
 
@@ -56,6 +68,9 @@ class PipelineStopped(Exception):
 
 class SpecInvalid(Exception):
     """Raised when the ETL spec on disk has validation errors (e.g. after a hand edit)."""
+
+
+_NOT_REMEASURED = "Vocabulary coverage could not be re-measured"
 
 
 @dataclass
@@ -514,10 +529,13 @@ class Pipeline:
     def remember_mappings(self, decisions: list[MappingDecision]) -> int | None:
         """Replace this project's entries in the mapping memory with its human-approved decisions.
         A memory that cannot be written is logged, never fatal."""
+        from .vocab import memory as memory_module
+        from .vocab.memory import LocationUnreadable, MemoryWriteError, privacy_fingerprint, project_key
+
         memory = self.mapping_memory()
         if memory is None:
             return None
-        project = str(self.ws.root)
+        project = project_key(self.cfg)  # the key the config load's withhold reads
         # this project's descriptions may reach other projects' prompts only if its own values may
         # reach a model, under a privacy review that is approved and unchanged since (or not needed)
         values = self.cfg.privacy.send_values_to_llm and self.cfg.llm.provider != "none"
@@ -529,23 +547,112 @@ class Pipeline:
                 self.log(f"  ! privacy review not checked ({e}): this project's descriptions are kept from other "
                          "projects' prompts")
                 self.ws.audit("privacy_review_unchecked", error=str(e))
+        # the project's entries here are withheld from other projects' prompts before anything that can
+        # stop the record: whatever stops it, none of them stays offered (the record replaces them)
+        first = False  # whether the entries the file holds were withheld here
+        existed = False
         try:
-            n = memory.record(project, self.cfg.name, decisions, self.cfg.privacy.min_cell_count, values_to_llm=values)
-        except Exception as e:  # noqa: BLE001 - a shared file another process holds, a read-only disk, ...
-            self.log(f"  ! mapping memory {memory.path} not updated: {e}")
-            self.ws.audit("mapping_memory_failed", path=str(memory.path), error=str(e))
+            existed = memory.path.exists()
+            if existed:
+                memory.withhold(project)
+                first = True
+        except (sqlite3.Error, OSError, ValueError) as e:  # OSError: also an existence that cannot be told
+            error = (f"this project's entries could not be withheld first ({type(e).__name__}: {e}); they are "
+                     "still offered to other projects' prompts as recorded before; nothing was written, and the "
+                     "next record retries")
+            self.log(f"  ! mapping memory {memory.path} not updated: {error}")
+            self.ws.audit("mapping_memory_failed", path=str(memory.path), error=error, withheld=False)
+            return None
+        held = "; its entries here are withheld from other projects' prompts until a record succeeds"
+        still = "; its entries here are still offered to other projects' prompts as recorded before"
+        elsewhere = ("; those it wrote to another mapping memory file may still be offered to other projects' "
+                     "prompts")
+
+        def withheld_now() -> bool:  # none offered here (withheld above, or none in the file, as read now)
+            return first or not memory.offered(project)
+
+        def state(here: bool = False) -> tuple[bool, str]:  # the audit's flag, and what the log says of it
+            here = here or withheld_now()  # and none offered by another file it recorded to
+            return here and earlier.confirmed, (held if here else still) + ("" if earlier.confirmed else elsewhere)
+
+        # every other memory file this project recorded to, found again by the identity each record
+        # names, is withheld before any entry is written here. One that cannot be does not stop the
+        # record: the audit log keeps it, and the next record tries again
+        earlier = memory_module.withhold_recorded(self.cfg)
+        for path, kind in earlier.failures:
+            self.log(f"  ! mapping memory {path}: the entries this project wrote there could not be withheld "
+                     f"({kind}); they may still be offered to other projects' prompts, and the next record retries")
+            self.ws.audit("mapping_memory_withhold_failed", path=path, error=kind)
+        # so are those at the location the workspace names, if that is no longer this one: the
+        # workspace then names only the new location. When this fails nothing is written, and the
+        # audit says the entries may still be offered (withheld: False)
+        try:
+            moved, why = memory_module.withhold_previous(self.cfg)
+        except LocationUnreadable as e:  # names the file and what to do about it
+            error = f"{e}; nothing was written{state()[1]}"
+            self.log(f"  ! mapping memory {memory.path} not updated: {error}")
+            self.ws.audit("mapping_memory_failed", path=str(memory.path), error=error, withheld=False)
+            return None
+        except (sqlite3.Error, OSError, ValueError) as e:
+            error = (f"the entries this project wrote at its earlier mapping memory location could not be "
+                     f"withheld first ({type(e).__name__}: {e}); they are still offered to other projects' "
+                     f"prompts as recorded before; nothing was written, and the next record retries"
+                     f"{state()[1]}")
+            self.log(f"  ! mapping memory {memory.path} not updated: {error}")
+            self.ws.audit("mapping_memory_failed", path=str(memory.path), error=error, withheld=False)
+            return None
+        moved += earlier.withheld
+        if moved:
+            self.log(f"  {moved} entries this project wrote at its earlier mapping memory location are withheld ({why})")
+            self.ws.audit("mapping_memory_withheld", entries=moved, why=why)
+        # the location is saved before any entry is written: an entry is never where the workspace
+        # does not say, so a later move or privacy change always finds it (if the record then fails,
+        # the workspace names the current memory, which is still right)
+        try:
+            memory_module.save_location(self.ws.root, memory.path, project)
+        except OSError as e:
+            withheld, said = state()  # a file that was not there above may have been written since
+            error = (f"where this project writes to the mapping memory (the location) was not saved in "
+                     f"{self.ws.root / memory_module.LOCATION_FILE} ({type(e).__name__}: {e}); nothing was "
+                     f"written, and the next record retries{said}")
+            self.log(f"  ! mapping memory {memory.path} not updated: {error}")
+            self.ws.audit("mapping_memory_failed", path=str(memory.path), error=error, withheld=withheld)
+            return None
+        fingerprint = privacy_fingerprint(self.cfg)
+        try:
+            n = memory.record(project, self.cfg.name, decisions, self.cfg.privacy.min_cell_count, values_to_llm=values,
+                              fingerprint=fingerprint)
+        except MemoryWriteError as e:  # a shared file another process holds, a read-only disk, ...
+            withheld, said = state(e.withheld)  # or withheld by the record's own first transaction
+            error = f"{e.cause}; nothing was written{said}"
+            self.log(f"  ! mapping memory {memory.path} not updated: {error}")
+            self.ws.audit("mapping_memory_failed", path=str(memory.path), error=error, withheld=withheld)
             self._memory_warning(memory)
             return None
-        self.ws.audit("mapping_memory_recorded", path=str(memory.path), mappings=n)
+        identity = memory_module.file_identity(memory.path)  # how the next records find this file again
+        if identity is None:
+            self.log(f"  ! mapping memory {memory.path}: the file just written could not be read back; if its "
+                     "path later leads elsewhere, a failed record says its entries may still be offered")
+        self.ws.audit("mapping_memory_recorded", path=str(memory.path), mappings=n, project=project, **(identity or {}))
+        if not existed and memory_module.same_path_in(memory.path, earlier.gone):
+            # a renamed folder, a share not mounted: the file it wrote at this path is elsewhere
+            self.log(f"  ! the mapping memory file this project last wrote to, {memory.path}, was not there: a new "
+                     "one was created, and the entries in the earlier file, if it still exists elsewhere, may "
+                     "still be offered to other projects' prompts")
+            self.ws.audit("mapping_memory_missing", path=str(memory.path))
         self._memory_warning(memory)
         return n
 
     def _memory_warning(self, memory) -> None:
-        """Log and audit, once per run, that the memory file is open to other accounts."""
-        if memory is not None and memory.warning and memory.warning not in self._memory_warned:
-            self._memory_warned.add(memory.warning)
-            self.log(f"  ! {memory.warning}")
-            self.ws.audit("mapping_memory_open", path=str(memory.path), warning=memory.warning)
+        """Log and audit, once per run, that the memory file is open to other accounts, or that it
+        has no mappings table (read as empty)."""
+        if memory is None:
+            return
+        for event, text in (("mapping_memory_open", memory.warning), ("mapping_memory_empty", memory.notice)):
+            if text and text not in self._memory_warned:
+                self._memory_warned.add(text)
+                self.log(f"  ! {text}")
+                self.ws.audit(event, path=str(memory.path), warning=text)
 
     def validated_spec(self) -> ETLSpec:
         """Load etl_spec.yaml and validate it again: it may have been edited by hand since it was
@@ -700,6 +807,7 @@ class Pipeline:
         A repair iteration that makes the result worse (an ETL error or more failing checks) is
         rolled back: the last best spec is restored, rebuilt and re-checked.
         """
+        from .llm import LLMCredentialsRefused, ToolStopped
         from .quality.repair import RepairStopped, repair_spec
 
         if self.ws.repairs_json.exists():  # repairs.json describes this build session only
@@ -761,6 +869,18 @@ class Pipeline:
                 self.log(f"  repair iteration {iteration}: a dry run could not count the records an edit "
                          "changes; the edit is refused and the repair loop ends")
                 break
+            except (LLMCredentialsRefused, ToolStopped) as e:
+                # the repair runs outside a stage of its own: it is the quality stage's loop that stops
+                error = short_error(e)
+                for record in (lambda: self.ws.mark("quality", "failed", error=clip(error, 500)),
+                               lambda: self.ws.audit("stage_failed", stage="quality", error=clip(error, 2000),
+                                                     during="repair")):
+                    try:
+                        record()
+                    except Exception as record_error:  # noqa: BLE001 - the stop is what is raised; this is logged
+                        _log_quietly("the quality stage's failure could not be recorded (%s)",
+                                     type(record_error).__name__)
+                raise
             for a in actions:
                 self.log(f"  ✎ {a.target_table}.{a.target_field or '*'}: {a.change}")
             if not actions:
@@ -775,7 +895,7 @@ class Pipeline:
     def _refresh_vocab_evaluation(self, spec: ETLSpec) -> None:
         """Re-measure vocabulary coverage for the spec that built the CDM: repairs and hand edits
         change the vocab_code expressions after the mapping stage measured them."""
-        from .vocab.evaluate import evaluate_vocabulary, render_vocab_evaluation_md
+        from .vocab.evaluate import VocabEvaluation, evaluate_vocabulary, render_vocab_evaluation_md
 
         from .pii_reads import SQLScopeError, mapping_scope
 
@@ -783,20 +903,40 @@ class Pipeline:
             return
         # the build refused what reads outside the project, and the spec may still hold it: the
         # measure executes the mappings' SQL, so it runs only what the build would
-        kept = []
-        for tm in spec.table_mappings:
-            try:
-                mapping_scope(self.conn, self.schemas, tm, self.cfg)
-                kept.append(tm)
-            except SQLScopeError as e:
-                self.log(f"  {tm.target_table}: left out of the vocabulary re-measure: {e}")
-        spec = spec.model_copy(update={"table_mappings": kept})
+        kept, left_out = [], []
         try:
-            ev = evaluate_vocabulary(self.conn, self.schemas, spec, self.cfg)
-        except psycopg.Error as e:
-            self.conn.rollback()
-            self.log(f"  could not re-measure vocabulary coverage: {e.__class__.__name__}")
-            return
+            for tm in spec.table_mappings:
+                try:
+                    mapping_scope(self.conn, self.schemas, tm, self.cfg)
+                    kept.append(tm)
+                except SQLScopeError as e:
+                    self.log(f"  {tm.target_table}: left out of the vocabulary re-measure: {e}")
+                    left_out.append({"target_table": tm.target_table, "why": "refused" if e.refused else "unreadable"})
+            ev = evaluate_vocabulary(self.conn, self.schemas, spec.model_copy(update={"table_mappings": kept}), self.cfg)
+        except psycopg.Error as e:  # the database, not the spec: the earlier measure stays, marked as such
+            if not self.conn.closed:
+                self.conn.rollback()
+            what = type(e).__name__  # only the type: a database message can quote values
+            self.log(f"  could not re-measure vocabulary coverage: {what}")
+            self.ws.audit("vocab_remeasure_failed", error=what)
+            try:
+                ev = self.ws.load_json(self.ws.vocab_eval_json, VocabEvaluation)
+            except (OSError, ValueError):  # the earlier measure is unreadable too: the audit says why
+                return
+            # the measure kept is the last one saved: the mapping stage's, or an earlier build's re-measure
+            ev.issues = [i for i in ev.issues if not i.startswith(_NOT_REMEASURED)]
+            ev.issues.append(f"{_NOT_REMEASURED} after the build (the database failed: {what}); the coverage shown is "
+                             "the last measure saved (by the mapping stage, or after an earlier build), and may not "
+                             "be that of the spec that built this CDM.")
+        else:
+            if left_out:
+                # table and kind only: the reason can quote the spec's SQL, and stays in the run's log
+                why = {"refused": "refused by the scope check", "unreadable": "its SQL could not be read"}
+                ev.issues.append(
+                    f"{len(left_out)} mapping(s) were left out of this re-measure, as the build left them out: "
+                    + ", ".join(f"{x['target_table']} ({why[x['why']]})" for x in left_out)
+                    + ". Their vocabulary coverage is not measured.")
+                self.ws.audit("vocab_remeasure_left_out", mappings=len(left_out), left_out=left_out)
         self.ws.save_json(self.ws.vocab_eval_json, ev)
         (self.ws.root / "vocab_evaluation.md").write_text(render_vocab_evaluation_md(ev))
 

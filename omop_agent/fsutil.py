@@ -40,6 +40,8 @@ def atomic_write_text(path: Path, text: str, mode: int | None = None) -> Path:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
             fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())  # on disk before it replaces the old file, which a crash would otherwise empty
         os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:

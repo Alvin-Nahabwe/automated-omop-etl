@@ -959,3 +959,66 @@ def test_upgrade_notice_is_given_once(tmp_path, monkeypatch):
     assert runner.upgrade_notice(ws) == []
     p.build(spec)
     assert len([e for e in ws.read_audit() if e["event"] == "upgrade_notice"]) == 1
+
+
+@pytest.mark.parametrize("failing", [None, "mark", "audit"])
+@pytest.mark.parametrize("error", ["refused", "stopped"])
+def test_a_refused_credential_or_a_stopped_tool_in_the_repair_marks_the_stage_failed(tmp_path, monkeypatch, error,
+                                                                                    failing, caplog):
+    """The repair runs outside the stage wrapper of build and check: a refused credential or a
+    stopped tool there still marks the quality stage failed and audits it, and the command line
+    prints its message on one line and exits 1, without a traceback."""
+    from types import SimpleNamespace
+
+    import typer
+
+    from omop_agent import cli
+    from omop_agent.config import ProjectConfig
+    from omop_agent.llm import LLMCredentialsRefused, ToolStopped
+    from omop_agent.quality import repair
+
+    exc = (LLMCredentialsRefused("the model server refused the credentials") if error == "refused"
+           else ToolStopped("the database could not run the check of this edit (OperationalError)"))
+    cfg = ProjectConfig.model_validate({"name": "x", "workdir": str(tmp_path / "w"),
+                                        "source": {"type": "csv", "path": str(tmp_path)},
+                                        "target": {"url": "postgresql://unused"},
+                                        "llm": {"provider": "replay", "replay_dir": str(tmp_path)}})
+    p = Pipeline(cfg, log=lambda _m: None)
+    p._conn = SimpleNamespace(closed=False, close=lambda: None)  # no database: build and check are stubbed
+    monkeypatch.setattr(p, "validated_spec", lambda: SimpleNamespace(table_mappings=[]))
+    monkeypatch.setattr(p, "build", lambda spec: SimpleNamespace(ok=False))
+    monkeypatch.setattr(p, "_score", lambda *a, **k: (0,))
+    monkeypatch.setattr(p, "_privacy_gate", lambda: None)
+    monkeypatch.setattr(p, "load_profile", lambda: None)  # the repair is stubbed: no source profile needed
+    monkeypatch.setattr(p, "link_columns", lambda: {})
+    monkeypatch.setattr("omop_agent.pipeline._BuildHistory", lambda: SimpleNamespace(add=lambda *a: None))
+
+    def raises(*a, **k):
+        raise exc
+
+    monkeypatch.setattr(repair, "repair_spec", raises)
+    printed: list[str] = []
+    monkeypatch.setattr(cli.console, "print", lambda m, **k: printed.append(str(m)))
+    monkeypatch.setattr(p, "close", lambda: None)
+    if failing:  # recording the failure fails: the stop is still what the command reports
+        real = getattr(p.ws, failing)
+
+        def fails(*a, **k):
+            if failing == "mark" or a[0] == "stage_failed":
+                raise PermissionError(failing)
+            return real(*a, **k)
+
+        monkeypatch.setattr(p.ws, failing, fails)
+    with pytest.raises(typer.Exit) as e:
+        with cli._exclusive(p):
+            p.build_check_repair()
+    assert e.value.exit_code == 1
+    assert len(printed) == 1 and str(exc) in printed[0]
+    if failing:
+        assert any("could not be recorded (PermissionError)" in r.getMessage() for r in caplog.records)
+        if failing == "mark":  # the audit is written apart from the stage mark
+            assert [x for x in p.ws.read_audit() if x["event"] == "stage_failed"]
+        return
+    assert p.ws.stage_status("quality") == "failed"
+    [event] = [x for x in p.ws.read_audit() if x["event"] == "stage_failed"]
+    assert event["stage"] == "quality" and str(exc) in event["error"]

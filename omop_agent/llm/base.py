@@ -52,6 +52,20 @@ class AgentStopped(Exception):
 STOPPED_RESULT = "(the run was stopped at this call; the model was given no result)"
 
 
+class ToolStopped(AgentStopped, RuntimeError):
+    """Raised by an agent's tool for a failure the model cannot act on (the database could not be
+    used): an :class:`AgentStopped`, so the tool loop re-raises it, the agent run stops, and it is
+    never sent to the model as a tool result. Its message is the tool's own words, without the
+    underlying error's text."""
+
+
+class LLMCredentialsRefused(RuntimeError):
+    """The model server refused the credentials (HTTP 401 or 403). Neither :class:`LLMUnavailable`
+    nor :class:`LLMError`, so that no stage takes it for "carry on without the model": every later
+    call would be refused the same way, so the run stops at the first one. The message names the
+    setting that holds the credential, never its value."""
+
+
 @dataclass
 class AgentTool:
     """A function the agent may call. ``fn`` receives the validated input model, returns text."""

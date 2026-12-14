@@ -59,6 +59,18 @@ def without_lone_surrogates(value: Any) -> Any:
     return value
 
 
+def append_audit(audit_log: Path, event: str, **fields: Any) -> None:
+    """Append one event to an ``audit.jsonl`` (:meth:`Workspace.audit`, which also serialises its
+    threads; usable where no Workspace is made, as a config load makes none)."""
+    record = {"ts": utcnow().isoformat(), "event": event, **fields}
+    # a lone surrogate (from a prompt or a model's answer) is written as U+FFFD: an escaped one
+    # would read back as a surrogate and fail the activity page and every later report, since
+    # the log is append-only. Text the locale cannot encode is written as its \uXXXX escape.
+    line = _LONE_SURROGATE.sub("\ufffd", json.dumps(record, default=str, ensure_ascii=False))
+    with audit_log.open("a", errors="backslashreplace") as fh:
+        fh.write(line + "\n")
+
+
 class Workspace:
     def __init__(self, root: Path):
         self.root = Path(root)
@@ -196,13 +208,8 @@ class Workspace:
 
     # ---- audit trail -------------------------------------------------------------------
     def audit(self, event: str, **fields: Any) -> None:
-        record = {"ts": utcnow().isoformat(), "event": event, **fields}
-        # a lone surrogate (from a prompt or a model's answer) is written as U+FFFD: an escaped one
-        # would read back as a surrogate and fail the activity page and every later report, since
-        # the log is append-only. Text the locale cannot encode is written as its \uXXXX escape.
-        line = _LONE_SURROGATE.sub("\ufffd", json.dumps(record, default=str, ensure_ascii=False))
-        with self._lock, self.audit_log.open("a", errors="backslashreplace") as fh:
-            fh.write(line + "\n")
+        with self._lock:
+            append_audit(self.audit_log, event, **fields)
 
     def read_audit(self) -> list[dict[str, Any]]:
         if not self.audit_log.exists():

@@ -2680,3 +2680,168 @@ def test_every_link_predicate_is_the_link_test():
     assert len(exempt) == 1, exempt
     assert len(calls) == 4, calls
     assert bad == [], bad
+
+
+# --------------------------------------------------------------------------------------
+# a database that cannot run the scope check is not a defect of the spec (row 57)
+# --------------------------------------------------------------------------------------
+
+
+class _Unavailable:
+    """A connection (``.conn``) on which the database cannot run the check: ``conn`` with a
+    lock_timeout while another session holds a lock on a staging table the mapping reads, or a
+    connection of its own whose server process was terminated (a lost connection)."""
+
+    def __init__(self, conn, schemas, how: str):
+        from conftest import DB_URL
+
+        from omop_agent.db import connect
+
+        self.how = how
+        self.other = connect(DB_URL)  # type: ignore[arg-type]
+        if how == "lock":
+            self.conn = conn
+            execute(conn, "SET lock_timeout = 200")
+            conn.commit()
+            execute(self.other, f"LOCK TABLE {schemas.src}.individuals IN ACCESS EXCLUSIVE MODE")
+        else:
+            self.conn = connect(DB_URL)  # type: ignore[arg-type]
+            execute(self.other, "SELECT pg_terminate_backend(%s)", [self.conn.info.backend_pid])
+            self.other.commit()
+        self.error = psycopg.errors.LockNotAvailable if how == "lock" else psycopg.OperationalError
+
+    def close(self) -> None:
+        self.other.rollback()
+        self.other.close()
+        if self.how == "lock":
+            self.conn.rollback()
+            execute(self.conn, "RESET lock_timeout")
+            self.conn.commit()
+        else:
+            self.conn.close()
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("how", ["lock", "terminated"])
+def test_a_database_that_cannot_run_the_scope_check_raises_its_error_not_a_spec_error(staged, how):
+    """A lock wait that timed out or a lost connection says nothing about the mapping's SQL: the
+    check raises the database's error (which the stage reports as failed, and the design gate as
+    "the database could not be used"), never SQLScopeError, which is a spec issue for the repair
+    agent; and so does the identifier check, for the same reason."""
+    from omop_agent.pii_reads import key_scope, mapping_scope, source_reads
+
+    conn, schemas, cfg = staged
+    spec = load_ref()
+    tm = spec.mapping_for("person")
+    down = _Unavailable(conn, schemas, how)
+    try:
+        with pytest.raises(down.error):
+            mapping_scope(down.conn, schemas, tm, cfg)
+        with pytest.raises(down.error):
+            key_scope(down.conn, schemas, spec.person_key, cfg)
+        with pytest.raises(down.error):
+            source_reads(down.conn, schemas, tm, ["i.sex"], cfg)
+    finally:
+        down.close()
+
+
+@pytest.mark.postgres
+def test_sql_that_does_not_compile_is_still_a_spec_error(staged):
+    """The other side of the line: SQL the database cannot read (an unknown column, a syntax error,
+    a value no type accepts) stays a spec issue, which the repair agent may fix."""
+    from omop_agent.pii_reads import IdentifierCheckError, SQLScopeError, mapping_scope, source_reads
+
+    conn, schemas, cfg = staged
+    for expression in ("i.no_such_column", "i.sex +* 1", "'2020-13-45'::date::text", "chr(0) || 'x' || E'\\x00'"):
+        tm = set_field(load_ref(), "person", "person_source_value", kind="expression",
+                       expression=expression).mapping_for("person")
+        with pytest.raises(SQLScopeError) as e:
+            mapping_scope(conn, schemas, tm, cfg)
+        assert not e.value.refused, expression
+        with pytest.raises(IdentifierCheckError):
+            source_reads(conn, schemas, tm, [expression], cfg)
+
+
+@pytest.mark.postgres
+def test_the_validator_does_not_make_an_unavailable_database_a_spec_issue(staged):
+    from omop_agent.design.validate import _scope_db
+
+    conn, schemas, cfg = staged
+    spec = load_ref()
+    down = _Unavailable(conn, schemas, "terminated")
+    try:
+        with pytest.raises(psycopg.OperationalError):
+            _scope_db(spec.table_mappings, [spec.person_key], down.conn, schemas, cfg)
+    finally:
+        down.close()
+
+
+@pytest.mark.postgres
+def test_the_build_stops_before_emptying_anything_when_the_scope_check_cannot_run(staged):
+    """The build checks every mapping's scope right before it runs: a lock wait there stops the
+    build with the database's error, before any CDM table is emptied, instead of refusing the steps
+    as spec errors and building without them."""
+    from omop_agent.etl.runner import run_etl
+
+    conn, schemas, cfg = staged
+    execute(conn, f"INSERT INTO {schemas.cdm}.person (person_id, gender_concept_id, year_of_birth, "
+                  "race_concept_id, ethnicity_concept_id) VALUES (999999, 0, 1970, 0, 0)")
+    conn.commit()
+    down = _Unavailable(conn, schemas, "lock")
+    try:
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            run_etl(down.conn, schemas, load_ref(), cfg)
+    finally:
+        down.close()
+    assert row_count(conn, schemas.cdm, "person") == 1  # nothing was emptied
+
+
+@pytest.mark.postgres
+def test_the_repair_agent_is_never_told_an_unavailable_database_is_its_sql(staged):
+    """In the repair agent's tools the scope and identifier checks raise ToolStopped, which the
+    tool loop re-raises (the run stops) instead of sending it to the model as a result."""
+    from omop_agent.llm.base import ToolStopped
+    from omop_agent.quality.repair import RepairState, identifier_issue, scope_issue
+
+    conn, schemas, cfg = staged
+    spec = load_ref()
+    down = _Unavailable(conn, schemas, "terminated")
+    state = RepairState(spec=spec, conn=down.conn, schemas=schemas, cfg=cfg, link_columns={})
+    try:
+        for check in (scope_issue, identifier_issue):
+            with pytest.raises(ToolStopped) as e:
+                check(state, spec.mapping_for("person"))
+            assert "could not run the check" in str(e.value) and "terminat" not in str(e.value).lower()
+    finally:
+        down.close()
+
+
+@pytest.mark.postgres
+def test_the_mapper_does_not_skip_a_field_because_the_database_was_unavailable(staged):
+    """The mapper reads a field's codes only if the database says its SQL reads no identifier; a
+    check that could not run stops the stage instead of quietly leaving the field unmapped."""
+    from omop_agent.vocab.mapper import _db_reads_pii
+
+    conn, schemas, cfg = staged
+    tm = load_ref().mapping_for("person")
+    down = _Unavailable(conn, schemas, "terminated")
+    try:
+        with pytest.raises(psycopg.OperationalError):
+            _db_reads_pii(down.conn, schemas, tm, "i.sex", None, cfg.privacy, cfg)
+    finally:
+        down.close()
+
+
+def test_a_client_side_error_without_an_sqlstate_is_not_blamed_on_the_sql(monkeypatch):
+    """Only the database's own refusal of the SQL (an SQLSTATE in the SQL classes) is a spec issue:
+    an error psycopg raises with no SQLSTATE says nothing the SQL can be fixed for, and is raised."""
+    import psycopg
+
+    from omop_agent import pii_reads
+
+    def fails(conn, name, select):
+        raise psycopg.DataError("an error of the client library")
+
+    monkeypatch.setattr(pii_reads, "_create_view", fails)
+    with pytest.raises(psycopg.DataError):
+        pii_reads._view_of(None, "v", "SELECT 1")

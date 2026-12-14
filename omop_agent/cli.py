@@ -32,6 +32,7 @@ def _exclusive(p):
     import psycopg
 
     from .etl.runner import server_error
+    from .llm import LLMCredentialsRefused, ToolStopped
     from .pipeline import PipelineStopped
     from .runlock import RunInProgress, run_lock
 
@@ -51,6 +52,10 @@ def _exclusive(p):
             raise typer.Exit(2)
         except psycopg.errors.LockNotAvailable as e:  # a lock_timeout of the role or the server (design/validate.py)
             console.print(f"[red]{escape(server_error(e))}[/]", highlight=False)
+            p.close()
+            raise typer.Exit(1)
+        except (LLMCredentialsRefused, ToolStopped) as e:  # the stage is normally marked failed and audited already
+            console.print(f"[red]{escape(str(e))}[/]", highlight=False)
             p.close()
             raise typer.Exit(1)
 
@@ -384,15 +389,20 @@ def mapping_memory(config: Path = ConfigOpt) -> None:
         if memory is None:
             console.print("No mapping memory: set mapping.memory_path in the project config.")
             raise typer.Exit(1)
+        failed = False
         if p.ws.decisions_json.exists():
             n = p.remember_mappings(import_review(p.ws))
             if n is not None:
                 console.print(f"recorded {n} reviewed mappings of this project")
+            failed = n is None  # the pipeline's log above says why
         st = memory.stats()
-        if memory.warning:
-            console.print(f"[yellow]{memory.warning}[/]")
+        for text in (memory.warning, memory.notice):
+            if text:
+                console.print(f"[yellow]{escape(text)}[/]", highlight=False)
         console.print(f"{memory.path}: {st['mappings']} mappings to {st['concepts']} concepts "
                       f"from {st['projects']} project(s)")
+        if failed:
+            raise typer.Exit(1)
     finally:
         p.close()
 

@@ -505,6 +505,65 @@ An edit whose value is slow to evaluate on large tables can be refused for that 
 to a person. A repair tool that raises tells the model the error's type only (`repair_tool_failed`
 in the audit log). Nothing under `work/` changes. Not run: an upgrade of an existing install; checked with the test suite.
 
+**A project's mapping-memory entries stop being shared as soon as its privacy settings change.**
+Each entry now records a fingerprint of the settings that decide whether the project's descriptions
+may go into other projects' prompts: the `privacy` settings `min_cell_count`, `send_values_to_llm`,
+`max_values_per_column`, `pii_columns`, `not_pii_columns` and `pii_name_patterns`, and `llm.provider`,
+`llm.on_premises` and `llm.model`. Whenever any command loads the project's config (every `omop-agent` command that
+takes `-c`, a run started from the web app, and the web app's pages) and the fingerprint differs,
+that project's entries are withheld from other projects' prompts until it records again (its
+mapping stage, `apply-mappings` or `mapping-memory`); their concepts are still offered. Before, a
+change took effect only at the project's next record. The first command after the upgrade adds a
+column to the memory file; entries written before it carry no fingerprint, so their descriptions
+are withheld until their project records again. The project's workspace now keeps where it last
+recorded (`work/mapping_memory.json`: the memory path and the project's key), and
+the entries written there are withheld when that location changes. Each withhold at a config load is printed on
+stderr as a `WARNING:` line and recorded in the project's `audit.jsonl` (`mapping_memory_withheld`),
+and a config load waits at most two seconds for another process's write to the memory. If a warning
+says the mapping memory could not be updated, run `omop-agent mapping-memory` once it can be
+written; that command now exits 1 when its record fails. If a warning says the workspace's
+`mapping_memory.json` could not be read, check that file, then remove it: records write nothing
+while it stands, and the next record writes it again. A recording that fails now withholds the project's earlier entries
+first, and its log line and the audit event (`mapping_memory_failed`, `withheld`) say whether that
+held, there and at an earlier `mapping.memory_path`. Each recording that succeeds now also names,
+in `audit.jsonl`, the memory file it wrote (its resolved path, device and inode) and the project's
+key, and every later recording first withholds the project's entries in each file so named that it
+finds again, wherever a path to it still leads (`mapping_memory_withhold_failed` when one cannot be
+withheld). A recording made before this release names no file, so for a project that recorded
+before the upgrade a failed recording says its entries may still be offered (`withheld: false`)
+from then on, whatever later recordings do; its entries are withheld wherever the recorded path
+still leads. A memory file that is an empty database is read as empty and reported; an SQLite file without
+the memory's table but with other tables (`mapping.memory_path` naming the wrong file) is an error.
+
+**A model server that refuses the credentials stops the run.** On an HTTP 401 or 403 the run stops
+at that request with an error that names where the key was read from (`llm.api_key_env` and the
+variable, or the credentials written in `llm.base_url`), never the key, or says that no key was sent
+when none of those variables is set; later requests of the run are not sent. Before, each mapping
+batch was sent and refused in turn and the terms were left unmapped, and the source annotation fell
+back to its heuristics without a word. The annotation still uses its heuristics when no model is
+configured or recorded, and now logs a warning when it does. A 401 or 403 on the
+model list (`GET /models`, asked before a resumed design) stops the run the same way. The error,
+like every other error from the model server, shows the status line and at most the server's own
+short error message or code (without one, only that its body is withheld, and its size), never the rest of
+the answer or its headers, with the credentials masked in the forms a server is known to echo them. A 403 whose
+reason is not about the key (a model the key may not use, a policy) no longer says to check the
+key. On the command line the error is one line and the command exits 1; a refusal during the repair
+loop marks the quality stage failed. `omop-agent llm-check` shows the refusal as a failed check. A missing or unreadable `llm.ca_file` now fails with the setting's name
+and what is wrong with the path.
+
+**A database that cannot run the scope check stops the stage instead of refusing the spec.** A lost
+connection, a lock wait or statement timeout or one of the server's limits while the database checks
+what a mapping's SQL reads used to be reported as "the database cannot read its SQL", a spec error
+the repair agent was asked to fix. The build now stops with the database's error before it empties
+any table, the design check reports that the database could not be used, the mapping stage stops,
+and the repair agent's run stops without being told (on the command line: one line, exit 1, and the
+quality stage marked failed); the edits made before the stop in that iteration are not kept, and
+`repairs.json` records them as reverted. SQL that does not compile is still a spec
+error. The vocabulary re-measure after a build records the mappings it left out (by table and why)
+in `vocab_evaluation.json` and the audit log, and a re-measure the database could not run keeps the
+last measure saved with one note saying so. Not run: an upgrade of an existing install; checked with the
+test suite.
+
 **A suggested concept approved in the web app stays approved in a vocabulary whose fields expect
 different domains.** In such a vocabulary no concept is approved automatically. Before, a suggestion
 a reviewer approved in the web app was also turned back to UNCHECKED the next time the mappings were
@@ -688,8 +747,8 @@ project's prompts only if the project that recorded it lets its values reach a m
 (`privacy.send_values_to_llm`, and a `provider` other than `none`) under a privacy review that was
 approved for what it sends now (or is not needed), and the term was seen at least as often as the
 receiving project's `privacy.min_cell_count`. The setting is the one in force when the project last
-recorded: after turning `send_values_to_llm` off, run `omop-agent mapping-memory` for the project
-to withdraw its descriptions at once. Descriptions already sent in other projects' prompts stay in
+recorded; a later change to the project's privacy settings withholds its descriptions the next time
+any command loads its config (see the entry above). Descriptions already sent in other projects' prompts stay in
 those projects' `work/llm_calls/`. Entries written by an earlier version carry neither setting, so
 their descriptions stay out of prompts until their project records its mappings again
 (`omop-agent mapping-memory`, or its next mapping stage); their concepts are still offered.

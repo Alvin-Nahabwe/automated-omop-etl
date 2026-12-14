@@ -7,7 +7,9 @@ rolled back), and the view's dependencies (``pg_depend``) list each column it re
 was written. A read of a whole row (``to_jsonb(i)``, ``i::text``) is recorded there only for some
 queries, so whole-row references are taken from the stored query itself, and a canary checks on
 every call that they still can be. Whatever cannot be decided raises :class:`IdentifierCheckError`,
-and every caller refuses what it was checking.
+and every caller refuses what it was checking. A database that cannot run a check at all (a lost
+connection, a lock wait or statement timeout, the server's limits) raises its own error instead:
+that is not a fact about the SQL, and the caller's stage fails as for any other database error.
 """
 
 from __future__ import annotations
@@ -39,6 +41,40 @@ VOLATILE_ALLOWED = ("random", "random_normal", "gen_random_uuid", "clock_timesta
 
 class IdentifierCheckError(Exception):
     """The columns a mapping reads could not be determined."""
+
+
+# SQLSTATE classes of the errors the database raises about the SQL it is given: it does not compile
+# (42: syntax, unknown names, permissions on what it names; 22: a value no type accepts; 0A: a
+# feature PostgreSQL does not have; 3F: an unknown schema; 21 and 54: too many values or columns).
+# Any other error while a check runs (a lost connection, a lock wait or statement timeout, the
+# server's limits, a deadlock, a shutdown) says nothing about the SQL, and is raised as it is: the
+# caller's stage fails as it does for other database errors, and the SQL is not called a defect.
+_SQL_CLASSES = ("0A", "21", "22", "3F", "42", "54")
+
+
+class _Unreadable(Exception):
+    """The database refused to read the SQL itself (``error``, one of :data:`_SQL_CLASSES`)."""
+
+    def __init__(self, error: psycopg.Error) -> None:
+        super().__init__(short_error(error))
+        self.error = error
+
+
+def _about_the_sql(e: psycopg.Error) -> bool:
+    # an error without an SQLSTATE comes from the client library (a lost or closed connection, ...),
+    # not from the database reading the SQL (a NUL character in a prepared statement is a 42601)
+    return bool(e.sqlstate) and e.sqlstate[:2] in _SQL_CLASSES
+
+
+def _view_of(conn: psycopg.Connection, name: str, select: str) -> int:
+    """:func:`_create_view`, raising :class:`_Unreadable` when the SQL itself is refused and the
+    database's error when the database could not do the work."""
+    try:
+        return _create_view(conn, name, select)
+    except psycopg.Error as e:
+        if _about_the_sql(e):
+            raise _Unreadable(e) from e
+        raise
 
 
 def _create_view(conn: psycopg.Connection, name: str, select: str) -> int:
@@ -304,7 +340,7 @@ def source_reads(
             apply_session(conn, cfg)  # the SQL is read as the build reads it
             _check_canary(conn, tag)
             _calls_canary(conn, tag)
-            view = _create_view(conn, f"omop_agent_reads_{tag}", select)
+            view = _view_of(conn, f"omop_agent_reads_{tag}", select)
             _refuse_what_cannot_be_followed(conn, schemas, view)
             with conn.cursor(row_factory=tuple_row) as cur:
                 cur.execute(
@@ -334,8 +370,8 @@ def source_reads(
                         raise IdentifierCheckError("it reads a whole row of a table outside the source, ETL and "
                                                    "vocabulary schemas")
                     reads |= {(n, t.lower(), col.lower()) for _, n, _, t, col in found if col}
-    except psycopg.Error as e:
-        raise IdentifierCheckError(short_error(e)) from e
+    except _Unreadable as e:  # any other database error is raised as it is (_SQL_CLASSES)
+        raise IdentifierCheckError(str(e)) from e.error
     return reads
 
 
@@ -397,8 +433,8 @@ SQL_UNREADABLE = "the database cannot read its SQL"
 
 class SQLScopeError(Exception):
     """The SQL of a mapping or key uses something outside its project (``refused``), or the
-    database could not read it (it does not compile, or the check could not run): either way it is
-    not planned or run. ``str()`` is the reason, with :data:`SCOPE_REFUSED` or :data:`SQL_UNREADABLE`
+    database could not read it (it does not compile): either way it is not planned or run. A
+    database that could not run the check raises its own error, not this one. ``str()`` is the reason, with :data:`SCOPE_REFUSED` or :data:`SQL_UNREADABLE`
     in front."""
 
     def __init__(self, detail: str, refused: bool = True) -> None:
@@ -440,9 +476,11 @@ def _check_scope(conn: psycopg.Connection, schemas: Schemas, sql: str, cfg: Proj
             apply_session(conn, cfg)  # the SQL is read as the build reads it
             tag = uuid.uuid4().hex[:12]
             _calls_canary(conn, tag)
-            view = _create_view(conn, f"omop_agent_scope_{tag}", schemas.render(sql))
+            view = _view_of(conn, f"omop_agent_scope_{tag}", schemas.render(sql))
             _refuse_what_cannot_be_followed(conn, schemas, view)
     except IdentifierCheckError as e:
         raise SQLScopeError(str(e)) from e
-    except psycopg.Error as e:  # read by the parser only: its errors quote the SQL, not the data
-        raise SQLScopeError(short_error(e), refused=False) from e
+    except _Unreadable as e:  # read by the parser only: its errors quote the SQL, not the data
+        raise SQLScopeError(str(e), refused=False) from e.error
+    # any other database error is raised as it is: the database could not run the check, which says
+    # nothing about the SQL (_SQL_CLASSES)
