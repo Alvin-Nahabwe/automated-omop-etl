@@ -611,18 +611,24 @@ def serve(
     except ImportError as e:
         console.print(f"[red]The web app needs extra packages ({e.name}): pip install 'omop-agent[web]'[/]")
         raise typer.Exit(1)
-    from .web.security import SecretKeyError
-    from .web.users import UserStore
+    from .web.security import SecretKeyError, warnings_to_stderr
+    from .web.users import UserError, UserStore
 
+    warnings_to_stderr()
     try:
         web = create_app(
             projects, data_dir, secure_cookies=secure_cookies, session_hours=session_hours,
             secret_key=os.environ.get("OMOP_AGENT_WEB_SECRET"),
         )
-    except SecretKeyError as e:
+    except (SecretKeyError, UserError) as e:
         console.print(f"[red]{escape(str(e))}[/]", highlight=False, soft_wrap=True)
         raise typer.Exit(1)
-    if not UserStore(data_dir).list():
+    try:
+        no_accounts = not UserStore(data_dir).list()
+    except UserError as e:
+        console.print(f"[red]{escape(str(e))}[/]", highlight=False, soft_wrap=True)
+        raise typer.Exit(1)
+    if no_accounts:
         console.print(f"[yellow]No accounts yet. Create one: omop-agent users add NAME --role operator --data-dir {data_dir}[/]")
     console.print(f"Serving projects from {projects.resolve()} on http://{host}:{port}")
     uvicorn.run(
@@ -644,8 +650,10 @@ def _password(password_stdin: bool) -> str:
 
 
 def _users(data_dir: Path):
+    from .web.security import warnings_to_stderr
     from .web.users import UserStore
 
+    warnings_to_stderr()
     return UserStore(data_dir)
 
 
@@ -676,8 +684,15 @@ def users_add(
 @users_app.command("list")
 def users_list(data_dir: Path = DataDirOpt) -> None:
     """List the accounts."""
+    from .web.users import UserError
+
     table = Table("name", "full name", "role", "active", "created")
-    for u in _users(data_dir).list():
+    try:
+        accounts = _users(data_dir).list()
+    except UserError as e:
+        console.print(f"[red]{escape(str(e))}[/]", highlight=False, soft_wrap=True)
+        raise typer.Exit(1)
+    for u in accounts:
         table.add_row(u.name, u.full_name, u.role, "yes" if u.active else "no", u.created_at)
     console.print(table)
 

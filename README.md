@@ -388,6 +388,33 @@ measures the build on synthetic sources of a million people and a full Athena vo
 
 ## Upgrading
 
+**The web app narrows the modes of its data files at start, and refuses a weak session key.** At
+start the app checks `data/secret_key`, `data/users.json` and `data/access.jsonl` (`omop-agent
+users` checks `users.json`): a file that gives any group or other account permission is narrowed to
+0600 and a warning names the file (its path, never its contents). A link is checked but not changed:
+if its target is accessible to others the warning says so and what to run. If the mode cannot be narrowed (the file belongs to another account, as after a restore
+made as root, or the filesystem ignores modes), the warning says so, names the owner and the running
+user, and gives the command to run (`chown UID PATH && chmod 600 PATH` for a file of another
+account: a bare `chmod` as root would leave the app unable to read it), and the app starts anyway.
+The warnings are written to stderr with a `WARNING:` prefix. A `users.json` that is a link to
+nothing (an unmounted volume), a link loop, not a regular file or unreadable stops `serve` and
+the `omop-agent users` commands that change accounts (and `users list`) with a one-line error naming it, instead of reading as no accounts; a link to a
+real file is refused by `serve` and those commands too (every sign-out writes the file, and the app
+will not replace a link; `users list` reads through it), so
+keep the accounts file in the data directory itself. The target of a linked data file
+is never narrowed: its warning says what to run. The sign-in log `access.jsonl` gains the events
+`login_busy` (a refusal that is not a lockout) and `login_error` (a sign-in that failed with an
+error; the error type only) and `logout_partial` (a sign-out whose other sessions could not be ended). A sign-in outcome no longer depends on the log being writable, except
+that a correct password is refused (503) when its record cannot be written, so no session exists
+without one; every record that cannot be written is reported on stderr. A session key, from `OMOP_AGENT_WEB_SECRET` or
+`data/secret_key`, with fewer than 8 different characters (such as one letter repeated) now stops the
+app at start with a message that does not print the key. A key the app generated is never refused.
+To go on: delete `data/secret_key` and a new key is generated at the next start, or set a new
+`OMOP_AGENT_WEB_SECRET` (for example `openssl rand -hex 32`); either signs everyone out. The file is
+never replaced by the app. Concurrent sign-in attempts are now counted as they start, so a burst of
+wrong passwords cannot get more checks than the limit allows (docs/deferred.md rows 57 and 62). Not
+run: an upgrade of an existing install; checked with the test suite.
+
 **A suggested concept approved in the web app stays approved in a vocabulary whose fields expect
 different domains.** In such a vocabulary no concept is approved automatically. Before, a suggestion
 a reviewer approved in the web app was also turned back to UNCHECKED the next time the mappings were
@@ -420,15 +447,16 @@ and an operator on the offline demo.
 
 **The web app stops on a session key it cannot use.** `omop-agent serve` stops with an error that
 names the key file (`secret_key` in the data directory; `/srv/data/secret_key` in the bundle) when
-the file holds fewer than 32 characters (spaces and line ends around them aside), holds a character
-other than printable ASCII, is not a regular file (a directory, or a link to nothing), or cannot be
-read. The file is left as it is. A key the app generated is 64 printable characters, so this
+the file holds fewer than 32 characters (spaces and line ends around them aside) or fewer than 8
+different ones, holds a character other than printable ASCII, is not a regular file (a directory,
+or a link to nothing), or cannot be read. The file is left as it is. A key the app generated is 64 printable characters, so this
 concerns only a file that was edited, cut short or damaged. In the bundle the `app` container then
 keeps restarting, and its log says why (`docker compose logs app`). To go on, delete the file, and a
 new key is generated at the next start (this signs everyone out), or write a key into it that only
 the app's account can read, for example, as that account in the data directory,
 `(umask 077; openssl rand -hex 32 > secret_key)`. `OMOP_AGENT_WEB_SECRET`, when set, is still used
-instead of the file, and now has to hold at least 32 characters besides spaces.
+instead of the file, and now has to hold at least 32 characters besides spaces, at least 8 of them
+different.
 
 **A person or visit key may be written only from columns, text literals, `||`, COALESCE and casts to
 text.** This covers the spec's `person_key` and `visit_key` and every mapping field of kind

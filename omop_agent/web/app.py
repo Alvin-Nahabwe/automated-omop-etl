@@ -14,6 +14,7 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+import logging
 import os
 import time
 from contextlib import contextmanager
@@ -65,6 +66,8 @@ from .security import (
     device_cookie,
     device_id,
     load_secret_key,
+    narrow_file_mode,
+    narrow_open_file,
     safe_next,
 )
 from .users import ROLES, USERNAME, User, UserStore
@@ -215,6 +218,9 @@ def create_app(
 
     app = FastAPI(title="omop-agent", docs_url=None, redoc_url=None, openapi_url=None)
     signing_key = load_secret_key(data_dir, secret_key)
+    users.check_path(for_write=True)  # a link to nothing, or one the app will not write through (every sign-out writes)
+    for name in ("access.jsonl", "users.json"):  # users.json is also checked at each read, by UserStore
+        narrow_file_mode(data_dir / name)
     app.add_middleware(
         SessionMiddleware,
         secret_key=signing_key,
@@ -239,14 +245,34 @@ def create_app(
     app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
 
     # ---- helpers -----------------------------------------------------------------------
-    def access_log(event: str, **fields: Any) -> None:
-        record = {"ts": utcnow().isoformat(), "event": event, **fields}
-        fd = os.open(data_dir / "access.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        with os.fdopen(fd, "a") as fh:
-            fh.write(json.dumps(record) + "\n")
+    def access_log(event: str, **fields: Any) -> bool:
+        """Append an audit record. Never raises: a record that cannot be written is reported loudly
+        on stderr (event, user, address, error type) and False is returned, so a caller that must not
+        go on without its record (a successful sign-in) can refuse."""
+        path = data_dir / "access.jsonl"
+        try:
+            record = {"ts": utcnow().isoformat(), "event": event, **fields}
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "a") as fh:
+                if os.path.islink(path):
+                    narrow_file_mode(path)  # a link's target is not changed; say what to run
+                else:
+                    narrow_open_file(fh.fileno(), path)  # a rotation or restore may have widened it
+                fh.write(json.dumps(record) + "\n")
+            return True
+        except Exception as e:  # noqa: BLE001 - reported below, and the caller decides what follows
+            logging.getLogger(__name__).error(
+                "audit record not written to %s: event=%s user=%s ip=%s error=%s%s", path, event,
+                fields.get("user", "-"), fields.get("ip", "-"), type(e).__name__,
+                f" ({e.strerror})" if getattr(e, "strerror", None) else "",
+                exc_info=not isinstance(e, OSError),  # an OSError is described by its strerror; a bug needs its traceback
+            )
+            return False
 
     def current_user(request: Request) -> User | None:
-        s = request.session
+        return session_user(request.session)
+
+    def session_user(s: Any) -> User | None:
         name = s.get("user")
         if not name:
             return None
@@ -374,28 +400,48 @@ def create_app(
         name = typed if USERNAME.match(typed) else ""  # anything else is never logged or echoed
         password = form.get("password", "")
         ip = request.client.host if request.client else "?"
-        device = device_id(signing_key, request.cookies.get(DEVICE_COOKIE), users.get(name)) if name else None
+        who = name or "(not a user name)"
+        try:
+            device = device_id(signing_key, request.cookies.get(DEVICE_COOKIE), users.get(name)) if name else None
+        except BaseException as e:  # a broken accounts file: nothing has begun, so nothing to release
+            access_log("login_error", user=who, ip=ip, error=type(e).__name__)
+            raise
         keys = throttle.keys(name or "?", ip, device)
         nxt = safe_next(form.get("next"))
-        if throttle.blocked(*keys):
-            access_log("login_blocked", user=name or "(not a user name)", ip=ip)
+        verdict = throttle.attempt(*keys)
+        if verdict != "ok":
+            busy = verdict == "busy"  # no lockout: only sign-ins still being checked fill the limit
+            access_log("login_busy" if busy else "login_blocked", user=who, ip=ip)
             return render(
                 request, "login.html.j2", status_code=429, next=nxt, username=name,
-                error="Too many failed sign-ins. Wait 15 minutes and try again.",
+                error=(
+                    "Too many sign-ins are being checked at once. Try again in a moment." if busy
+                    else "Too many failed sign-ins. Wait 15 minutes and try again."
+                ),
             )
-        user = users.authenticate(name or "-", password[:PASSWORD_MAX])
+        try:
+            user = users.authenticate(name or "-", password[:PASSWORD_MAX])
+        except BaseException as e:
+            throttle.release(*keys)  # an attempt that raised is neither a failure nor a success
+            access_log("login_error", user=who, ip=ip, error=type(e).__name__)
+            raise
         if user is None or len(password) > PASSWORD_MAX:
             throttle.failure(*keys)
-            access_log("login_failed", user=name or "(not a user name)", ip=ip)
+            access_log("login_failed", user=who, ip=ip)
             return render(
                 request, "login.html.j2", status_code=401, next=nxt, username=name,
                 error="Wrong user name or password.",
             )
         throttle.success(*keys)
+        if not access_log("login", user=user.name, ip=ip):
+            # No session without its audit record.
+            return render(
+                request, "login.html.j2", status_code=503, next=nxt, username=name,
+                error="Sign-in is unavailable: the audit log cannot be written. Ask the administrator.",
+            )
         request.session.clear()
         request.session.update({"user": user.name, "epoch": user.epoch, "iat": time.time()})
         csrf_token(request.session)
-        access_log("login", user=user.name, ip=ip)
         response = redirect(nxt)
         response.set_cookie(
             DEVICE_COOKIE, device_cookie(signing_key, user), max_age=DEVICE_MAX_AGE_S, path="/login",
@@ -409,11 +455,29 @@ def create_app(
         return await run_in_threadpool(_logout, request)
 
     def _logout(request: Request):
-        user = current_user(request)
+        # This browser is signed out first, whatever the account store does; the store is read
+        # (for the audit record and to end the account's other sessions) only afterwards.
+        before = dict(request.session)
+        ip = request.client.host if request.client else "?"
         request.session.clear()
-        if user:
-            users.sign_out_everywhere(user.name)  # a copied session cookie stops working too
-            access_log("logout", user=user.name, ip=request.client.host if request.client else "?")
+        name = before.get("user")
+        if name:
+            try:
+                user = session_user(before)
+                if user:
+                    users.sign_out_everywhere(user.name)  # a copied session cookie stops working too
+                    access_log("logout", user=user.name, ip=ip)
+            except Exception as e:  # noqa: BLE001 - reported, and shown to the user below
+                logging.getLogger(__name__).error(
+                    "sign-out of %s from %s: the account's other sessions were not ended: %s", name, ip,
+                    type(e).__name__,
+                )
+                flash(
+                    request, "error",
+                    "You are signed out in this browser, but your other sessions could not be ended. "
+                    "Tell the administrator.",
+                )
+                access_log("logout_partial", user=name, ip=ip, error=type(e).__name__)
         return redirect("/login")
 
     # ---- projects ----------------------------------------------------------------------

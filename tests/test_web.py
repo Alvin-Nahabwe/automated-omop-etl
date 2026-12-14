@@ -89,7 +89,7 @@ def site(tmp_path):
     users.add("olive", PASSWORDS["olive"], "operator", "Olive O.")
     users.add("rita", PASSWORDS["rita"], "reviewer")
     users.add("vera", PASSWORDS["vera"], "viewer")
-    app = create_app(projects, data, secret_key="x" * 40)
+    app = create_app(projects, data, secret_key="Zq7" + "abcdefghij" * 4)
     return TestClient(app), ws, users, data
 
 
@@ -544,7 +544,7 @@ def test_a_yaml_error_in_the_configuration_does_not_quote_its_lines(tmp_path):
     assert "pw-SECRET" not in str(exc.value) and "line 5" in str(exc.value), str(exc.value)
     assert exc.value.__cause__ is None and exc.value.__suppress_context__  # not printed in a traceback
     UserStore(tmp_path / "data").add("vera", PASSWORDS["vera"], "viewer")
-    client = TestClient(create_app(tmp_path / "projects", tmp_path / "data", secret_key="x" * 40))
+    client = TestClient(create_app(tmp_path / "projects", tmp_path / "data", secret_key="Zq7" + "abcdefghij" * 4))
     login(client, "vera")
     for path in ("/", "/p/demo"):
         r = client.get(path)
@@ -648,7 +648,7 @@ def test_review_cycle_with_recorded_approvals(tmp_path):
 
         users = UserStore(data)
         users.add("rita", PASSWORDS["rita"], "reviewer")
-        client = TestClient(create_app(projects, data, secret_key="y" * 40))
+        client = TestClient(create_app(projects, data, secret_key="Yw3" + "klmnopqrst" * 4))
         login(client, "rita")
         # a concept the domain check rejects (a Unit concept for a lab code) is FLAGGED with the concept
         # the term had, never the rejected id under that concept's labels; approving it is refused
@@ -869,10 +869,10 @@ def test_a_session_key_link_to_a_key_file_is_used(tmp_path):
     from omop_agent.web.security import load_secret_key
 
     (tmp_path / "mounted").mkdir()
-    (tmp_path / "mounted" / "key").write_text("m" * 40 + "\n")
+    (tmp_path / "mounted" / "key").write_text("Mq9" + "abcdefghij" * 4 + "\n")
     (tmp_path / "data").mkdir()
     (tmp_path / "data" / "secret_key").symlink_to(tmp_path / "mounted" / "key")
-    assert load_secret_key(tmp_path / "data") == "m" * 40
+    assert load_secret_key(tmp_path / "data") == "Mq9" + "abcdefghij" * 4
 
 
 def test_a_session_key_that_is_a_directory_or_a_pipe_is_refused_without_waiting(tmp_path):
@@ -929,8 +929,8 @@ def test_a_session_key_that_cannot_be_created_is_refused_with_why(tmp_path):
 def test_a_session_key_file_of_32_characters_is_used(tmp_path):
     from omop_agent.web.security import load_secret_key
 
-    (tmp_path / "secret_key").write_text(" " + "k" * 32 + "\n")
-    assert load_secret_key(tmp_path) == "k" * 32
+    (tmp_path / "secret_key").write_text(" " + "abcdefgh" * 4 + "\n")
+    assert load_secret_key(tmp_path) == "abcdefgh" * 4
 
 
 def test_a_missing_session_key_file_is_generated_private(tmp_path):
@@ -947,7 +947,7 @@ def test_the_session_key_from_the_environment_comes_before_the_file(tmp_path):
     from omop_agent.web.security import SecretKeyError, load_secret_key
 
     (tmp_path / "secret_key").write_text("short\n")
-    assert load_secret_key(tmp_path, "e" * 40) == "e" * 40
+    assert load_secret_key(tmp_path, "e" * 20 + "abcdefghij" * 2) == "e" * 20 + "abcdefghij" * 2
     with pytest.raises(SecretKeyError) as err:
         load_secret_key(tmp_path, "Zq7" + "e" * 20)
     assert "OMOP_AGENT_WEB_SECRET" in str(err.value) and "Zq7" not in str(err.value)

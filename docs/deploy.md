@@ -70,10 +70,11 @@ Edit `.env`:
   from a mirror (see "Updating").
 * `ATHENA_DOWNLOAD_URL`: the link Athena e-mails you, if you download the vocabulary here.
   Treat it like a password.
-* `OMOP_AGENT_WEB_SECRET`: optional. A key of at least 32 characters for signing sessions,
-  for example from `openssl rand -hex 32`. If it is empty, one is generated in `data/secret_key`
-  and kept across restarts. The app does not start on a key file it cannot use (fewer than 32
-  printable characters, or not a readable file); see Troubleshooting.
+* `OMOP_AGENT_WEB_SECRET`: optional. A key of at least 32 characters, with at least 8
+  different ones, for signing sessions, for example from `openssl rand -hex 32`. If it is empty,
+  one is generated in `data/secret_key` and kept across restarts. The app does not start on a key
+  file it cannot use (fewer than 32 printable characters, fewer than 8 different characters, or
+  not a readable file); see Troubleshooting.
 * `OMOP_AGENT_UID` and `OMOP_AGENT_GID`: the output of `id -u` and `id -g`. The app then writes
   files as you, and you can edit them.
 
@@ -267,7 +268,9 @@ tar czf omop-files-$(date +%F).tgz projects data .env
 ```
 
 `data/` holds the session key and the account password hashes. `.env` holds the database
-passwords and API keys. Store both like other secrets.
+passwords and API keys. Store both like other secrets. Files restored from a backup must be owned
+by the account the app runs as (`OMOP_AGENT_UID`) with mode 0600: the app narrows wider modes at
+start and warns, but cannot do so for a file owned by another account.
 
 ## Updating
 

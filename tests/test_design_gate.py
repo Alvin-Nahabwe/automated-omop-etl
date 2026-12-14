@@ -238,7 +238,7 @@ def _web(projects: Path, data: Path):
     users = UserStore(data)
     users.add("rita", "reviewer-password", "reviewer")
     users.add("vera", "viewer-password", "viewer")
-    return TestClient(create_app(projects, data, secret_key="x" * 40))
+    return TestClient(create_app(projects, data, secret_key="Zq7" + "abcdefghij" * 4))
 
 
 def _csrf(client, path: str = "/login") -> str:

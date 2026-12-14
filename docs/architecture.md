@@ -1119,8 +1119,20 @@ Decision (2026-12-10): the app does not start on a session key it cannot use (`l
 `data/secret_key` that is not a readable file of at least 32 printable ASCII characters. The file
 is never replaced, even when refused: a new key signs everyone out, and a key that was cut short or
 damaged is something the site's owner should see. A missing file is still generated, 0600.
-Whether to check the file's mode or how random a hand-written key is stays open
-(`docs/deferred.md`, row 62).
+Decision (2026-12-14, the owner's answer to `docs/deferred.md` row 62): a data-directory file
+(`secret_key`, `users.json`, `access.jsonl`) that gives group or other any permission is narrowed to
+0600 with a warning naming the path (`narrow_file_mode`, `web/security.py`), and the app starts
+even when the mode cannot be narrowed, the warning then saying what to run; a session key with fewer
+than 8 distinct characters is refused at start, from the file or `OMOP_AGENT_WEB_SECRET`, and never
+replaced. A `users.json` that is a link to nothing, a link loop or not a regular file stops the start
+(`UserStore.check_path`, `web/users.py`) and is never replaced; a link to a real file stops the start too
+(the app writes the file at every sign-out and will not write through a link), and a sign-out ends the
+browser's session even when the store cannot be read or written (the user is told on the sign-in
+page that the account's other sessions were not ended, and the audit log records `logout_partial`). The warning advises `chown` to the app's uid when the file belongs to another
+account, never a bare `chmod` (which would leave the app unable to read it), and a link's target is
+warned about, not changed. A sign-in's outcome does not depend on the audit log being writable
+(failed writes are reported on stderr), except a successful one, which is refused (503) without its
+record, so that no session exists without one (`_login`, `web/app.py`).
 
 Decision (2026-12-10, the owner's answer to `docs/deferred.md` rows 21 and 63): viewers are outside
 the circle that sees record values; they see what the shareable report shows. A run's free text can
