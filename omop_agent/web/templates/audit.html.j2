@@ -3,7 +3,9 @@
 {% block content %}
 <h1>Audit trail</h1>
 <p class="sub">The latest events from <code>audit.jsonl</code>, newest first: approvals, mapping edits, runs, model calls, repairs and errors. Sign-ins are logged on the server in <code>access.jsonl</code>.</p>
-{% if not events %}<div class="card"><p class="muted">No events yet.</p></div>{% else %}
+{% if unreadable %}<div class="callout bad">The activity log could not be read; no events are shown. Reviewers and operators can check <code>audit.jsonl</code> on the server.</div>
+{% elif skipped %}<div class="callout">{{ skipped }} line{{ 's' if skipped != 1 }} of the activity log could not be read and {{ 'are' if skipped != 1 else 'is' }} not shown.</div>{% endif %}
+{% if not events %}<div class="card"><p class="muted">No events {{ 'to show' if unreadable or skipped else 'yet' }}.</p></div>{% else %}
 <div class="card tw" role="region" tabindex="0" aria-label="Audit events, newest first"><table>
   <thead><tr><th>When</th><th>Event</th><th>By</th><th>Details</th></tr></thead>
   <tbody>{% for e in events %}

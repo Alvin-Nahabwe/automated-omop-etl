@@ -16,6 +16,7 @@ import hashlib
 import json
 import logging
 import os
+import stat
 import time
 from contextlib import contextmanager
 from datetime import datetime
@@ -46,13 +47,14 @@ from ..approvals import (
 from ..db import Schemas, connect
 from ..textclip import clip
 from ..design.render import build_rules, tables_filled
+from ..design.validate import SpecIssue
 from ..etl.compiler import key_sources
 from ..models import ConceptCandidate, DQReport, ETLSpec, MappingDecision, RepairAction
 from ..report.inspection import is_type_name, small_cell
 from ..runlock import RunInProgress, run_lock
 from ..vocab.mapper import model_failed_review
 from ..vocab.review import import_review, update_review_row
-from ..workspace import utcnow
+from ..workspace import utcnow, without_lone_surrogates
 from .jobs import KIND_LABELS, KINDS, JobBusy, JobStore
 from .projects import Project, get_project, list_projects, schema_conflicts_for
 from .security import (
@@ -664,7 +666,7 @@ def create_app(
         ws = proj.ws
         ctx: dict[str, Any] = {"project": proj, "gate": gate_state(ws, "design"), "spec": None, "spec_error": None,
                                "key_sources": {"person": [], "visit": []}, "rules": [],
-                               "tables": {"mapped": [], "derived": [], "moved": []}}
+                               "tables": {"mapped": [], "derived": [], "moved": []}, "file_problems": []}
         if ws.spec_yaml.exists():
             text = ws.spec_yaml.read_text()
             ctx["spec_text"] = text
@@ -689,15 +691,19 @@ def create_app(
                     )
                 )
         issues_path = ws.root / "design_issues.json"
-        ctx["issues"] = _json_list(issues_path)
-        ctx["repairs"] = _json_list(ws.repairs_json)
+        problems = ctx["file_problems"]
+        ctx["issues"] = _entries(_json_list(issues_path, problems), SpecIssue, issues_path.name, problems)
+        repairs = _json_list(ws.repairs_json, problems)
+        ctx["repairs"] = _entries(repairs, RepairAction, ws.repairs_json.name, problems)
         if not sees_run_text(user):
             ctx["issues"] = [  # a check's message can carry a database error (design/validate.py)
-                {**{k: i.get(k) for k in ISSUE_VIEWER_FIELDS}, "message": WITHHELD_NOTE} if isinstance(i, dict) else {}
-                for i in ctx["issues"]
+                {**{k: i.get(k) for k in ISSUE_VIEWER_FIELDS}, "message": WITHHELD_NOTE}
+                for i in ctx["issues"] if _is_valid(SpecIssue, i)  # nothing of a check edited by hand
             ]
             ctx["gate"] = gate_for_viewer(ctx["gate"])
-            ctx["repairs"] = repairs_for_viewer(ctx["repairs"])  # as the shareable report shows them
+            # from the whole list, as the shareable report decides on the whole file: an entry that
+            # is not an object is a row marked not applied, and makes every row show its status only
+            ctx["repairs"] = repairs_for_viewer(repairs)
         return render(request, "spec.html.j2", user=user, tab="spec", **ctx)
 
     @app.post("/p/{pid}/spec/approve")
@@ -968,25 +974,112 @@ def create_app(
     def audit(request: Request, pid: str):
         user = need(request)
         proj = configured(project_or_404(pid))
-        events = []
+        events, skipped, unreadable = [], [], False
         sees = sees_run_text(user)
-        for e in reversed(proj.ws.read_audit()[-400:]):
+        log_path = proj.ws.audit_log
+        try:
+            recorded = proj.ws.read_audit(skipped)
+        except OSError as e:  # the page still answers, saying the log could not be read
+            recorded = []
+            cause = _unreadable_cause(log_path, e)
+            if cause is not None:  # None: removed while being read, shown as a missing log is
+                logging.getLogger(__name__).warning("%s could not be read: %s", log_path, cause)
+                unreadable = True
+        for e in reversed(recorded[-400:]):
             details = {k: v for k, v in e.items() if k not in {"ts", "event", "by"} | AUDIT_HIDDEN
                        and (sees or (k in AUDIT_VIEWER_FIELDS and (k != "error_type" or is_type_name(v))))}
             text = json.dumps(details, ensure_ascii=False, default=str)
             events.append({"ts": e.get("ts"), "event": e.get("event"), "by": e.get("by"), "details": clip(text, 400)})
-        return render(request, "audit.html.j2", user=user, project=proj, events=events, tab="audit")
+        return render(request, "audit.html.j2", user=user, project=proj, events=events, tab="audit",
+                      skipped=len(skipped), unreadable=unreadable)
 
     return app
 
 
-def _json_list(path: Path) -> list:
-    """A JSON list from ``path``; empty when missing or unreadable (a page must still render)."""
+def _unreadable_cause(path: Path, error: OSError) -> str | None:
+    """Why reading ``path`` raised ``error``, for the server log: an error's type name, or "a link
+    to nothing"; None when the file is not there (never written, or removed while it was read),
+    which a page shows as missing. A FileNotFoundError on a path that is still there, or whose
+    presence cannot be checked, is a cause."""
+    if not isinstance(error, FileNotFoundError):
+        return type(error).__name__
     try:
-        data = json.loads(path.read_text())
-    except (FileNotFoundError, ValueError):
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return type(e).__name__
+    if stat.S_ISLNK(mode) and not os.path.exists(path):
+        return "a link to nothing"
+    return type(error).__name__
+
+
+def _read_work_file(path: Path, problems: list[str]) -> str | None:
+    """The text of ``path``, a file under ``work/``; None when it is missing, and also when it is
+    not a readable file or not UTF-8, which is then named in ``problems`` (a page must still
+    render; what is wrong is said, never the file's contents nor the error's text)."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        why = cause = "not valid UTF-8"
+    except OSError as e:
+        cause = _unreadable_cause(path, e)
+        if cause is None:
+            return None
+        why = "not a readable file"
+    logging.getLogger(__name__).warning("%s could not be read: %s", path, cause)
+    problems.append(f"{path.name} could not be read ({why}); it is not shown here.")
+    return None
+
+
+def _json_list(path: Path, problems: list[str]) -> list:
+    """A JSON list from ``path``; empty when it is missing, and also when it cannot be read (see
+    :func:`_read_work_file`), is not valid JSON or is not a list, which is then named in
+    ``problems``. Each item has any lone surrogate as U+FFFD; one nested too deeply for that is
+    None."""
+    text = _read_work_file(path, problems)
+    if text is None:
         return []
-    return data if isinstance(data, list) else []
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        why = "not valid JSON"
+    else:
+        if isinstance(data, list):
+            return [_readable(item) for item in data]
+        why = "not a list"
+    logging.getLogger(__name__).warning("%s could not be read: %s", path, why)
+    problems.append(f"{path.name} could not be read ({why}); it is not shown here.")
+    return []
+
+
+def _readable(item: Any) -> Any:
+    """``item`` with any lone surrogate as U+FFFD (it cannot be sent in a page), or None when it
+    is nested too deeply to go through."""
+    try:
+        return without_lone_surrogates(item)
+    except RecursionError:
+        return None
+
+
+def _is_valid(model: type, entry: Any) -> bool:
+    """Whether ``entry`` validates as ``model`` (a RepairAction or a SpecIssue)."""
+    try:
+        model.model_validate(entry)
+    except ValidationError:
+        return False
+    return True
+
+
+def _entries(entries: list, model: type, name: str, problems: list[str]) -> list[dict[str, Any]]:
+    """The ``entries`` of the file ``name`` that are objects (a list or a number has nothing to
+    show); how many are not valid ``model``s (a file edited by hand) is said in ``problems``,
+    never what they hold. Callers decide what of an invalid object a role sees."""
+    bad = sum(not _is_valid(model, entry) for entry in entries)
+    if bad:
+        problems.append(f"{bad} entr{'y' if bad == 1 else 'ies'} of {name} {'is' if bad == 1 else 'are'} not valid "
+                        "(edited by hand?).")
+    return [e for e in entries if isinstance(e, dict)]
 
 
 def _choices(d: MappingDecision, results: list[ConceptCandidate] | None) -> list[ConceptCandidate]:

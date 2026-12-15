@@ -487,6 +487,290 @@ def test_viewers_see_an_activitys_error_type_only_when_it_is_a_types_name(site):
     assert "SENT-TYPE-5" in client.get("/p/demo/audit").text
 
 
+def test_the_activity_log_skips_lines_it_cannot_read_and_says_so(site):
+    """A line of ``audit.jsonl`` that is not a JSON object (a line edited by hand, or cut short) is
+    left out of the activity page, which shows the rest and how many lines it left out; a log that
+    cannot be read at all is said so, and the page still answers."""
+    client, ws, *_ = site
+    ws.audit("approved", stage="design")
+    with ws.audit_log.open("a", encoding="utf-8") as f:
+        f.write('{"event": "cut short\n["a list"]\n')
+    ws.audit("run_finished", status="passed")
+    login(client, "vera")
+    r = client.get("/p/demo/audit")
+    assert r.status_code == 200
+    assert "approved" in r.text and "run finished" in r.text
+    assert "2 lines of the activity log could not be read" in r.text
+    ws.audit_log.unlink()
+    ws.audit_log.mkdir()
+    r = client.get("/p/demo/audit")
+    assert r.status_code == 200 and "The activity log could not be read" in r.text
+
+
+@pytest.mark.parametrize("name", ["vera", "rita"])
+def test_the_spec_page_says_when_a_file_of_edits_or_checks_cannot_be_read(site, name, caplog):
+    """``repairs.json`` or ``design_issues.json`` that is not valid JSON, not a list, or not a file
+    is named on the spec page with what is wrong (never its contents, nor the error's text), and
+    the page still answers."""
+    client, ws, *_ = site
+    login(client, name)
+    ws.repairs_json.unlink(missing_ok=True)
+    (ws.root / "design_issues.json").unlink(missing_ok=True)
+    page = client.get("/p/demo/spec")  # files not written yet: no notice
+    assert page.status_code == 200 and "could not be read" not in page.text
+    assert "could not be read" not in caplog.text
+    ws.repairs_json.write_text('[{"iteration": 1, "change": "SENT-CUT')
+    page = client.get("/p/demo/spec")
+    assert page.status_code == 200
+    assert "repairs.json could not be read (not valid JSON)" in page.text and "SENT-CUT" not in page.text
+    ws.repairs_json.write_text('{"not": "a list"}')
+    assert "repairs.json could not be read (not a list)" in client.get("/p/demo/spec").text
+    assert "repairs.json could not be read: not a list" in caplog.text
+    ws.repairs_json.unlink()
+    ws.repairs_json.mkdir()
+    issues = ws.root / "design_issues.json"
+    issues.unlink(missing_ok=True)
+    issues.mkdir()
+    page = client.get("/p/demo/spec")
+    assert page.status_code == 200
+    assert ">repairs.json could not be read (not a readable file); it is not shown here.</div>" in page.text
+    assert ">design_issues.json could not be read (not a readable file); it is not shown here.</div>" in page.text
+
+
+def _deny_reading(monkeypatch, name: str) -> None:
+    """Reading a file called ``name`` raises PermissionError (the tests run as root, so a mode
+    cannot make it fail)."""
+    import pathlib
+
+    for method in ("read_text", "read_bytes"):
+        real = getattr(pathlib.Path, method)
+
+        def deny(self, *a, _real=real, **k):
+            if self.name == name:
+                raise PermissionError(13, "Permission denied", str(self))
+            return _real(self, *a, **k)
+
+        monkeypatch.setattr(pathlib.Path, method, deny)
+
+
+@pytest.mark.parametrize("name", ["vera", "rita"])
+def test_the_activity_log_leaves_out_records_it_cannot_show_and_says_so(site, name, monkeypatch, caplog):
+    """A line of ``audit.jsonl`` that is a JSON object but not an event the page can show (a time
+    or an event that is missing or not text, a record nested too deeply to read) or that is not UTF-8 is left
+    out and counted, like a line that is not JSON, the last line included; a lone surrogate in a
+    record is shown as U+FFFD; a byte-order mark is ignored; a dangling link or a permission error
+    in place of the log is said to be unreadable, and the cause is logged on the server. The page
+    answers 200 at each role."""
+    client, ws, *_ = site
+    ws.audit("approved", stage="design")
+    ws.audit_log.write_bytes(b"\xef\xbb\xbf" + ws.audit_log.read_bytes())
+    with ws.audit_log.open("ab") as f:
+        f.write(b'{"ts": 5, "event": "int time"}\n')
+    login(client, name)
+    r = client.get("/p/demo/audit")
+    assert r.status_code == 200
+    assert ">1 line of the activity log could not be read and is not shown.</div>" in r.text
+    with ws.audit_log.open("ab") as f:
+        f.write(b'{"event": "no time"}\n')
+        f.write(b'{"ts": null, "event": "null time"}\n')
+        f.write(b'{"ts": "2026-12-15T00:00:00+00:00", "event": 5}\n')
+        f.write(b'{"ts": "2026-12-15T00:00:00+00:00", "no": "event"}\n')
+        f.write(b'{"ts": "2026-12-15T00:00:00+00:00", "event": "bad bytes \xff"}\n')
+        f.write(b'{"event": "deep", "x": ' + b"[" * 5000 + b"]" * 5000 + b"}\n")
+        f.write(b'{"ts": "2026-12-15T00:00:00+00:00", "event": "half \\ud800 pair", "by": "x\\udc00"}\n')
+        f.write(b'{"ts": "2026-12-15T00:00:00+00:00", "event": "still being wri')
+    r = client.get("/p/demo/audit")
+    assert r.status_code == 200
+    assert ">8 lines of the activity log could not be read and are not shown.</div>" in r.text
+    assert "half � pair" in r.text and "approved" in r.text
+    ws.audit_log.unlink()
+    ws.audit_log.symlink_to(ws.root / "no-such-log.jsonl")
+    r = client.get("/p/demo/audit")
+    assert r.status_code == 200 and "The activity log could not be read" in r.text
+    assert "audit.jsonl could not be read: a link to nothing" in caplog.text
+    ws.audit_log.unlink()
+    ws.audit("approved", stage="design")
+    _deny_reading(monkeypatch, "audit.jsonl")
+    r = client.get("/p/demo/audit")
+    assert r.status_code == 200 and "The activity log could not be read" in r.text
+    assert "Permission denied" not in r.text and str(ws.root) not in r.text
+    assert "audit.jsonl could not be read: PermissionError" in caplog.text
+
+
+def test_an_activity_log_removed_while_it_is_read_is_shown_as_missing(site, monkeypatch, caplog):
+    """A log removed between the page's check and its read is shown as a missing log is, with no
+    events and no notice, and nothing is logged; a read that reports the log missing while it is
+    still there is said to be unreadable, and the cause is logged."""
+    import pathlib
+
+    client, ws, *_ = site
+    ws.audit("approved", stage="design")
+    real = pathlib.Path.read_bytes
+
+    def removed_while_read(self, *a, **k):
+        if self.name == "audit.jsonl":
+            self.unlink()
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(pathlib.Path, "read_bytes", removed_while_read)
+    login(client, "rita")
+    r = client.get("/p/demo/audit")
+    assert r.status_code == 200 and "No events yet." in r.text and not ws.audit_log.exists()
+    assert "could not be read" not in r.text and "could not be read" not in caplog.text
+    ws.audit("approved", stage="design")
+
+    def missing_but_there(self, *a, **k):
+        if self.name == "audit.jsonl":
+            raise FileNotFoundError(2, "No such file or directory", str(self))
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(pathlib.Path, "read_bytes", missing_but_there)
+    r = client.get("/p/demo/audit")
+    assert r.status_code == 200 and "The activity log could not be read" in r.text
+    assert "audit.jsonl could not be read: FileNotFoundError" in caplog.text
+    target = ws.root / "elsewhere.jsonl"
+    ws.audit_log.rename(target)
+    ws.audit_log.symlink_to(target)
+    caplog.clear()
+    r = client.get("/p/demo/audit")  # a link to a file that is there: not called a link to nothing
+    assert "The activity log could not be read" in r.text and "a link to nothing" not in caplog.text
+    assert "audit.jsonl could not be read: FileNotFoundError" in caplog.text
+
+    from omop_agent.web import app as web_app
+
+    class _Os:
+        path = web_app.os.path
+
+        def __getattr__(self, attr):
+            return getattr(web_app.os, attr)
+
+        @staticmethod
+        def lstat(path, *args, **kwargs):
+            if Path(path).name == "audit.jsonl":
+                raise PermissionError(13, "Permission denied", str(path))
+            return web_app.os.lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(web_app, "os", _Os())
+    r = client.get("/p/demo/audit")  # whether the log is still there cannot be told: said unreadable
+    assert r.status_code == 200 and "The activity log could not be read" in r.text
+    assert "audit.jsonl could not be read: PermissionError" in caplog.text
+
+
+@pytest.mark.parametrize("name", ["vera", "rita"])
+def test_the_spec_page_counts_entries_it_cannot_show(site, name, monkeypatch, caplog):
+    """An entry of ``repairs.json`` or ``design_issues.json`` that is not a valid edit or check (not
+    an object, a field of the wrong type) is counted on the page; reviewers see nothing of one that
+    is not an object and see an object's fields as written, as before; viewers see nothing of an
+    invalid check, and an invalid edit is a row marked not applied with no text; a file nested too
+    deeply to read is named; a lone surrogate is shown as U+FFFD; a file that is not UTF-8, a
+    dangling link or a permission error is named as unreadable. The page answers 200 at each role
+    and shows no error text or server path."""
+    from omop_agent.models import RepairAction
+
+    client, ws, *_ = site
+    login(client, name)
+    kept = RepairAction(iteration=1, target_table="person", change="kept change", rationale="r", trigger="t")
+    ws.repairs_json.write_text(json.dumps(
+        ["SENT-X", 7, None, {"iteration": "two", "change": "SENT-Y"}, kept.model_dump()]
+    ).replace("kept change", "kept \\ud800 change"))
+    issues = ws.root / "design_issues.json"
+    issues.write_text('["SENT-Z", {"severity": "SENT-SEV", "message": "m2"},'
+                      ' {"severity": "error", "target_table": "t\\ud800", "message": "m"}]')
+    page = client.get("/p/demo/spec")
+    assert page.status_code == 200
+    assert "4 entries of repairs.json are not valid" in page.text
+    assert "2 entries of design_issues.json are not valid" in page.text
+    assert ("SENT-SEV" in page.text) == (name == "rita")  # viewers see nothing of an invalid check
+    assert "SENT-X" not in page.text and "SENT-Z" not in page.text
+    assert ("SENT-Y" in page.text) == (name == "rita")
+    if name == "rita":
+        assert "kept � change" in page.text
+    ws.repairs_json.write_text("[" * 50000 + "]" * 50000)  # too deep for json.loads on every version
+    page = client.get("/p/demo/spec")
+    assert page.status_code == 200
+    assert ">repairs.json could not be read (not valid JSON); it is not shown here.</div>" in page.text
+    assert "repairs.json could not be read: not valid JSON" in caplog.text
+    ws.repairs_json.write_bytes(b'[{"change": "\xff"}]')
+    page = client.get("/p/demo/spec").text
+    assert ">repairs.json could not be read (not valid UTF-8); it is not shown here.</div>" in page
+    issues.unlink()
+    issues.symlink_to(ws.root / "no-such-issues.json")
+    assert "design_issues.json could not be read (not a readable file)" in client.get("/p/demo/spec").text
+    ws.repairs_json.write_text("[]")
+    import pathlib
+
+    real_read_text = pathlib.Path.read_text
+
+    def missing_but_there(self, *a, **k):
+        if self.name == "repairs.json":
+            raise FileNotFoundError(2, "No such file or directory", str(self))
+        return real_read_text(self, *a, **k)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", missing_but_there)
+    page = client.get("/p/demo/spec")  # reported missing while it is there: named, not hidden
+    assert page.status_code == 200 and "repairs.json could not be read (not a readable file)" in page.text
+    assert "repairs.json could not be read: FileNotFoundError" in caplog.text
+    monkeypatch.setattr(pathlib.Path, "read_text", real_read_text)
+    _deny_reading(monkeypatch, "repairs.json")
+    page = client.get("/p/demo/spec")
+    assert page.status_code == 200 and "repairs.json could not be read (not a readable file)" in page.text
+    assert "Permission denied" not in page.text and str(ws.root) not in page.text
+    assert "repairs.json could not be read: PermissionError" in caplog.text
+    assert "design_issues.json could not be read: a link to nothing" in caplog.text
+    assert "repairs.json could not be read: not valid UTF-8" in caplog.text
+
+
+@pytest.mark.parametrize("name", ["vera", "rita"])
+def test_the_spec_page_answers_when_an_entry_is_nested_too_deeply(site, name, monkeypatch):
+    """An entry of ``repairs.json`` nested too deeply for the page's surrogate check is counted as
+    not valid, and the page still answers 200. ``json.loads`` is replaced here for that file, so
+    the nesting reaches the page whatever depth this Python version's parser accepts."""
+    from omop_agent.models import RepairAction
+    from omop_agent.web import app as web_app
+
+    deep: list = []
+    for _ in range(5000):
+        deep = [deep]
+    kept = RepairAction(iteration=1, target_table="person", change="kept change", rationale="r", trigger="t")
+
+    class _Json:
+        def __getattr__(self, attr):
+            return getattr(json, attr)
+
+        @staticmethod
+        def loads(text, *args, **kwargs):
+            if "DEEP-SENTINEL" in text:
+                return [{"change": deep}, kept.model_dump()]
+            return json.loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(web_app, "json", _Json())
+    client, ws, *_ = site
+    ws.repairs_json.write_text('{"DEEP-SENTINEL": 1}')  # not a list unless the replacement is used
+    login(client, name)
+    page = client.get("/p/demo/spec")
+    assert page.status_code == 200
+    assert "1 entry of repairs.json is not valid" in page.text
+    assert ("kept change" in page.text) == (name == "rita")
+
+
+def test_an_entry_nested_too_deeply_to_go_through_is_counted_and_not_shown():
+    """An item of a work/ JSON list nested too deeply for the page's surrogate check (built here
+    in Python, so it does not depend on how deep ``json.loads`` goes on this version) becomes None,
+    which is counted as not valid and is not a row."""
+    from omop_agent.models import RepairAction
+    from omop_agent.web.app import _entries, _readable
+
+    deep: list = []
+    for _ in range(5000):
+        deep = [deep]
+    kept = RepairAction(iteration=1, target_table="person", change="c \ud800", rationale="r", trigger="t").model_dump()
+    items = [_readable(x) for x in ({"change": deep}, kept)]
+    assert items[0] is None and items[1]["change"] == "c \ufffd"
+    problems: list[str] = []
+    assert _entries(items, RepairAction, "repairs.json", problems) == [items[1]]
+    assert problems == ["1 entry of repairs.json is not valid (edited by hand?)."]
+
+
 def test_spec_page_shows_key_sources_and_dedup_order(site):
     from omop_agent.models import ETLSpec, FieldMapping, TableMapping
 

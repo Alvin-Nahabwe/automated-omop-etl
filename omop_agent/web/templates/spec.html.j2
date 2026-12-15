@@ -30,6 +30,8 @@
 </section>
 {% endif %}
 
+{% for problem in file_problems or [] %}<div class="callout bad">{{ problem }}</div>
+{% endfor %}
 {% if repairs %}
 <section class="card">
   <h2>Changes made by the repair agent</h2>

@@ -21,6 +21,7 @@ edited by a human, re-run, and traced afterwards::
 
 from __future__ import annotations
 
+import codecs
 import json
 import re
 import threading
@@ -69,6 +70,17 @@ def append_audit(audit_log: Path, event: str, **fields: Any) -> None:
     line = _LONE_SURROGATE.sub("\ufffd", json.dumps(record, default=str, ensure_ascii=False))
     with audit_log.open("a", errors="backslashreplace") as fh:
         fh.write(line + "\n")
+
+
+def _audit_record(line: bytes) -> dict[str, Any] | None:
+    """One line of ``audit.jsonl`` as an event (:meth:`Workspace.read_audit`), or None."""
+    try:
+        record = without_lone_surrogates(json.loads(line.decode("utf-8")))
+    except (ValueError, RecursionError):  # not UTF-8 or not JSON, or nested too deeply to read
+        return None
+    if not isinstance(record, dict) or not isinstance(record.get("event"), str) or not isinstance(record.get("ts"), str):
+        return None
+    return record
 
 
 class Workspace:
@@ -211,10 +223,26 @@ class Workspace:
         with self._lock:
             append_audit(self.audit_log, event, **fields)
 
-    def read_audit(self) -> list[dict[str, Any]]:
-        if not self.audit_log.exists():
+    def read_audit(self, skipped: list[int] | None = None) -> list[dict[str, Any]]:
+        """The events of ``audit.jsonl``, each with any lone surrogate as U+FFFD. A line that is not
+        a UTF-8 JSON object whose ``event`` and ``ts`` are text (a line edited by hand, or cut
+        short), or that is nested too deeply to read, is left out, and its number appended to
+        ``skipped`` when given; a last line still being written counts as such a line until it is
+        complete. A byte-order mark at the start is ignored. A log that cannot be read at all, or
+        a link to nothing in its place, raises ``OSError``."""
+        if not self.audit_log.exists() and not self.audit_log.is_symlink():
             return []
-        return [json.loads(line) for line in self.audit_log.read_text().splitlines() if line.strip()]
+        data = self.audit_log.read_bytes()
+        events: list[dict[str, Any]] = []
+        for n, line in enumerate(data.removeprefix(codecs.BOM_UTF8).split(b"\n"), start=1):
+            if not line.strip():
+                continue
+            record = _audit_record(line)
+            if record is not None:
+                events.append(record)
+            elif skipped is not None:
+                skipped.append(n)
+        return events
 
     # ---- stage state -------------------------------------------------------------------
     def state(self) -> dict[str, Any]:
