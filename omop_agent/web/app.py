@@ -159,8 +159,8 @@ REPAIR_VIEWER_FIELDS = ("iteration", "target_table", "target_field", "trigger") 
 
 
 def repairs_for_viewer(entries: list[Any]) -> list[dict[str, Any]]:
-    """The repair agent's edits as viewers see them, never more of an edit than the shareable report shows
-    (``_repairs_section``, ``report/inspection.py``): an edit that was not applied is shown without
+    """The repair agent's edits as viewers see them, never more of an edit than the shareable report
+    shows (``_repairs_section``, ``report/inspection.py``): an edit that was not applied is shown without
     its expression and its rationale. Stricter where the two differ: only a JSON ``false`` counts as
     applied, and an entry that is not a valid ``RepairAction`` (a file edited by hand) is shown as
     not applied, with nothing of it. The shareable report shows no edit of a file with such an

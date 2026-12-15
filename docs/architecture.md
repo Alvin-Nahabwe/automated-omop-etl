@@ -1300,9 +1300,9 @@ added later stays hidden until it is listed, and exact counts are not listed, as
 report hides small ones), rare terms withheld by the shareable report's rule, together with the
 candidates the search for their name found, and their counts shown as `<k` (`decisions_for_viewer`,
 before a `?term=` is looked up), no notes, the repair agent's edits that were not applied without
-their expression and rationale (`repairs_for_viewer`, added 2026-12-15: never more of an edit than the shareable
-report shows in `_repairs_section`, and stricter where the two differ: an entry counts as applied
-only when it is a valid edit whose `reverted` is a JSON `false`, and from a file with an entry that
+their expression and rationale (`repairs_for_viewer`, added 2026-12-15: never more of an edit than
+the shareable report shows in `_repairs_section`, and stricter where the two differ: an entry
+counts as applied only when it is a valid edit whose `reverted` is a JSON `false`, and from a file with an entry that
 is not, only whether each entry was applied), and the
 shareable report in place of the full one, refused when it is older than the full one. The shareable report leaves out approvers' notes too
 (`_reviews`, `report/inspection.py`). The privacy page is unchanged: its profile text holds only

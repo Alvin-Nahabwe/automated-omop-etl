@@ -1523,15 +1523,13 @@ OLDER_ERROR_WITHHELD = "the message is left out of this copy (recorded by an ear
 
 # The audit events whose field holds a model error's message, and the type of that error.
 _MODEL_ERROR_EVENTS = {"repair_error": ("error", "LLMError"), "repair_skipped": ("reason", "LLMUnavailable")}
+# The audit events whose `error` holds an error's type only (`_repair_events` shows it as written).
+_TYPE_ONLY_ERROR_EVENTS = {"repair_check_timed_out", "repair_stopped_after_error", "repair_dry_run_failed"}
 
 
 # The fields of a stage's record that the shareable report shows; any other is left out of it.
 _SHAREABLE_STAGE_FIELDS = ("status", "at", "error", "error_type", "model_error", "note")
 _TYPE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}")
-
-
-# audit events whose `error` holds an error's type only (`_repair_events` shows it as written)
-_TYPE_ONLY_ERROR_EVENTS = {"repair_check_timed_out", "repair_stopped_after_error", "repair_dry_run_failed"}
 
 
 def is_type_name(value: Any) -> bool:
