@@ -1585,3 +1585,21 @@ def test_a_structured_call_whose_log_cannot_be_written_raises_the_log_error_caus
     with pytest.raises(OSError) as raised:
         llm.structured(stage="annotate", key="k", system="s", prompt="p", output=Answer)
     assert isinstance(raised.value.__cause__, LLMUnavailable)
+
+
+def test_a_failed_model_call_is_audited_with_its_type(tmp_path):
+    """The audit record of a model call that failed names the error's type (the shareable report
+    shows that type in place of the message); a call that succeeded has none."""
+    server = Server(reply("no json here"), reply('{"value": 3}'))
+    ws = Workspace(tmp_path / "w")
+    with pytest.raises(LLMError):
+        llm_for(server, ws, structured_retries=0).structured(stage="s", key="k", system="", prompt="p", output=Answer)
+    llm_for(server, ws).structured(stage="s", key="k2", system="", prompt="p", output=Answer)
+    failed, ok = [e for e in ws.read_audit() if e["event"] == "llm_call"]
+    assert failed["error"] and failed["error_type"] == "LLMError"
+    assert "error_type" not in ok
+    tool = AgentTool("double", "d", Answer, lambda a: "2")
+    agent = Server(reply("", [call("double", {"value": 1})], finish="tool_calls"), httpx.Response(500, text="oom"))
+    with pytest.raises(LLMError):
+        llm_for(agent, ws).run_agent(stage="repair", key="k", system="s", prompt="p", tools=[tool])
+    assert ws.read_audit()[-1]["error_type"] == "LLMError"

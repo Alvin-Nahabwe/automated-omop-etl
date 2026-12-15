@@ -1307,6 +1307,17 @@ fix the cause, see everything as before. Nothing stored changes: `work/` keeps t
 site can widen this again by giving an account the reviewer role, which also lets it approve. A role
 that may read errors but not approve does not exist; adding one changes the role model.
 
+Decision (2026-12-15, `docs/deferred.md` row 96): the shareable report shows a model error
+(`LLMError`, `LLMUnavailable`, `LLMCredentialsRefused`, `llm/base.py`) by its type and a fixed
+sentence, never its message, which comes from the model server (`_withhold_model_errors`,
+`report/inspection.py`, applied to the stage states and audit events before any section reads
+them). A failed stage records whether a model error failed it, found through the errors that caused
+the one raised, and that error's type (`model_error`, `error_type`; `_error_kind`, `pipeline.py`);
+a failed model call records its type (`error_type`, `LLMClient._log_call`). A stage error recorded
+without `model_error` (by an earlier version) is left out of the shareable report; one recorded
+with `model_error: false` keeps the database redaction. The full report shows every message as
+before.
+
 `deploy/` packages it for one server: an image with the CLI and the app (non-root), and
 PostgreSQL 16 with `pg_trgm` and an application role that owns its database but is not a
 superuser. The database is not published outside the compose network. See `docs/deploy.md`.

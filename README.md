@@ -396,6 +396,13 @@ measures the build on synthetic sources of a million people and a full Athena vo
 
 ## Upgrading
 
+**The shareable report shows a model error by its type only.** A failed model call, a repair run
+the model failed or skipped, and a stage a model error failed are shown with the error's type and a
+fixed sentence; a failed stage now records `error_type` and `model_error` in `work/state.json`, a
+failed model call `error_type` in `audit.jsonl`, and the shareable report leaves out the message of
+a failed stage recorded by an earlier version. The full report is unchanged. Not run: an upgrade of
+an existing install; checked with the test suite.
+
 **The repair agent's edits are counted once, after its run, and a round is kept or dropped as a
 whole.** While the repair agent runs, no answer to an edit depends on a record: the edit tools
 answer from the spec, the database catalog and what the model wrote, and `count_records` answers

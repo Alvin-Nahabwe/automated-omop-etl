@@ -703,6 +703,7 @@ class OpenAICompatibleLLM(LLMClient):
                 self._log_call(
                     stage=stage, key=key, kind="structured", system=system, prompt=prompt, response=None,
                     started=started, usage=usage, transcript=transcript, error=str(err),
+                    error_type=type(err).__name__,
                 )
             except Exception as log_error:  # the stage fails on the log's error; the call's is its cause
                 raise log_error from err
@@ -814,6 +815,7 @@ class OpenAICompatibleLLM(LLMClient):
             # a ToolStopped's message is the tool's own words; other stops are logged by a fixed text
             error=("stopped by a tool" if isinstance(error, AgentStopped) and not isinstance(error, ToolStopped)
                    else str(error)) if error else None,
+            error_type=type(error).__name__ if error else None,
         )
         if isinstance(error, AgentStopped):
             # a stop is never lost: a log that cannot be written does not take its place (row 101)
