@@ -400,8 +400,12 @@ measures the build on synthetic sources of a million people and a full Athena vo
 the model failed or skipped, and a stage a model error failed are shown with the error's type and a
 fixed sentence; a failed stage now records `error_type` and `model_error` in `work/state.json`, a
 failed model call `error_type` in `audit.jsonl`, and the shareable report leaves out the message of
-a failed stage recorded by an earlier version. The full report is unchanged. Not run: an upgrade of
-an existing install; checked with the test suite.
+a failed stage recorded by an earlier version. The full report is unchanged. A shareable report
+written before the upgrade is not rewritten: the web app's Report tab serves it until the next run,
+or `omop-agent report`, writes it again. The web app's mappings page no longer shows viewers a
+rationale that holds the reason the model did not review a term when calling it failed, and its
+activity log shows them an error's type only when it is a type's name. Not run: an upgrade of an
+existing install; checked with the test suite.
 
 **The repair agent's edits are counted once, after its run, and a round is kept or dropped as a
 whole.** While the repair agent runs, no answer to an edit depends on a record: the edit tools

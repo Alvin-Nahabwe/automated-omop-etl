@@ -70,8 +70,18 @@ class PipelineStopped(Exception):
 def _error_kind(e: BaseException) -> dict[str, Any]:
     """What a failed stage's record says of its error besides the text: whether a model error failed
     it, and the type (the model error's, if one did). The shareable report shows a model error by
-    that type only, and a stage error recorded without ``model_error`` not at all."""
-    model = model_error_type(e)
+    that type only, and a stage error recorded without ``model_error`` not at all. An error whose
+    chain cannot all be read counts as a model error when none is found in what can (its text is then
+    left out of that copy), and the log says so."""
+    try:
+        model, complete = model_error_type(e)
+    except Exception as walk_error:  # noqa: BLE001 - fail closed; the stage's own error is what is raised
+        _log_quietly("a failed stage's error chain could not be read (%s); it is recorded as a model error",
+                     type(walk_error).__name__)
+        return {"error_type": type(e).__name__, "model_error": True}
+    if model is None and not complete:
+        _log_quietly("a failed stage's error chain could not all be read; it is recorded as a model error")
+        return {"error_type": type(e).__name__, "model_error": True}
     return {"error_type": model or type(e).__name__, "model_error": model is not None}
 
 

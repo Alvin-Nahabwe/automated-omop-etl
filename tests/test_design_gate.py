@@ -387,6 +387,7 @@ def test_the_gate_checks_a_spec_changed_during_review_again(designed):
     with pytest.raises(SpecInvalid, match="operator does not exist"):
         Pipeline(cfg, approver=breaks, log=lambda m: None).design(redraft=False)
     assert len(calls) == 1 and ws.stage_status("design") == "failed"
+    assert ws.state()["stages"]["design"]["model_error"] is False  # a fixed text: the shareable report shows it
 
     ws.spec_yaml.write_text(good)
     calls.clear()
@@ -406,6 +407,8 @@ def test_the_gate_checks_a_spec_changed_during_review_again(designed):
 
     with pytest.raises(SpecInvalid, match="changed during review"):
         Pipeline(cfg, approver=keeps_editing, log=lambda m: None).design(redraft=False)
+    # a fixed text of this program's, not a model error's: the shareable report keeps it
+    assert ws.state()["stages"]["design"]["model_error"] is False
 
 
 @pytest.mark.postgres

@@ -275,9 +275,9 @@ def _read_audit(ws: Workspace, problems: list[str]) -> list[dict[str, Any]]:
         except ValueError:
             bad += 1
             continue
-        if isinstance(rec, dict):
+        if isinstance(rec, dict) and isinstance(rec.get("event", ""), str):
             events.append(rec)
-        else:
+        else:  # not a record, or an event that is not a name
             bad += 1
     if bad:
         problems.append(f"{ws.audit_log.name}: {bad} unreadable line(s) skipped")
@@ -1525,8 +1525,25 @@ OLDER_ERROR_WITHHELD = "the message is left out of this copy (recorded by an ear
 _MODEL_ERROR_EVENTS = {"repair_error": ("error", "LLMError"), "repair_skipped": ("reason", "LLMUnavailable")}
 
 
+# The fields of a stage's record that the shareable report shows; any other is left out of it.
+_SHAREABLE_STAGE_FIELDS = ("status", "at", "error", "error_type", "model_error", "note")
+_TYPE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}")
+
+
+# audit events whose `error` holds an error's type only (`_repair_events` shows it as written)
+_TYPE_ONLY_ERROR_EVENTS = {"repair_check_timed_out", "repair_stopped_after_error", "repair_dry_run_failed"}
+
+
+def is_type_name(value: Any) -> bool:
+    """Whether ``value`` reads as the name of an error's type, which is how every writer fills an
+    ``error_type`` field; anything else there (a line edited by hand) is not shown outside the circle."""
+    return isinstance(value, str) and _TYPE_NAME.fullmatch(value) is not None
+
+
 def _model_error(error_type: Any) -> str:
-    return f"{_short(str(error_type), 80) if error_type else 'model error'}: {MODEL_ERROR_WITHHELD}"
+    """A model error as the shareable report shows it: its type, if that is a type's name, and words."""
+    name = error_type if is_type_name(error_type) else "model error"
+    return f"{name}: {MODEL_ERROR_WITHHELD}"
 
 
 def _withhold_model_errors(
@@ -1537,6 +1554,7 @@ def _withhold_model_errors(
     model error did not fail it (``model_error: false``); an earlier version's record says neither."""
     shown: dict[str, dict[str, Any]] = {}
     for name, info in stages.items():
+        info = {k: info[k] for k in _SHAREABLE_STAGE_FIELDS if k in info}
         if info.get("error") and info.get("model_error") is not False:
             error = _model_error(info.get("error_type")) if info.get("model_error") is True else OLDER_ERROR_WITHHELD
             info = {**info, "error": error}
@@ -1550,6 +1568,10 @@ def _withhold_model_errors(
                 e = {**e, field: _model_error(error_type)}
         elif kind == "llm_call" and e.get("error"):
             e = {**e, "error": _model_error(e.get("error_type"))}
+        if "error_type" in e and not is_type_name(e["error_type"]):
+            e = {**e, "error_type": "model error" if kind == "llm_call" else "error"}
+        if kind in _TYPE_ONLY_ERROR_EVENTS and e.get("error") and not is_type_name(e["error"]):
+            e = {**e, "error": "error"}
         events.append(e)
     return shown, events
 

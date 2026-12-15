@@ -1088,3 +1088,41 @@ def test_shareable_report_shows_model_errors_by_type_only(full_ws):
         assert "invalid input syntax for type integer" in text and "SENTdbvalue7" not in text
     for text in full:  # the full report is as it was: the new fields are not shown
         assert "SENTdbvalue7" in text and "model_error" not in text and "error_type" not in text
+
+
+def test_shareable_report_keeps_to_the_known_fields_of_a_stage_and_a_type_name(full_ws):
+    """What a stage record holds besides its known fields, and an error type that is not a type's
+    name, stay out of the shareable report; an audit line whose event is not a name is skipped as
+    unreadable, in both reports, instead of stopping the report."""
+    cfg, ws = full_ws
+    ws.mark("design", "failed", error="Designing the ETL needs an LLM", error_type="LLMError SENTlabel1",
+            model_error=True)
+    ws.mark("build", "failed", error="a database error", error_type="DataError", model_error=False,
+            detail="SENTextra2")
+    with ws.audit_log.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"event": ["repair_error"], "error": "SENTlist3"}) + "\n")
+    full = [p.read_text() for p in build_report(cfg, ws)]
+    share = [p.read_text() for p in build_report(cfg, ws, shareable=True)]
+    for text in share:
+        assert "SENTlabel1" not in text and "SENTextra2" not in text and "SENTlist3" not in text
+        assert "model error: its message is left out of this copy" in text
+    assert all("SENTextra2" in text for text in full)  # the full report shows the record as before
+    assert all("unreadable line(s) skipped" in text for text in full + share)
+
+
+def test_shareable_data_keeps_an_events_error_type_only_when_it_is_a_types_name():
+    from omop_agent.report.inspection import _withhold_model_errors
+
+    _, events = _withhold_model_errors({}, [
+        {"event": "llm_call", "error": "SENT-1", "error_type": "LLMError SENT-2"},
+        {"event": "llm_call", "error": "SENT-3", "error_type": "LLMUnavailable"},
+        {"event": "repair_stopped", "iteration": 1, "error_type": "ToolStopped SENT-4"},
+        # events whose `error` holds a type only (`_repair_events`)
+        {"event": "repair_check_timed_out", "check": "c", "error": "QueryCanceled SENT-5"},
+        {"event": "repair_stopped_after_error", "iteration": 1, "error": "LLMError SENT-6"},
+        {"event": "repair_dry_run_failed", "iteration": 1, "error": "DataError SENT-7"},
+        {"event": "repair_dry_run_failed", "iteration": 2, "error": "DataError"},
+    ])
+    assert "SENT" not in json.dumps(events), events
+    assert events[1]["error_type"] == "LLMUnavailable" and events[2]["error_type"] == "error"
+    assert events[-1]["error"] == "DataError"

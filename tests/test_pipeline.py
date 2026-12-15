@@ -1316,3 +1316,79 @@ def test_a_failed_stage_records_whether_a_model_error_failed_it(tmp_path):
         info = p.ws.state()["stages"][stage]
         assert info["status"] == "failed" and info["error"]
         assert info["model_error"] is model and info["error_type"] == kind, info
+
+
+def test_a_model_error_anywhere_among_the_causes_counts_and_an_unreadable_chain_fails_closed():
+    """Whether a model error failed a stage is decided from every error behind the one raised: its
+    cause and its context, each followed to the end, and the errors a group holds. When part of the
+    chain cannot be read and no model error is found in the rest, the error counts as a model error,
+    so the shareable report shows it by type only."""
+    from omop_agent.llm import LLMError
+    from omop_agent.pipeline import _error_kind
+
+    def raised_from_another_while_handling_a_model_error() -> BaseException:
+        try:
+            raise LLMError("the model server answered HTTP 400")
+        except LLMError:
+            try:
+                raise RuntimeError("wrapped") from ValueError("another")
+            except RuntimeError as e:
+                return e
+
+    class Group(Exception):  # the shape of an ExceptionGroup, on every supported Python
+        def __init__(self, errors):
+            super().__init__("several")
+            self.exceptions = tuple(errors)
+
+    a, b = RuntimeError("a"), RuntimeError("b")
+    a.__context__, b.__context__ = b, a
+
+    class Unreadable(Exception):
+        @property
+        def __cause__(self):
+            raise AttributeError("no cause")
+
+    cases = [
+        (raised_from_another_while_handling_a_model_error(), {"error_type": "LLMError", "model_error": True}),
+        (Group([ValueError("v"), LLMError("m")]), {"error_type": "LLMError", "model_error": True}),
+        (a, {"error_type": "RuntimeError", "model_error": False}),
+        (RuntimeError("a database error"), {"error_type": "RuntimeError", "model_error": False}),
+    ]
+    for error, expected in cases:
+        assert _error_kind(error) == expected, (error, _error_kind(error))
+    assert _error_kind(Unreadable("x"))["model_error"] is True
+
+    class BadGroup(Exception):  # its list of errors cannot be read
+        @property
+        def exceptions(self):
+            raise RuntimeError("unreadable")
+
+    class TypoGroup(Exception):
+        @property
+        def exceptions(self):
+            return self.excepions  # an AttributeError from inside the property
+
+    behind = BadGroup("x")
+    behind.__cause__ = LLMError("m")
+    assert _error_kind(behind) == {"error_type": "LLMError", "model_error": True}  # found past the bad node
+    assert _error_kind(BadGroup("x")) == {"error_type": "BadGroup", "model_error": True}
+    assert _error_kind(TypoGroup("x")) == {"error_type": "TypoGroup", "model_error": True}
+    held = Group([])
+    held.exceptions = {LLMError("m")}  # a set, not a tuple
+    assert _error_kind(held) == {"error_type": "LLMError", "model_error": True}
+
+    class Raising(list):
+        def __iter__(self):
+            raise RuntimeError("unreadable members")
+
+    class NoClass(Exception):
+        @property
+        def __class__(self):
+            raise RuntimeError("unreadable type")
+
+    odd = Group([])
+    odd.exceptions = Raising()  # the walk itself fails
+    other = Group([])
+    other.exceptions = {"k": LLMError("m")}  # held in a container the walk does not read
+    for error in (odd, NoClass("x"), other):
+        assert _error_kind(error)["model_error"] is True, error

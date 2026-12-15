@@ -1300,9 +1300,10 @@ added later stays hidden until it is listed, and exact counts are not listed, as
 report hides small ones), rare terms withheld by the shareable report's rule, together with the
 candidates the search for their name found, and their counts shown as `<k` (`decisions_for_viewer`,
 before a `?term=` is looked up), no notes, the repair agent's edits that were not applied without
-their expression and rationale (`repairs_for_viewer`, added 2026-12-15: never more than the shareable
+their expression and rationale (`repairs_for_viewer`, added 2026-12-15: never more of an edit than the shareable
 report shows in `_repairs_section`, and stricter where the two differ: an entry counts as applied
-only when it is a valid edit whose `reverted` is a JSON `false`), and the
+only when it is a valid edit whose `reverted` is a JSON `false`, and from a file with an entry that
+is not, only whether each entry was applied), and the
 shareable report in place of the full one, refused when it is older than the full one. The shareable report leaves out approvers' notes too
 (`_reviews`, `report/inspection.py`). The privacy page is unchanged: its profile text holds only
 values seen at least `min_cell_count` times (`llm_view`, `privacy.py`). Reviewers and operators, who
@@ -1315,11 +1316,19 @@ Decision (2026-12-15, `docs/deferred.md` row 96): the shareable report shows a m
 sentence, never its message, which comes from the model server (`_withhold_model_errors`,
 `report/inspection.py`, applied to the stage states and audit events before any section reads
 them). A failed stage records whether a model error failed it, found through the errors that caused
-the one raised, and that error's type (`model_error`, `error_type`; `_error_kind`, `pipeline.py`);
+the one raised (its cause and its context, each followed to the end, and the errors a group holds;
+one whose chain cannot all be read counts as a model error when none is found in the part that
+can), and that error's type (`model_error`,
+`error_type`; `_error_kind`, `pipeline.py`);
 a failed model call records its type (`error_type`, `LLMClient._log_call`). A stage error recorded
 without `model_error` (by an earlier version) is left out of the shareable report; one recorded
-with `model_error: false` keeps the database redaction. The full report shows every message as
-before.
+with `model_error: false` keeps the database redaction. Of a stage's record the shareable report
+shows only its known fields, and a recorded type only when it is a type's name. The full report shows
+every message as before. Viewers of the web app do not see a rationale that holds the reason the
+model did not review a term when calling it failed, which ends with the server's words, wherever it
+stands in the text (`model_failed_review`, `vocab/mapper.py`, beside the writer; `decisions_for_viewer`),
+nor an activity's `error_type` that is not a type's name (`is_type_name`, `report/inspection.py`,
+which the shareable report applies to audit events too).
 
 `deploy/` packages it for one server: an image with the CLI and the app (non-root), and
 PostgreSQL 16 with `pg_trgm` and an application role that owns its database but is not a

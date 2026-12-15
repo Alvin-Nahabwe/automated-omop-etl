@@ -113,6 +113,20 @@ def test_normalize():
     assert normalize("Hemoglobin A1c/Hemoglobin.total") == "hemoglobin a1c hemoglobin total"
 
 
+def test_a_model_failure_is_named_for_the_two_failures_and_found_anywhere_in_a_rationale():
+    from omop_agent.llm import LLMCredentialsRefused, LLMError, LLMUnavailable
+    from omop_agent.vocab.mapper import model_failed_review, model_failure
+
+    assert model_failure(LLMUnavailable("down")) == "LLM unavailable: down"
+    assert model_failure(LLMError("bad")) == "LLM answer unusable: bad"
+    with pytest.raises(TypeError, match="LLMCredentialsRefused"):
+        model_failure(LLMCredentialsRefused("refused"))
+    why = f"No LLM review ({model_failure(LLMError('x'))}). Best lexical match"
+    assert model_failed_review(why) and model_failed_review("A note first. " + why)
+    assert model_failed_review(f"Checked; it said {model_failure(LLMUnavailable('y'))}")  # without its opening
+    assert not model_failed_review("Strength matches.") and not model_failed_review(None)
+
+
 def test_text_score_prefers_the_clinical_drug_over_the_ingredient():
     q = normalize("Paracetamol 500mg")
     drug = text_score(q, normalize("paracetamol 500 MG Oral Tablet"))

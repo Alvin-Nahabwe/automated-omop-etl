@@ -69,17 +69,49 @@ class LLMCredentialsRefused(RuntimeError):
 MODEL_ERRORS = (LLMError, LLMUnavailable, LLMCredentialsRefused)
 
 
-def model_error_type(e: BaseException) -> str | None:
-    """The type of the model error that ``e`` is, or that caused it (``__cause__``, else
-    ``__context__``, followed to the end); None when no model error is among them."""
+def _declares(cls: type, name: str) -> bool:
+    return any(name in vars(k) for k in cls.__mro__)
+
+
+def model_error_type(e: BaseException) -> tuple[str | None, bool]:
+    """The type of the model error that ``e`` is, or that is behind it: its cause and its context,
+    each followed to the end, and the errors a group holds (``exceptions``), nearest first; None when
+    no model error is among them. Second: whether every error met could be read. An attribute that
+    raises when read, or an ``exceptions`` held in anything but a list, tuple or set, is passed over
+    and the walk goes on with the error's other attributes; an error whose type cannot be read is
+    passed over with what is behind it."""
     seen: set[int] = set()
-    cur: BaseException | None = e
-    while cur is not None and id(cur) not in seen:
-        if isinstance(cur, MODEL_ERRORS):
-            return type(cur).__name__
+    pending: list[BaseException] = [e]
+    complete = True
+    while pending:
+        cur = pending.pop(0)
+        if id(cur) in seen:
+            continue
         seen.add(id(cur))
-        cur = cur.__cause__ or cur.__context__
-    return None
+        try:
+            if isinstance(cur, MODEL_ERRORS):
+                return type(cur).__name__, complete
+        except Exception:  # noqa: BLE001 - an unreadable error is reported through `complete`
+            complete = False
+            continue
+        for name in ("__cause__", "__context__", "exceptions"):
+            try:
+                found = getattr(cur, name)
+            except AttributeError:
+                if name == "exceptions" and not _declares(type(cur), name):
+                    continue  # not a group
+                complete = False
+                continue
+            except Exception:  # noqa: BLE001 - as above
+                complete = False
+                continue
+            if isinstance(found, BaseException):
+                pending.append(found)
+            elif name == "exceptions" and isinstance(found, (list, tuple, set, frozenset)):
+                pending.extend(x for x in found if isinstance(x, BaseException))
+            elif name == "exceptions" and found is not None:
+                complete = False  # held in a form the walk does not read
+    return None, complete
 
 
 @dataclass

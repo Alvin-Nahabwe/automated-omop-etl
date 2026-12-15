@@ -48,8 +48,9 @@ from ..textclip import clip
 from ..design.render import build_rules, tables_filled
 from ..etl.compiler import key_sources
 from ..models import ConceptCandidate, DQReport, ETLSpec, MappingDecision, RepairAction
-from ..report.inspection import small_cell
+from ..report.inspection import is_type_name, small_cell
 from ..runlock import RunInProgress, run_lock
+from ..vocab.mapper import model_failed_review
 from ..vocab.review import import_review, update_review_row
 from ..workspace import utcnow
 from .jobs import KIND_LABELS, KINDS, JobBusy, JobStore
@@ -152,40 +153,60 @@ def gate_for_viewer(gate: Any, sees: bool = False) -> Any:
 
 
 UNAPPLIED_NOTE = "Withheld: this edit was not applied. Reviewers and operators can see it."
+UNREADABLE_REPAIRS_NOTE = ("Withheld: another entry of the file of edits cannot be read. Reviewers and operators "
+                           "can see it.")
 REPAIR_VIEWER_FIELDS = ("iteration", "target_table", "target_field", "trigger")  # of a repairs.json entry
 
 
 def repairs_for_viewer(entries: list[Any]) -> list[dict[str, Any]]:
-    """The repair agent's edits as viewers see them, never more than the shareable report shows
+    """The repair agent's edits as viewers see them, never more of an edit than the shareable report shows
     (``_repairs_section``, ``report/inspection.py``): an edit that was not applied is shown without
     its expression and its rationale. Stricter where the two differ: only a JSON ``false`` counts as
     applied, and an entry that is not a valid ``RepairAction`` (a file edited by hand) is shown as
-    not applied, with nothing of it."""
+    not applied, with nothing of it. The shareable report shows no edit of a file with such an
+    entry, so only whether each entry was applied is shown then: no round, place, trigger or text."""
     withheld = {"reverted": True, "change": UNAPPLIED_NOTE, "rationale": ""}
-    out: list[dict[str, Any]] = []
+    actions: list[RepairAction | None] = []
     for e in entries:
         try:
-            action = RepairAction.model_validate(e)
+            actions.append(RepairAction.model_validate(e))
         except ValidationError:
+            actions.append(None)
+    readable = None not in actions
+    out: list[dict[str, Any]] = []
+    for e, action in zip(entries, actions):
+        if action is None:
             out.append(dict(withheld))
             continue
-        row = {k: getattr(action, k) for k in REPAIR_VIEWER_FIELDS}
+        row = {k: getattr(action, k) for k in REPAIR_VIEWER_FIELDS} if readable else {}
         if e.get("reverted") is False:
-            row.update(reverted=False, change=action.change, rationale=action.rationale)
+            if readable:
+                row.update(reverted=False, change=action.change, rationale=action.rationale)
+            else:
+                row.update(reverted=False, change=UNREADABLE_REPAIRS_NOTE, rationale="")
         else:
             row.update(withheld)
         out.append(row)
     return out
 
 
+MODEL_FAILED_NOTE = ("No model review: the model could not be used for this term. The details are withheld; "
+                     "reviewers and operators can see them.")
+
+
 def decisions_for_viewer(decisions: list[Any], min_cell_count: int) -> list[Any]:
     """Mappings as viewers see them, by the shareable report's rule (``report/inspection.py``,
     ``_term``): a source code or term seen fewer than ``min_cell_count`` times is withheld, with the
     model's reasoning about it and the candidates the search for its name found (often the term
-    itself); reviewers' notes, which are free text, are left out of every one."""
+    itself); reviewers' notes, which are free text, are left out of every one, and so is the reason
+    the model did not review a term when calling it failed, which ends with the model server's words
+    (``model_failure``, ``vocab/mapper.py``; the shareable report never shows a model error's text):
+    the whole rationale that holds it is replaced, wherever it stands."""
     out, n = [], 0
     for d in decisions:
         update: dict[str, Any] = {"review_note": ""}
+        if model_failed_review(d.rationale):
+            update["rationale"] = MODEL_FAILED_NOTE
         if d.frequency < min_cell_count:
             n += 1
             update.update(source_code=f"(rare term {n}, withheld)", source_name="", rationale="", candidates=[])
@@ -951,7 +972,7 @@ def create_app(
         sees = sees_run_text(user)
         for e in reversed(proj.ws.read_audit()[-400:]):
             details = {k: v for k, v in e.items() if k not in {"ts", "event", "by"} | AUDIT_HIDDEN
-                       and (sees or k in AUDIT_VIEWER_FIELDS)}
+                       and (sees or (k in AUDIT_VIEWER_FIELDS and (k != "error_type" or is_type_name(v))))}
             text = json.dumps(details, ensure_ascii=False, default=str)
             events.append({"ts": e.get("ts"), "event": e.get("event"), "by": e.get("by"), "details": clip(text, 400)})
         return render(request, "audit.html.j2", user=user, project=proj, events=events, tab="audit")

@@ -380,8 +380,8 @@ def test_viewers_see_no_more_of_an_edit_that_was_not_applied_than_the_shareable_
     applied (``_repairs_section``, ``report/inspection.py``), and viewers get only that report; the
     spec page shows them no more of it. An entry whose ``reverted`` is not a plain false, from a file
     edited by hand, is shown to them as not applied too, and so is an entry that is not a valid edit,
-    with nothing of it. Applied edits, the trigger and the round are shown to every role, as in the
-    shareable report."""
+    with nothing of it. This file has such an entry, so the shareable report shows none of its edits
+    and viewers see no edit's text, round, place or trigger: only whether each was applied."""
     client, ws, *_ = site
     entries = [
         {"iteration": 1, "target_table": "person", "target_field": "gender_concept_id", "change": "KEPT-EXPR",
@@ -399,8 +399,9 @@ def test_viewers_see_no_more_of_an_edit_that_was_not_applied_than_the_shareable_
     ws.repairs_json.write_text(json.dumps(entries))
     login(client, name)
     page = client.get("/p/demo/spec").text
-    assert "KEPT-EXPR" in page and "KEPT-WHY" in page
-    assert all(f"TRIG-{i}" in page for i in range(1, 5))
+    # the file has entries that are not valid edits: viewers see no edit's text, applied ones included
+    assert ("KEPT-EXPR" in page) == sees and ("KEPT-WHY" in page) == sees
+    assert all((f"TRIG-{i}" in page) == sees for i in range(1, 5))
     for withheld in ("GONE-EXPR", "GONE-WHY", "ODD-EXPR", "ODD-WHY", "MISSING-EXPR", "MISSING-WHY",
                      "BAD-EXPR", "BAD-WHY", "BAD-TRIG"):
         assert (withheld in page) == sees, withheld
@@ -410,6 +411,80 @@ def test_viewers_see_no_more_of_an_edit_that_was_not_applied_than_the_shareable_
         assert len(rows) == 6, rows
         assert sum(">not applied<" in r for r in rows) == 5 and sum(">applied<" in r for r in rows) == 1, rows
         assert "None" not in table
+
+
+def test_viewers_see_no_edit_text_from_a_repairs_file_the_shareable_report_cannot_read(site):
+    """The shareable report shows no edit at all from a ``repairs.json`` with an entry that is not
+    a valid edit; viewers then see no edit's text on the spec page either, applied ones included."""
+    client, ws, *_ = site
+    ws.repairs_json.write_text(json.dumps([
+        {"iteration": 1, "target_table": "person", "change": "APPLIED-EXPR", "rationale": "APPLIED-WHY",
+         "trigger": "TRIG-1", "reverted": False},
+        "not an entry",
+    ]))
+    login(client, "vera")
+    page = client.get("/p/demo/spec").text
+    assert "APPLIED-EXPR" not in page and "APPLIED-WHY" not in page and "TRIG-1" not in page
+    login(client, "rita")
+    page = client.get("/p/demo/spec").text
+    assert "APPLIED-EXPR" in page and "APPLIED-WHY" in page
+
+
+def test_viewers_see_no_text_of_the_model_server_in_a_mapping(site):
+    """A term the model gave no usable answer for keeps the model server's words in its rationale
+    (``MappingAgent._call``, ``vocab/mapper.py``); the shareable report never shows a model error's
+    message, and viewers do not see it on the mappings page, wherever it stands in the rationale: the
+    page's own check of the mappings can put a note before it, and a decision written by an earlier
+    version holds the same words. Reviewers see it; viewers still see the model's ordinary reasoning."""
+    from omop_agent.llm import LLMError, LLMUnavailable
+    from omop_agent.models import SourceTerm
+    from omop_agent.vocab.mapper import _lexical, model_failure
+
+    client, ws, *_ = site
+    decisions = []
+    for code, error in (("Ibuprofen 400mg", LLMUnavailable("SRV-DOWN-1")), ("Amoxicillin", LLMError("SRV-BAD-2"))):
+        t = SourceTerm(source_vocabulary_id="SRC_DRUG", source_code=code, source_name=code, frequency=500,
+                       target_domain="Drug")
+        decisions.append(_lexical(t, [], model_failure(error)))
+    # a best match in a domain the field does not accept: reading the mappings puts a note first
+    decisions.append(MappingDecision(
+        source_vocabulary_id="SRC_DRUG", source_code="Metformin", source_name="Metformin", frequency=500,
+        target_domain="Drug", target_concept_id=77, target_concept_name="some condition", target_domain_id="Condition",
+        target_vocabulary_id="SNOMED", status="UNCHECKED", method="lexical", confidence=0.8,
+        rationale=f"No LLM review ({model_failure(LLMError('SRV-RECHECK-3'))}). Best lexical match, score 0.80; "
+                  "check it before approving."))
+    # as an earlier version wrote it, word for word
+    decisions.append(MappingDecision(
+        source_vocabulary_id="SRC_DRUG", source_code="Zinc", source_name="Zinc", frequency=500, target_domain="Drug",
+        status="UNCHECKED", method="lexical",
+        rationale="No LLM review (LLM unavailable: SRV-OLD-4) and no lexical match scored 0.5 or more; map it manually."))
+    export_review(ws, decisions + _decisions())
+    login(client, "vera")
+    page = client.get("/p/demo/mappings?filter=all").text
+    for code in ("Ibuprofen 400mg", "Amoxicillin", "Metformin", "Zinc"):
+        assert code in page, code
+    for server_text in ("SRV-DOWN-1", "SRV-BAD-2", "SRV-RECHECK-3", "SRV-OLD-4"):
+        assert server_text not in page, server_text
+    assert "Strength matches." in page  # an ordinary rationale of a frequent term is shown
+    login(client, "rita")
+    page = client.get("/p/demo/mappings?filter=all").text
+    for server_text in ("SRV-DOWN-1", "SRV-BAD-2", "SRV-RECHECK-3", "SRV-OLD-4"):
+        assert server_text in page, server_text
+    assert re.search(r"no longer accepts.{0,400}SRV-RECHECK-3", page, re.S)  # the note was put first
+
+
+def test_viewers_see_an_activitys_error_type_only_when_it_is_a_types_name(site):
+    """The activity log shows viewers an event's ``error_type``, which every writer fills with a
+    type's name; anything else in that field (a line edited by hand) is not shown to them."""
+    client, ws, *_ = site
+    ws.audit("llm_call", stage="design", error="SENT-ERR-6", error_type="LLMError SENT-TYPE-5")
+    ws.audit("llm_call", stage="design", error="SENT-ERR-7", error_type="LLMUnavailable")
+    login(client, "vera")
+    page = client.get("/p/demo/audit").text
+    assert "SENT-TYPE-5" not in page and "SENT-ERR-6" not in page and "SENT-ERR-7" not in page
+    assert "LLMUnavailable" in page
+    login(client, "rita")
+    assert "SENT-TYPE-5" in client.get("/p/demo/audit").text
 
 
 def test_spec_page_shows_key_sources_and_dedup_order(site):
