@@ -574,4 +574,7 @@ class RepairAction(BaseModel):
     change: str
     rationale: str
     trigger: str = Field(..., description="Check key or ETL error that prompted the change.")
-    reverted: bool = Field(False, description="Rolled back because its build was worse than the one before.")
+    reverted: bool = Field(False, description=(
+        "Not applied, or no longer applied: rolled back because its build was worse than the one before, "
+        "dropped with every edit of its iteration because the dry run after the agent run refused an edit "
+        "of it, or not kept because the repair stopped in that iteration."))

@@ -34,9 +34,10 @@
 <section class="card">
   <h2>Changes made by the repair agent</h2>
   <div class="tw" role="region" tabindex="0" aria-label="Changes made by the repair agent"><table>
-    <thead><tr><th class="n">Round</th><th>Where</th><th>Change</th><th>Why</th></tr></thead>
+    <thead><tr><th class="n">Round</th><th>Where</th><th>Status</th><th>Change</th><th>Why</th></tr></thead>
     <tbody>{% for r in repairs %}
       <tr><td class="n">{{ r.iteration }}</td><td><code>{{ r.target_table }}{% if r.target_field %}.{{ r.target_field }}{% endif %}</code></td>
+        <td>{% if r.reverted %}{{ badge('not applied', 'warn') }}{% else %}{{ badge('applied', 'ok') }}{% endif %}</td>
         <td>{{ r.change }}</td><td class="small">{{ r.rationale }}<br><span class="muted">trigger: {{ r.trigger }}</span></td></tr>
     {% endfor %}</tbody>
   </table></div>

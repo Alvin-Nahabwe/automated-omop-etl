@@ -43,7 +43,10 @@ flowchart LR
    review, `privacy_review.py`). The repair agent can
    only count records through a tool that builds the query itself, withholds small groups and
    refuses identifiers. Database errors are redacted before they reach the model. Every prompt
-   and tool result is stored verbatim in `work/llm_calls/` for audit.
+   and tool result is stored verbatim in `work/llm_calls/` for audit; a model call whose record
+   cannot be written keeps nothing from its round (if a stop ended the call, the round's edits are
+   recorded as reverted and the stop takes its course; any other such failure is raised, after the
+   round's edits are recorded as reverted, and fails its stage).
 3. **Human in the loop at the right places.** What is sent to the LLM, the ETL spec
    (`etl_spec.yaml`) and the vocabulary mappings (`mappings/*.csv`, Usagi-like columns) are
    each reviewed before the pipeline moves on, unless `--yes` is passed. Spec and mappings are
@@ -214,8 +217,8 @@ passes. Two tests generated from `pg_proc` fail when a PostgreSQL release adds a
 rule refuses and that is not judged: every STABLE function, and every IMMUTABLE one whose name
 suggests the catalogs, the server or the session. The check runs as `target.etl_role`, as the
 build's steps do, under the build's session settings. It runs before anything plans or runs the
-same SQL, because an `EXPLAIN` evaluates some functions to estimate a filter and its errors, like
-the repair agent's dry-run counts, go back to a model: first in the design validator (a mapping or
+same SQL, because an `EXPLAIN` evaluates some functions to estimate a filter and its errors can
+go back to a model: first in the design validator (a mapping or
 key it refuses, or whose SQL the database cannot read, is never `EXPLAIN`ed), in the repair agent's
 edit check right after the static checks, in the build before any table is emptied (a refused
 mapping's steps are not run), and before the coverage measure that runs the repaired spec. The SQL
@@ -923,8 +926,9 @@ tools:
   parameters. Identifiers, patient keys and record ids can't be grouped or filtered.
   Vocabulary tables are reference data and are not suppressed;
 * `update_field_mapping`, `replace_table_mapping`: change the spec. A change is applied only
-  if it passes the SQL guard (`sqlguard.py`) and the PII and person-link rules, and the table
-  still compiles and `EXPLAIN`s cleanly. An edit identical to the current mapping is a no-op.
+  if it passes the SQL guard (`sqlguard.py`) and the PII and person-link rules, the checks that
+  read no record, and the table still compiles and its SQL is valid (`PREPARE`d, never planned
+  while the agent runs). An edit identical to the current mapping is a no-op.
   The repair agent may not make a check pass by removing data: adding or changing a `WHERE`
   filter, adding an inner join, changing the source table, blanking a field or removing a
   field mapping is rejected, and the agent is told to leave such failures to a person. So are
@@ -935,7 +939,52 @@ tools:
   makes a record's visit key NULL where it was not (a blank or NA-marker key aside) is refused
   too: it would hide records that lost their visit from `etlVisitLinkage`.
 
-Before an edit is applied it is dry-run: an edit that makes a required value whose NULL drops the
+While the agent runs, no answer to an edit depends on a record (the owner's decision of 2026-12-14,
+"merge now, then count at end"): the edit tools answer from the spec, the database catalog and the
+model's own input, and only checks that read no record answer an edit during the run;
+`count_records` answers with counts (on patient data, totals and groups below
+`privacy.min_cell_count` withheld), a refusal or an error decided from the catalog and its input,
+or one fixed error text when its count's SQL fails. Decision (2026-12-14): a
+changed table that does not compile or cannot be planned after the run ends the repair loop, as a
+failed count does, rather than dropping the round (register row 108). The end step's checks,
+the plan of each changed table and the dry-run counts, run after the agent run, once per round, on
+every way the run ends that keeps edits (it returns, reaches its iteration limit, or the model fails
+part-way; `end_of_round`), and their outcome reaches the model only as the fixed note, or not at
+all. For each table mapping the round changed, the checks that read no record are run from the
+round's start to its end, then the plan, then the counts; every count runs. If any count fails on
+what it computes, or a changed table does not compile (the spec compiler refuses it) or cannot be
+planned, the round's edits are not kept and the repair loop ends (`RepairStopped`; the audit log
+names the error's type only). Any other error of the end step is recorded the same way
+(`repair_dry_run_failed`) and raised, and the quality stage is marked failed. Otherwise, if any
+check refuses, every edit of the round is dropped: the spec stays as it was, `repairs.json` marks the edits reverted, the audit log has
+`repair_edits_dropped`, and the next round, on the same build, is told only that the previous
+round's edits were not kept (`DROPPED_ROUND_NOTE`, one fixed sentence that names no check, table
+or count).
+
+Decision (2026-12-14): one rule tells an error about the SQL a check reads from a database that
+cannot run the check, `pii_reads.about_the_sql`: an error is about the SQL when its SQLSTATE class is
+one of `pii_reads._SQL_CLASSES`. A refused permission (42501) is about the SQL in the scope and
+identifier checks, which run as `target.etl_role` when one is set, whose grants define the scope
+(without one they run as the connection's role, and a refused permission in reading the mapping's
+SQL still refuses the edit as SQL the database cannot read; an error in a scope check's own setup is
+the database's, and stops the run, or ends the repair loop at a statement timeout); it is not in every
+other check (the validity check, the plan, the dry-run counts, the check of a value of its own,
+`count_records` and the setup of each), which run as the connection's role, which must be able to
+read everything the scope allows. During the run and after it, an error about the SQL keeps the
+check's answer. A check that the database cancels at its statement timeout (SQLSTATE 57014) took
+too long, which says nothing about the SQL or the database: it ends the repair loop as a failed
+count does (`CheckTimedOut`, a `RepairStopped`; the call gets no answer, the round's edits are
+recorded as reverted, the audit log has `repair_check_timed_out` with the check and the error's
+type, and the run goes on). Any other database error (a lost connection, a lock that cannot be
+taken, a permission the connection's role lacks) stops the run (`ToolStopped`; the quality stage
+fails). Neither is told to the model. So where `target.etl_role` lacks a grant the scope allows, an edit that
+reads through it is refused as SQL the database cannot read; where the connection's role lacks one
+that the build's role has, the check that meets it stops the run (register row 109). An accepted edit is told whether it is counted,
+from the edit alone. `count_records` answers an error about its count's SQL with one fixed text
+(`COUNT_RECORDS_FAILED`). The inline stop (`RepairStopped` raised from a tool) ends the agent run when
+a check made during it takes too long; no other check made during the run triggers it.
+
+The dry run after the agent run refuses: an edit that makes a required value whose NULL drops the
 row (a start date, `year_of_birth`, `death_date`) NULL for rows where it was not, that makes a
 record's visit key NULL, or that opens closed observation-period episodes (or closes open ones on
 their start date) is refused when it affects at least `privacy.min_cell_count` (k) records. Fewer
@@ -951,18 +1000,23 @@ nothing, so the counts the history keeps are those of the last kept build. Rows 
 loaded per mapping, before the build moves records to the table of their concept's domain, so a
 move is not a loss; a fix that loads fewer rows (fewer duplicates, a code mapped to fewer concepts)
 is undone too, and left to a person. A count that cannot be built refuses the edit with one fixed
-text, without its error or a count. A count that fails or times out while it runs
-(`COUNT_TIMEOUT_MS`) refuses the edit and ends the repair loop at once, as undo-and-stop does
-(`RepairStopped`): the model gets no result for that call and no further turn, in that iteration
-or a later one; the edits made before it in that iteration are not kept (`repairs.json` marks them
-reverted) and the build before them stands. A count that cannot be planned because the old value
+text, without its error or a count. A count that fails on what it computes ends the repair loop,
+as undo-and-stop does (`RepairStopped`), and so does one that the database cancels at
+`COUNT_TIMEOUT_MS` (`CheckTimedOut`), while one the database cannot run otherwise stops the run
+(`ToolStopped`): the model gets no further turn, in that iteration or a later one; the edits of
+that iteration are not kept (`repairs.json` marks them reverted) and the build before them stands. A count whose SQL is not valid because the old value
 reads a name the new mapping does not have (a renamed or removed alias) cannot pair the records of
-the two mappings, so it cannot count what the edit drops: that edit is refused with its own fixed
-text, whatever the data holds (`_unpaired_issue`; the edit can keep the aliases, or be left to a
-person). A current mapping that does not compile, or whose plan names a table, column, function or
+the two mappings, so it cannot count what the edit drops: that edit is refused while the agent runs,
+with its own fixed text, whatever the data holds (`_unpaired_issue`; the edit can keep the aliases, or be left to a
+person). A current mapping that does not compile, or whose SQL names a table, column, function or
 schema that is not there, never loaded a record, so an edit of it is not counted, and a changed key
 of it is not refused as an identity change; either is written to the run's log and the audit log
-(`repair_guard_skipped`). An error of the dry run's own setup refuses the edit. Each failure is
+(`repair_guard_skipped`). An error of the dry run's own setup is the database's (it stops the run,
+or, at a statement timeout, ends the repair loop),
+or, when it is about the setup's SQL, a bug: during the run that refuses the edit with the error's
+type only, and after it is recorded and raised (`repair_dry_run_failed`). The check of a value of its
+own runs the current expression only when the current mapping passes the scope check the new mapping
+gets; otherwise the current value cannot be judged, and the edit is refused with the fixed text. Each failure is
 written to the run's log and the audit log (`repair_guard_failed`, with its cause, `count_failed`
 for a count that failed while it ran) by the error's type, never its text, and the report says
 when the repair loop stopped because a dry run could not count; a repair tool that raises (a bug)

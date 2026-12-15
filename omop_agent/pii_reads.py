@@ -44,8 +44,9 @@ class IdentifierCheckError(Exception):
 
 
 # SQLSTATE classes of the errors the database raises about the SQL it is given: it does not compile
-# (42: syntax, unknown names, permissions on what it names; 22: a value no type accepts; 0A: a
-# feature PostgreSQL does not have; 3F: an unknown schema; 21 and 54: too many values or columns).
+# (42: syntax, unknown names, and permissions on what it names where ``about_the_sql`` counts them;
+# 22: a value no type accepts; 0A: a feature PostgreSQL does not have; 3F: an unknown schema; 21 and
+# 54: too many values or columns).
 # Any other error while a check runs (a lost connection, a lock wait or statement timeout, the
 # server's limits, a deadlock, a shutdown) says nothing about the SQL, and is raised as it is: the
 # caller's stage fails as it does for other database errors, and the SQL is not called a defect.
@@ -60,10 +61,29 @@ class _Unreadable(Exception):
         self.error = error
 
 
-def _about_the_sql(e: psycopg.Error) -> bool:
-    # an error without an SQLSTATE comes from the client library (a lost or closed connection, ...),
-    # not from the database reading the SQL (a NUL character in a prepared statement is a 42601)
-    return bool(e.sqlstate) and e.sqlstate[:2] in _SQL_CLASSES
+INSUFFICIENT_PRIVILEGE = "42501"
+
+
+def about_the_sql(e: psycopg.Error, *, permission_is_sql: bool) -> bool:
+    """Whether the database refused the SQL a check reads (its SQLSTATE class is one of
+    :data:`_SQL_CLASSES`), not the work of checking it. An error without an SQLSTATE comes from the
+    client library (a lost or closed connection, ...), never from the database reading the SQL (a NUL
+    character in a prepared statement is a 42601).
+
+    A refused permission (42501) depends on the role the check runs as, which the caller states:
+
+    - ``permission_is_sql=True`` for the scope and identifier checks (:func:`mapping_scope` and
+      :func:`identifier_reads`), which run as ``target.etl_role`` when one is set. That role's
+      grants define what spec SQL may read, so a refused permission means the SQL names something
+      outside them: it is about the SQL. Without one they run as the connection's role, and a
+      refused permission still counts as about the SQL: the edit is refused, not the run stopped.
+    - ``permission_is_sql=False`` for a check that runs as the connection's role (the repair's
+      validity check, plan, dry-run counts and their setup). That role must be able to read
+      everything the scope allows, so a refused permission means its grants are wrong, which says
+      nothing about the SQL: the caller stops."""
+    if not e.sqlstate or e.sqlstate[:2] not in _SQL_CLASSES:
+        return False
+    return permission_is_sql or e.sqlstate != INSUFFICIENT_PRIVILEGE
 
 
 def _view_of(conn: psycopg.Connection, name: str, select: str) -> int:
@@ -72,7 +92,7 @@ def _view_of(conn: psycopg.Connection, name: str, select: str) -> int:
     try:
         return _create_view(conn, name, select)
     except psycopg.Error as e:
-        if _about_the_sql(e):
+        if about_the_sql(e, permission_is_sql=True):  # read as target.etl_role (_check_scope, identifier_reads)
             raise _Unreadable(e) from e
         raise
 

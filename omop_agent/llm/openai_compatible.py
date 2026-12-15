@@ -699,10 +699,13 @@ class OpenAICompatibleLLM(LLMClient):
                 ]
         if parsed is None:
             err = error or LLMError(f"{stage}/{key}: no structured output in response")
-            self._log_call(
-                stage=stage, key=key, kind="structured", system=system, prompt=prompt, response=None,
-                started=started, usage=usage, transcript=transcript, error=str(err),
-            )
+            try:
+                self._log_call(
+                    stage=stage, key=key, kind="structured", system=system, prompt=prompt, response=None,
+                    started=started, usage=usage, transcript=transcript, error=str(err),
+                )
+            except Exception as log_error:  # the stage fails on the log's error; the call's is its cause
+                raise log_error from err
             raise err
         self._log_call(
             stage=stage, key=key, kind="structured", system=system, prompt=prompt,
@@ -805,16 +808,26 @@ class OpenAICompatibleLLM(LLMClient):
             text = (text + "\n" if text else "") + f"(stopped: iteration limit of {limit} reached)"
             if self.workspace:
                 self.workspace.audit("agent_iteration_limit", stage=stage, key=key, limit=limit)
-        self._log_call(
+        logged = dict(
             stage=stage, key=key, kind="agent", system=system, prompt=prompt, response=text,
             started=started, usage=usage, tool_calls=calls, transcript=transcript,
             # a ToolStopped's message is the tool's own words; other stops are logged by a fixed text
             error=("stopped by a tool" if isinstance(error, AgentStopped) and not isinstance(error, ToolStopped)
                    else str(error)) if error else None,
         )
-        if error is not None:
-            # Tool calls already made (e.g. applied repairs) stay visible to the caller via the log.
+        if isinstance(error, AgentStopped):
+            # a stop is never lost: a log that cannot be written does not take its place (row 101)
+            self._log_ended_call(error, **logged)
             raise error
+        if error is not None:
+            # a model error whose verbatim record cannot be written raises the log's error, caused by
+            # the model's: its caller keeps nothing of the call
+            try:
+                self._log_call(**logged)
+            except Exception as log_error:
+                raise log_error from error
+            raise error
+        self._log_call(**logged)
         if self.record_dir:
             save_recording(
                 self.record_dir, stage, key,

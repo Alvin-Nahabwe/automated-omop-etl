@@ -986,22 +986,59 @@ def _dq_section(
     }
 
 
-def _repair_events(audit: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Repair-agent runs from the audit log (including ones that changed nothing or failed)."""
+def _repair_events(audit: list[dict[str, Any]], shareable: bool = False) -> list[dict[str, Any]]:
+    """Repair-agent runs from the audit log (including ones that changed nothing or failed). The
+    shareable report leaves out the model's summary of each run, which is its own free text and can
+    repeat an edit that was not applied."""
     events = []
+    outcomes = {"repair": "done", "repair_skipped": "skipped", "repair_error": "failed", "repair_reverted": "undone",
+                "repair_guard_failed": "stopped", "repair_dry_run_failed": "stopped", "repair_stopped": "stopped",
+                "repair_check_timed_out": "stopped", "repair_edits_dropped": "undone",
+                "repair_stopped_after_error": "stopped"}
     for e in audit:
         kind = e.get("event")
+        outcome = outcomes.get(kind)
         if kind == "repair":
             detail = f"{e.get('actions', 0)} change(s)"
-            if e.get("summary"):
+            if e.get("dropped"):
+                detail += f", {e['dropped']} not applied"
+            if e.get("summary") and not shareable:
                 detail += f": {_short(e['summary'], 400)}"
         elif kind == "repair_skipped":
             detail = f"skipped: {_short(e.get('reason') or '', 400)}"
         elif kind == "repair_error":
             detail = f"error: {_short(e.get('error') or '', 400)}"
         elif kind == "repair_guard_failed" and e.get("cause") == "count_failed":
-            detail = ("stopped: a dry run could not count the records an edit changes; the edit was refused, "
-                      "the edits before it in that iteration were not kept, and the repair loop ended")
+            detail = ("stopped: a dry run could not count the records an edit changes; the edits of that "
+                      "iteration were not kept, and the repair loop ended")
+        elif kind == "repair_guard_failed" and e.get("cause") == "plan_failed":
+            detail = ("stopped: the dry run after the agent run could not compile or plan a changed table; the edits "
+                      "of that iteration were not kept, and the repair loop ended")
+        elif kind == "repair_check_timed_out":  # the check and the error's type only
+            detail = (f"stopped: a check of the repair took too long ({_short(str(e.get('error') or ''), 80)}); "
+                      "the edits of that iteration were not kept, and the repair loop ended")
+        elif kind == "repair_stopped":  # a run stop during the agent run: the error's type only
+            kind_type = _short(str(e.get("error_type") or ""), 80)
+            detail = (f"stopped: the run was stopped{f' ({kind_type})' if kind_type else ''}; the edits of that "
+                      "iteration were not kept")
+        elif kind == "repair_stopped_after_error":  # the error's type only
+            detail = (f"stopped: the agent run failed after the repair stopped ({_short(str(e.get('error') or ''), 80)}); "
+                      "the edits of that iteration were not kept, and the repair loop ended")
+        elif kind == "repair_dry_run_failed":  # the error's type only, and what followed (``raised``)
+            error = _short(str(e.get("error") or ""), 80)
+            if e.get("raised") == "ToolStopped":
+                detail = f"stopped: the run was stopped ({error}); the edits of that iteration were not kept"
+            elif e.get("raised"):  # the error itself was raised: the quality stage failed
+                outcome = "failed"
+                detail = (f"failed: the dry run after the agent run failed ({error}); the edits of that iteration "
+                          "were not kept")
+            else:  # recorded before what followed was: the failure alone
+                detail = (f"stopped: the dry run after the agent run failed ({error}); the edits of that iteration "
+                          "were not kept")
+        elif kind == "repair_edits_dropped":  # tables and checks only: no count
+            tables = ", ".join(str(t) for t in e.get("tables") or []) or "a table"
+            detail = (f"not applied: the dry run after the agent run refused an edit of {tables}; every edit of "
+                      "that iteration was dropped and the spec stayed as it was")
         elif kind == "repair_reverted":  # which tables and counts stay in the audit log
             detail = ("undone: the build after it loaded fewer records into a CDM table than the build before; "
                       "the spec before it was restored and rebuilt, and the repair loop ended"
@@ -1014,8 +1051,7 @@ def _repair_events(audit: list[dict[str, Any]]) -> list[dict[str, Any]]:
             {
                 "at": fmt_dt(e.get("ts")),
                 "iteration": e.get("iteration", ""),
-                "outcome": {"repair": "done", "repair_skipped": "skipped", "repair_error": "failed",
-                            "repair_reverted": "undone", "repair_guard_failed": "stopped"}[kind],
+                "outcome": outcome,
                 "trigger": _short(e.get("trigger") or "", 200),
                 "detail": detail,
             }
@@ -1023,22 +1059,28 @@ def _repair_events(audit: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return events
 
 
-def _repairs_section(actions: list[RepairAction] | None, events: list[dict[str, Any]]) -> dict[str, Any] | None:
+def _repairs_section(actions: list[RepairAction] | None, events: list[dict[str, Any]],
+                     shareable: bool = False) -> dict[str, Any] | None:
+    """The repair agent's edits and runs. An edit that was not applied (dropped after its agent run,
+    undone after its build, or not kept after a stop) is marked so; the shareable report leaves out
+    its expression and its rationale, which can repeat it."""
     if actions is None and not events:
         return None
     by_iter: dict[int, list[dict[str, str]]] = defaultdict(list)
     for a in actions or []:
+        withheld = shareable and a.reverted
+        change = "not applied" if withheld else (f"not applied: {a.change}" if a.reverted else a.change)
         by_iter[a.iteration].append(
             {
                 "target": f"{a.target_table}.{a.target_field}" if a.target_field else f"{a.target_table}.*",
-                "change": a.change,
-                "rationale": a.rationale,
+                "change": change,
+                "rationale": "" if withheld else a.rationale,
                 "trigger": a.trigger,
             }
         )
     return {
         "has_file": actions is not None,
-        "n_actions": len(actions or []),
+        "n_actions": sum(not a.reverted for a in actions or []),  # the changes applied
         "iterations": [{"iteration": i, "actions": by_iter[i]} for i in sorted(by_iter)],
         "events": events,
     }
@@ -1460,7 +1502,7 @@ def collect_report_data(
         "mapping": mapping,
         "etl": etl,
         "dq": dq_data,
-        "repairs": _repairs_section(repairs, _repair_events(audit)),
+        "repairs": _repairs_section(repairs, _repair_events(audit, shareable=shareable), shareable=shareable),
         "cdm": cdm,
         "cdm_note": cdm_note,
         "llm": llm,

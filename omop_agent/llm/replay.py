@@ -87,10 +87,11 @@ class ReplayLLM(LLMClient):
                     result = tool.invoke(call.get("input", {}))
                 except AgentStopped as stop:  # as in a live run (ToolStopped too): the calls after it are not made
                     calls.append({"name": call["name"], "input": call.get("input", {}), "result": STOPPED_RESULT})
-                    # logged as the live client logs it: a ToolStopped by its message (the error's type only)
-                    self._log_call(stage=stage, key=key, kind="agent", system=system, prompt=prompt, response="",
-                                   started=started, tool_calls=calls,
-                                   error=str(stop) if isinstance(stop, ToolStopped) else "stopped by a tool")
+                    # logged as the live client logs it: a ToolStopped by its message (the error's type
+                    # only); a log that cannot be written never takes the stop's place
+                    self._log_ended_call(stop, stage=stage, key=key, kind="agent", system=system, prompt=prompt,
+                                         response="", started=started, tool_calls=calls,
+                                         error=str(stop) if isinstance(stop, ToolStopped) else "stopped by a tool")
                     raise
                 except Exception as e:  # as in a live run: errors go back to the model as text
                     result = f"ERROR: {type(e).__name__}: {e}"

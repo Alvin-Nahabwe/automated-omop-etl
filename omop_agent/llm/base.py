@@ -178,6 +178,20 @@ class LLMClient(ABC):
             record=str(path.relative_to(self.workspace.root)),
         )
 
+    def _log_ended_call(self, ended: BaseException, **kwargs: Any) -> None:
+        """``_log_call`` for a call that ends with ``ended``, which the caller raises next: a log that
+        cannot be written never takes its place. Its failure is logged on the module logger by both
+        types (never their text), and that logger never raises either."""
+        try:
+            self._log_call(**kwargs)
+        except Exception as log_error:  # noqa: BLE001 - the call's own error is what is raised
+            try:
+                logging.getLogger(__name__).error(
+                    "the log of a model call that ended with %s could not be written (%s)",
+                    type(ended).__name__, type(log_error).__name__)
+            except Exception:  # noqa: BLE001, S110 - last resort: nowhere is left to report a failed logger
+                pass
+
 
 class NullLLM(LLMClient):
     """provider: none - every call raises, and stages fall back to deterministic heuristics."""

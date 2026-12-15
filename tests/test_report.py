@@ -932,3 +932,94 @@ def test_every_scrolling_table_of_the_report_is_a_named_region_with_its_own_name
         names = [(b.get("aria-label") or "").strip() for b in boxes]
         assert all(names), names
         assert len(names) == len(set(names)), sorted(n for n in names if names.count(n) > 1)
+
+
+def test_the_repair_log_shows_edits_that_were_not_applied(full_ws):
+    """An edit recorded as reverted (dropped after its agent run, undone, or not kept after a stop)
+    is shown as not applied and is not counted as a change; a dropped round is listed as a run that
+    applied nothing, in both report formats."""
+    from omop_agent.models import RepairAction
+    from omop_agent.report.inspection import build_report
+
+    cfg, ws = full_ws
+    kept = RepairAction(iteration=1, target_table="person", target_field="gender_concept_id", change="kept change",
+                        rationale="r", trigger="t")
+    gone = RepairAction(iteration=2, target_table="visit_occurrence", target_field="visit_start_date",
+                        change="dropped change", rationale="because of dropped change", trigger="t",
+                        reverted=True)
+    ws.save_json(ws.repairs_json, [kept, gone])
+    ws.audit("repair", iteration=1, actions=1, changes=["person.gender_concept_id: kept change"], trigger="t",
+             summary="the model's own words on its run")
+    ws.audit("repair_edits_dropped", iteration=2, edits=1, tables=["visit_occurrence"],
+             refused=[{"table": "visit_occurrence", "check": "dry run"}])
+    ws.audit("repair", iteration=2, actions=0, dropped=1, changes=[], trigger="t", summary="s: dropped change")
+    repairs = collect_report_data(cfg, ws)["repairs"]
+    assert repairs["n_actions"] == 1
+    changes = [a["change"] for it in repairs["iterations"] for a in it["actions"]]
+    assert changes == ["kept change", "not applied: dropped change"]
+    dropped = repairs["events"][-2:]  # the two events written above
+    assert [e["outcome"] for e in dropped] == ["undone", "done"]
+    assert "not applied" in dropped[0]["detail"] and "visit_occurrence" in dropped[0]["detail"]
+    assert "1 not applied" in dropped[1]["detail"]
+    assert any("own words" in e["detail"] for e in repairs["events"])  # the full copy keeps the summary
+    for path in build_report(cfg, ws):
+        assert "not applied: dropped change" in path.read_text(), path
+    # the shareable report lists the edit as not applied, without the expression the model wrote or
+    # the rationale, which can repeat it
+    shared = collect_report_data(cfg, ws, shareable=True)["repairs"]
+    assert [a["change"] for it in shared["iterations"] for a in it["actions"]] == ["kept change", "not applied"]
+    assert [a["rationale"] for it in shared["iterations"] for a in it["actions"]] == ["r", ""]
+    # nor the model's summary of any run, which is its own free text
+    runs = [e["detail"] for e in shared["events"] if e["outcome"] == "done"]
+    assert len(runs) >= 2 and all("change(s)" in d and ": " not in d for d in runs), runs
+    assert not any("own words" in e["detail"] for e in shared["events"]), shared["events"]
+    for path in build_report(cfg, ws, shareable=True):
+        text = path.read_text()
+        assert "dropped change" not in text and "kept change" in text, path
+        assert "own words" not in text, path
+
+
+def test_the_repair_log_shows_a_check_that_took_too_long(full_ws):
+    """A repair loop that ended because a check took too long is listed as a stop, with the error's
+    type only, in both report formats."""
+    cfg, ws = full_ws
+    ws.audit("repair_check_timed_out", iteration=1, check="count_records", error="QueryCanceled")
+    for shareable in (False, True):
+        (event,) = [e for e in collect_report_data(cfg, ws, shareable=shareable)["repairs"]["events"]
+                    if "took too long" in e["detail"]]
+        assert event["outcome"] == "stopped" and event["detail"].startswith("stopped:"), event
+        assert "not kept" in event["detail"] and "repair loop ended" in event["detail"], event
+
+
+def test_the_repair_log_tells_a_run_stop_from_a_failed_dry_run(full_ws):
+    """A run stopped during the agent run, a run stopped by the dry run after it, and a dry run that
+    failed otherwise are each listed by what followed, with the error's type only, in both report
+    formats."""
+    cfg, ws = full_ws
+    ws.audit("repair_stopped", iteration=91, error="the database could not run the check of this edit "
+             "(OperationalError); this is not a problem of the spec", error_type="OperationalError", trigger="t")
+    ws.audit("repair_dry_run_failed", iteration=92, error="InsufficientPrivilege", raised="ToolStopped")
+    ws.audit("repair_dry_run_failed", iteration=93, error="RuntimeError", raised="RuntimeError")
+    # records written before ``error_type`` and ``raised`` existed, and a failure after the repair stopped
+    ws.audit("repair_stopped", iteration=94, error="the database could not run the check of this edit "
+             "(OperationalError); this is not a problem of the spec", trigger="t")
+    ws.audit("repair_dry_run_failed", iteration=95, error="InsufficientPrivilege")
+    ws.audit("repair_stopped_after_error", iteration=96, error="OSError")
+    for shareable in (False, True):
+        events = {e["iteration"]: e for e in collect_report_data(cfg, ws, shareable=shareable)["repairs"]["events"]
+                  if e["iteration"] in (91, 92, 93, 94, 95, 96)}
+        assert events[94]["outcome"] == "stopped" and events[94]["detail"].startswith("stopped: the run was stopped;")
+        assert events[95]["outcome"] == "stopped", events
+        assert events[95]["detail"].startswith("stopped: the dry run after the agent run failed (InsufficientPrivilege);")
+        assert events[96]["outcome"] == "stopped", events
+        assert events[96]["detail"].startswith("stopped: the agent run failed after the repair stopped (OSError);")
+        assert "repair loop ended" in events[96]["detail"], events
+        assert events[91]["outcome"] == "stopped", events
+        assert events[91]["detail"].startswith("stopped: the run was stopped (OperationalError);"), events
+        assert events[92]["outcome"] == "stopped", events
+        assert events[92]["detail"].startswith("stopped: the run was stopped (InsufficientPrivilege);"), events
+        assert events[93]["outcome"] == "failed", events
+        assert events[93]["detail"].startswith("failed: the dry run after the agent run failed (RuntimeError);"), events
+        for i, e in events.items():
+            assert "not kept" in e["detail"], e
+            assert ("repair loop ended" in e["detail"]) == (i == 96), e

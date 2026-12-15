@@ -1536,3 +1536,52 @@ def test_a_replayed_run_logs_a_stopped_tool_as_a_live_run_does(tmp_path):
                                                    tools=[AgentTool("t", "d", Inp, fail)], max_iterations=2)
         [call] = [json.loads(f.read_text()) for f in (ws.root / "llm_calls").glob("*.json")]
         assert call["error"] == logged
+
+
+def test_a_stop_survives_a_model_call_log_that_cannot_be_written(tmp_path, monkeypatch, caplog):
+    """When a tool stops the run (ToolStopped) and the log of that model call cannot be written, the
+    tool loop, live and replayed, still raises the stop, and the module logger names the stop's type
+    and the log's error's."""
+    from omop_agent.llm import ReplayLLM, ToolStopped
+    from omop_agent.llm.base import LLMClient
+    from omop_agent.llm.replay import save_recording
+
+    def stops(a: Answer) -> str:
+        raise ToolStopped("the database could not run the check of this edit (OperationalError)")
+
+    def log_call(self, **kwargs):
+        raise OSError("the call log could not be written")
+
+    monkeypatch.setattr(LLMClient, "_log_call", log_call)
+    tool = AgentTool("double", "double a value", Answer, stops)
+    server = Server(reply("", [call("double", {"value": 4})], finish="tool_calls"), reply("never sent"))
+    save_recording(tmp_path / "rec", "repair", "k", {"kind": "agent", "tool_calls": [
+        {"name": "double", "input": {"value": 4}}], "final_text": "done"})
+    for llm in (llm_for(server, Workspace(tmp_path / "w")),
+                ReplayLLM(tmp_path / "rec", workspace=Workspace(tmp_path / "r"))):
+        caplog.clear()
+        with caplog.at_level("ERROR"), pytest.raises(ToolStopped):
+            llm.run_agent(stage="repair", key="k", system="s", prompt="p", tools=[tool])
+        assert any("ToolStopped" in r.getMessage() and "OSError" in r.getMessage() for r in caplog.records), (
+            type(llm).__name__, [r.getMessage() for r in caplog.records])
+    assert len(server.requests) == 1
+
+
+def test_a_structured_call_whose_log_cannot_be_written_raises_the_log_error_caused_by_its_own(tmp_path, monkeypatch):
+    """When a structured call fails (here no model answers) and its log cannot be written, the log's
+    error is raised, caused by the call's own error, so the stage fails and the cause is kept."""
+    from omop_agent.llm.base import LLMClient
+
+    llm = llm_for(Server(), Workspace(tmp_path / "w"))
+
+    def post(*args, **kwargs):
+        raise LLMUnavailable("no model server answered")
+
+    def log_call(self, **kwargs):
+        raise OSError("the call log could not be written")
+
+    monkeypatch.setattr(llm, "_post", post)
+    monkeypatch.setattr(LLMClient, "_log_call", log_call)
+    with pytest.raises(OSError) as raised:
+        llm.structured(stage="annotate", key="k", system="s", prompt="p", output=Answer)
+    assert isinstance(raised.value.__cause__, LLMUnavailable)

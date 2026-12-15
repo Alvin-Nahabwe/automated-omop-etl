@@ -277,10 +277,13 @@ Health data is sensitive, so these rules are enforced in code rather than left t
   own person (checked after the load by `fkVisitPerson`). The repair agent may not filter out
   records, add inner joins or blank fields, nor change who exists in the CDM (person keys, the
   visit key, new person, visit or death mappings, their filters): those are left to a person. An
-  edit is dry-run first, and refused when it would make a required value whose NULL drops the row
-  (a start date, birth year, death date) or a record's visit key NULL for at least
+  edit is dry-run after the agent's run, and refused when it would make a required value whose NULL
+  drops the row (a start date, birth year, death date) or a record's visit key NULL for at least
   `privacy.min_cell_count` rows where it was not, or change which observation-period episodes are
-  open for that many. A repair after which any CDM table loads fewer rows than the build before it
+  open for that many; one refused edit drops every edit of that round. While the agent runs, no
+  answer to an edit depends on a record, and `count_records` answers with counts (on patient data,
+  totals and groups below `privacy.min_cell_count` withheld), a refusal or an error decided from the
+  catalog and its input, or one fixed error text when its count's SQL fails. A repair after which any CDM table loads fewer rows than the build before it
   is undone and ends the repair loop, with no further prompt to the model; a repair that makes
   results worse is rolled back too; and DQ verdicts come from SQL.
 * **A PASS means the data is there.** The gate passes only when no blocking build step failed, no
@@ -303,7 +306,10 @@ Health data is sensitive, so these rules are enforced in code rather than left t
   `source.encoding` for Latin-1 or cp1252 exports. Rows with the wrong number of fields stop
   the run with their line numbers, unless you set `source.skip_ragged_rows`.
 * **Everything is auditable.** `audit.jsonl` holds the full trail. `llm_calls/` holds every
-  prompt, every tool result and the agent's intermediate messages, verbatim. `repairs.json`
+  prompt, every tool result and the agent's intermediate messages, verbatim, and a model call whose
+  record cannot be written keeps nothing from its round: if a stop ended the call, the round's edits
+  are recorded as reverted and the stop takes its course; any other such failure is raised, after the
+  round's edits are recorded as reverted, and fails its stage. `repairs.json`
   records every automatic change with its rationale.
 * **Reports are marked confidential.** The inspection report lists source terms, rare ones
   included, because reviewers need them. Every report is written with a shareable copy
@@ -389,6 +395,44 @@ measures the build on synthetic sources of a million people and a full Athena vo
 "Measured performance" in `docs/architecture.md`).
 
 ## Upgrading
+
+**The repair agent's edits are counted once, after its run, and a round is kept or dropped as a
+whole.** While the repair agent runs, no answer to an edit depends on a record: the edit tools
+answer from the spec, the database catalog and what the model wrote, and `count_records` answers
+with counts (on patient data, totals and groups below `privacy.min_cell_count` withheld), a refusal
+or an error decided from the catalog and its input, or one fixed error text when its count's SQL fails. An edit is accepted
+when it passes the checks that read no record and its table's SQL is valid (the SQL is prepared, not planned; run-time
+errors show at the next build). The counts of the dry run (a required value or a visit key made
+NULL, an observation-period end opened or closed) and the plan of each changed table run once,
+after the agent run, on every way the run ends that keeps edits (it returns, reaches its iteration
+limit, or the model fails part-way). A changed table that does not compile or cannot be planned
+then, or a count that fails on what it computes, ends the repair loop: no edit of the round is kept,
+the edits are listed in `repairs.json` with `reverted: true`, the audit log names the error's type
+only (`repair_guard_failed` with cause `plan_failed` or `count_failed`), and the model gets no
+further prompt. Any other error of that dry run is recorded the same way (`repair_dry_run_failed`)
+and raised, and the quality stage is marked failed. A check that the database cancels at its
+statement timeout (each check runs under one), during the run or after it, ends the repair loop the same way: the call gets no answer, the model no further prompt, the
+round's edits are listed as reverted, the audit log has `repair_check_timed_out` (the check and the
+error's type), and the run goes on. A database that cannot run a check otherwise, during the run or
+after it, stops the run (the quality stage fails): a lost connection, a lock that cannot be taken,
+or a permission the connection's role lacks. If the dry run's checks refuse an edit (a counted edit that changes at
+least `privacy.min_cell_count` records, or a check that reads no record, rerun over the round),
+every edit of that round is dropped:
+the spec stays as it was, the edits are listed in `repairs.json` with `reverted: true`, the report
+and the web app's spec page show them as not applied, the audit log has `repair_edits_dropped` (the
+tables and which check refused, no values), and the next round's prompt says only that the previous
+round was dropped. A dropped round is followed by another on the same build, within
+`quality.max_repair_iterations`. A count that fails while it runs now does so after the agent run:
+the repair loop ends, as before, but the model's run is no longer cut short at that edit. Edits
+accepted before the model becomes unavailable are listed as reverted too. An accepted edit's answer
+says whether it is counted, so a model can make a counted edit in a round of its own.
+`count_records` answers an error of its count's SQL (a filter value its column cannot read) with one
+fixed text (`repair_count_failed` in the audit log, the error's type only). In its `like` filter,
+`%` and `_` are the only wildcards: every other character, a backslash included, matches itself. The shareable report lists an edit that was not applied without
+its expression or rationale, and a repair run without the model's summary. Nothing under `work/`
+changes shape; `reverted` keeps its type and now
+also covers dropped edits, which an earlier version would read as rolled back. Not run: an upgrade
+of an existing install; checked with the test suite and the offline demo.
 
 **The web app and `omop-agent users` refuse a `data/users.json` this program did not write.** Every
 version has written each account with six fields: `role`, `password`, `full_name` and `created_at`
@@ -489,12 +533,15 @@ Two refusals are new: an edit that gives such a required
 value a fallback that reads a table (a subquery), or that cannot be evaluated on a row whose source
 columns are all NULL, is refused, where it was applied before; and a placeholder exit date that
 may become NULL must be shared by at least `privacy.min_cell_count` of the episodes an edit opens.
-**A dry-run count that fails or times out now refuses the edit and ends the repair loop**, as
+**A dry-run count that fails on what it computes now refuses the edit and ends the repair loop**, as
 undo-and-stop does: the model gets no answer for that call and no further turn, the edits made
 before it in that iteration are recorded as reverted in `repairs.json` and not applied, and the
 build before them stands. The run's log, the audit log (`repair_guard_failed`, cause
 `count_failed`) and the report say so, with the error's type only. A count that cannot be built
-refuses the edit with one fixed text. An error of the dry run's own setup refuses the edit. When a
+refuses the edit with one fixed text. A dry-run count or setup that the database cancels at its
+statement timeout ends the repair loop, and one it cannot run otherwise (a lost connection, a
+permission the connection's role lacks) stops the run, as above; an error of its setup about the
+SQL refuses the edit. When a
 current mapping never loaded a record (it does not compile, or names a table, column, function or
 schema that is not there), an edit of it is not counted, and a changed key of it is not refused as
 an identity change; either is now logged and audited (`repair_guard_skipped`).
@@ -558,7 +605,8 @@ the repair agent was asked to fix. The build now stops with the database's error
 any table, the design check reports that the database could not be used, the mapping stage stops,
 and the repair agent's run stops without being told (on the command line: one line, exit 1, and the
 quality stage marked failed); the edits made before the stop in that iteration are not kept, and
-`repairs.json` records them as reverted. SQL that does not compile is still a spec
+`repairs.json` records them as reverted. In the repair, a statement timeout ends the repair loop
+instead, and the run goes on. SQL that does not compile is still a spec
 error. The vocabulary re-measure after a build records the mappings it left out (by table and why)
 in `vocab_evaluation.json` and the audit log, and a re-measure the database could not run keeps the
 last measure saved with one note saying so. Not run: an upgrade of an existing install; checked with the

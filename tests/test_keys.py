@@ -16,6 +16,7 @@ from omop_agent.models import CustomSQL, ETLRunResult, FieldMapping, TableLoadRe
 from omop_agent.quality.checks import etl_checks, gate, run_builtin_checks
 from omop_agent.quality.repair import _mapping_diff, _same_mapping_logic, data_loss_issues, identity_issues
 from test_etl import S, count, fixed_ref, id_map, set_field
+from test_quality import _told
 from test_quality import repair_env as repair_env  # a fixture
 
 EMR_KEY = "COALESCE({a}.hdss_id, 'EMR:' || {a}.patient_no)"
@@ -1070,13 +1071,23 @@ def test_repair_keeps_visit_keys_and_fixes_keys_that_never_ran(repair_env):
                        "expression": expression, "rationale": "x"})
 
     # making visit keys NULL hides the records that lost their visit from the link checks: refused,
-    # a key that tests a value by the key grammar, a NULL constant by the record-drop guard
+    # a key that tests a value by the key grammar during the run, a NULL constant by the visit-key
+    # count after the run (the edit is counted, and the round is dropped)
+    import omop_agent.quality.repair as repair
+
     for expression in ("NULLIF(d.visit_id, d.visit_id)", "CASE WHEN d.visit_id ~ '^X' THEN d.visit_id END"):
         out = edit("visit_occurrence_id", "visit_id", expression)
         assert out.startswith("REJECTED:") and "a key is written only from columns" in out, (expression, out)
-    out = edit("visit_occurrence_id", "constant", "NULL")
-    assert out.startswith("REJECTED: it would take the visit key away from"), out
     assert state.actions == []
+    start = state.spec
+    out = edit("visit_occurrence_id", "constant", "NULL")
+    assert out.startswith("OK:") and repair.COUNTED_EDIT in out, out
+    assert repair.end_of_round(state, start) == [("condition_occurrence", "dry run")]
+    old, new = start.mapping_for("condition_occurrence"), state.spec.mapping_for("condition_occurrence")
+    refusal = repair.validate_mapping(new, state.spec, state.conn, state.schemas, state.cfg, old=old,
+                                      events=_told())
+    assert refusal.startswith("it would take the visit key away from"), refusal
+    state.spec, state.actions = start, []  # the round is dropped
     # another form of the key is applied (the link checks count what it links); a key is written
     # without functions, so normalising it or turning an NA marker into no key is refused (NA markers
     # are staged as NULL by source.na_values)

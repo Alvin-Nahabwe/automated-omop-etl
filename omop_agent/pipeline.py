@@ -807,7 +807,6 @@ class Pipeline:
         A repair iteration that makes the result worse (an ETL error or more failing checks) is
         rolled back: the last best spec is restored, rebuilt and re-checked.
         """
-        from .llm import LLMCredentialsRefused, ToolStopped
         from .quality.repair import RepairStopped, repair_spec
 
         if self.ws.repairs_json.exists():  # repairs.json describes this build session only
@@ -854,33 +853,58 @@ class Pipeline:
             if iteration >= max_iter:
                 self.log(f"  stopping after {max_iter} repair iterations")
                 break
-            iteration += 1
-            self._privacy_gate()
-            self.log(f"▶ repair (iteration {iteration})")
-            try:
-                spec, actions = repair_spec(
-                    spec, iteration=iteration, dq=report, etl_result=etl, llm=self.llm, conn=self.conn,
-                    schemas=self.schemas, cfg=self.cfg, ws=self.ws, profile=profile,
-                    link_columns=link_cols, log=self.log,
-                )
-            except RepairStopped:
-                # as after undo-and-stop: no further prompt or tool result, and the build of the spec
-                # before this iteration stands (``spec`` and the CDM are unchanged)
-                self.log(f"  repair iteration {iteration}: a dry run could not count the records an edit "
-                         "changes; the edit is refused and the repair loop ends")
-                break
-            except (LLMCredentialsRefused, ToolStopped) as e:
-                # the repair runs outside a stage of its own: it is the quality stage's loop that stops
-                error = short_error(e)
-                for record in (lambda: self.ws.mark("quality", "failed", error=clip(error, 500)),
-                               lambda: self.ws.audit("stage_failed", stage="quality", error=clip(error, 2000),
-                                                     during="repair")):
+            # rounds on this build: a round whose edits the dry run dropped after the agent run leaves
+            # the spec and the CDM as they were, so the next round runs on the same build and triggers,
+            # and its prompt says only that the previous round was dropped
+            dropped, result = False, None
+            while True:
+                iteration += 1
+                self._privacy_gate()
+                self.log(f"▶ repair (iteration {iteration})")
+                try:
+                    result = repair_spec(
+                        spec, iteration=iteration, dq=report, etl_result=etl, llm=self.llm, conn=self.conn,
+                        schemas=self.schemas, cfg=self.cfg, ws=self.ws, profile=profile,
+                        link_columns=link_cols, log=self.log, previous_dropped=dropped,
+                    )
+                except RepairStopped:  # a check that took too long too (CheckTimedOut): the run goes on
+                    # as after undo-and-stop: no further prompt or tool result, and the build of the spec
+                    # before this iteration stands (``spec`` and the CDM are unchanged)
+                    line = (f"  repair iteration {iteration}: a check of the repair took too long, or the dry run "
+                            "after the agent run could not count an edit, or could not compile or plan a changed "
+                            "table, or the agent run failed after the repair stopped; the edits of this iteration "
+                            "are not applied and the repair loop ends")
                     try:
-                        record()
-                    except Exception as record_error:  # noqa: BLE001 - the stop is what is raised; this is logged
-                        _log_quietly("the quality stage's failure could not be recorded (%s)",
-                                     type(record_error).__name__)
-                raise
+                        self.log(line)
+                    except Exception as log_error:  # noqa: BLE001 - the stop is what happens; the line goes elsewhere
+                        _log_quietly("%s; the run's log failed (%s)", line.strip(), type(log_error).__name__)
+                    result = None
+                    break
+                except Exception as e:  # noqa: BLE001 - recorded, then raised as it is
+                    # a refused credential, a database that could not run a check (ToolStopped), or any
+                    # other error: the repair runs outside a stage of its own, so it is the quality
+                    # stage's loop that stops, and the stage is marked failed as _run_stage does
+                    error = short_error(e)
+                    for record in (lambda: self.ws.mark("quality", "failed", error=clip(error, 500)),
+                                   lambda: self.ws.audit("stage_failed", stage="quality", error=clip(error, 2000),
+                                                         during="repair")):
+                        try:
+                            record()
+                        except Exception as record_error:  # noqa: BLE001 - the stop is what is raised; this is logged
+                            _log_quietly("the quality stage's failure could not be recorded (%s)",
+                                         type(record_error).__name__)
+                    raise
+                if not result.dropped:
+                    break
+                dropped = True
+                self.log(f"  repair iteration {iteration}: the dry run refused an edit; none of this iteration's "
+                         "edits were applied")
+                if iteration >= max_iter:
+                    self.log(f"  stopping after {max_iter} repair iterations")
+                    break
+            if result is None or result.dropped:
+                break  # stopped, or the last iteration was dropped: the build of ``spec`` stands
+            spec, actions = result.spec, result.actions
             for a in actions:
                 self.log(f"  ✎ {a.target_table}.{a.target_field or '*'}: {a.change}")
             if not actions:

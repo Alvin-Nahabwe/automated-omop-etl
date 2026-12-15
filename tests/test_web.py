@@ -352,6 +352,27 @@ def test_spec_page_shows_the_design_and_changes_since_approval(site):
     assert "changed since approval" in page and "Sex code 9 (edited)" in page and 'class="add"' in page
 
 
+@pytest.mark.parametrize("name", ["vera", "rita", "olive"])  # viewer, reviewer, operator
+def test_spec_page_shows_repair_agent_edits_that_were_not_applied(site, name):
+    """Each change the repair agent recorded says in words whether it was applied: one recorded as
+    reverted (dropped after its agent run, undone after its build, or not kept after a stop) reads
+    "not applied", at every role that can open the page."""
+    from omop_agent.models import RepairAction
+
+    client, ws, *_ = site
+    kept = RepairAction(iteration=1, target_table="person", target_field="gender_concept_id", change="kept change",
+                        rationale="r", trigger="t")
+    gone = RepairAction(iteration=2, target_table="visit_occurrence", target_field="visit_start_date",
+                        change="dropped change", rationale="r", trigger="t", reverted=True)
+    ws.save_json(ws.repairs_json, [kept, gone])
+    login(client, name)
+    page = client.get("/p/demo/spec").text
+    rows = re.findall(r"<tr><td class=\"n\">\d+</td>.*?</tr>", page, re.S)
+    assert any("kept change" in r and ">applied<" in r for r in rows), rows
+    assert any("dropped change" in r and ">not applied<" in r for r in rows), rows
+    assert "<th>Status</th>" in page
+
+
 def test_spec_page_shows_key_sources_and_dedup_order(site):
     from omop_agent.models import ETLSpec, FieldMapping, TableMapping
 

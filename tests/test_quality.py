@@ -17,7 +17,7 @@ import yaml
 from conftest import complete_profile
 from omop_agent.config import ProjectConfig
 from omop_agent.db import execute, qi, scalar
-from omop_agent.llm.base import NullLLM
+from omop_agent.llm.base import NullLLM, ToolStopped
 from omop_agent.llm.replay import ReplayLLM, save_recording
 from omop_agent.models import (
     CheckResult,
@@ -30,6 +30,7 @@ from omop_agent.models import (
     TableProfile,
 )
 from omop_agent.quality import dqd_r
+from omop_agent.quality import repair
 from omop_agent.quality.checks import (
     etl_checks,
     gate,
@@ -945,10 +946,10 @@ def test_count_records_binds_values(repair_env):
     assert count({"table": "src.individuals", "group_by": ['sex"; DROP TABLE y; --']}).startswith("ERROR: src.individuals has no column")
     assert count({"table": 'src.y"; DROP TABLE y; --'}).startswith("ERROR")
     assert scalar(state.conn, f"SELECT COUNT(*) FROM {qi(state.schemas.src)}.y") == 0  # still there
-    # wrong value types come back as (redacted) database errors
+    # a wrong value type comes back as the one fixed error text
     out = count({"table": "cdm.condition_occurrence", "filters": [{"column": "condition_concept_id", "op": "=",
                                                                    "value": "abc"}]})
-    assert out.startswith("ERROR: invalid input syntax for type integer")
+    assert out == repair.COUNT_RECORDS_FAILED
     assert count({"table": "src.individuals", "filters": [{"column": "sex", "op": "="}]}).startswith(
         "ERROR: filter on sex: op '=' needs a `value`")
     assert count({"table": "src.individuals", "filters": [{"column": "sex", "op": "in"}]}).startswith("ERROR")
@@ -963,17 +964,17 @@ def test_repair_counts_and_explains_read_dates_as_the_build_does(repair_env):
     count = tools["count_records"].invoke
     assert scalar(state.conn, "SELECT '03/04/2020'::date IS NOT NULL") is True  # the server's DateStyle reads it
     on = {"table": "cdm.visit_occurrence", "filters": [{"column": "visit_start_date", "op": "=", "value": "03/04/2020"}]}
-    assert count(on).startswith("ERROR: date/time field value out of range")
+    assert count(on) == repair.COUNT_RECORDS_FAILED  # the database's error, given as the one fixed text
     iso = {"table": "cdm.visit_occurrence", "filters": [{"column": "visit_start_date", "op": "=", "value": "2020-03-04"}]}
     assert count(iso).startswith("cdm.visit_occurrence WHERE visit_start_date = '2020-03-04': n")
 
     tm = state.spec.mapping_for("death").model_copy(deep=True)
     fm = next(f for f in tm.fields if f.target_field == "death_date")
     fm.kind, fm.expression = "expression", "'03/04/2020'::date"
-    error = validate_mapping(tm, state.spec, state.conn, state.schemas, state.cfg)
+    error = validate_mapping(tm, state.spec, state.conn, state.schemas, state.cfg, events=_told())
     assert error is not None and error.startswith("EXPLAIN failed: date/time field value out of range")
     fm.expression = "'2020/03/04'::date"  # year first reads the same under every DateStyle
-    assert validate_mapping(tm, state.spec, state.conn, state.schemas, state.cfg) is None
+    assert validate_mapping(tm, state.spec, state.conn, state.schemas, state.cfg, events=_told()) is None
 
 
 @pytest.mark.postgres
@@ -1238,6 +1239,9 @@ def test_replace_table_mapping(repair_env):
 
 @pytest.mark.postgres
 def test_dry_run_guard_rejects_nulling_edit(repair_env):
+    """An edit that makes a required start date NULL is accepted during the agent run, with a note that
+    it is counted after the run; the dry run after the run (``validate_mapping`` with the mapping at
+    the start of the round) refuses it with the count."""
     from omop_agent.etl.runner import run_etl
 
     state, tools = repair_env
@@ -1245,37 +1249,51 @@ def test_dry_run_guard_rejects_nulling_edit(repair_env):
     run_etl(conn, schemas, state.spec, state.cfg)  # the id maps, as after the build the repair follows
     update = tools["update_field_mapping"].invoke
     before = state.spec
+    current = before.mapping_for("visit_occurrence")
+
+    def after_the_run() -> str | None:
+        return validate_mapping(state.spec.mapping_for("visit_occurrence"), state.spec, conn, schemas, state.cfg,
+                                old=current, events=_told())
+
     opd = int(scalar(conn, f"SELECT COUNT(*) FROM {schemas.src}.clinic_visits WHERE visit_type <> 'IPD'"))
-    # making a required start date NULL would drop records: refused, with the count
+    # making a required start date NULL would drop records: accepted as counted, refused after the run
     out = update({"target_table": "visit_occurrence", "target_field": "visit_start_date", "kind": "expression",
                   "expression": "CASE WHEN v.visit_type = 'IPD' THEN v.visit_date::date END",
                   "rationale": "only inpatient stays have a reliable date"})
-    assert out.startswith(f"REJECTED: it would drop {opd} rows of visit_occurrence"), out
-    assert "visit_occurrence.visit_start_date becomes NULL" in out
-    assert state.spec is before and state.actions == []
+    assert out.startswith("OK:") and repair.COUNTED_EDIT in out, out
+    refused = after_the_run()
+    assert refused.startswith(f"it would drop {opd} rows of visit_occurrence"), refused
+    assert "visit_occurrence.visit_start_date becomes NULL" in refused
     # also inside a replaced mapping
+    state.spec, state.actions = before, []
     tm = before.mapping_for("visit_occurrence").model_dump()
     for fm in tm["fields"]:
         if fm["target_field"] == "visit_start_date":
             fm["expression"] = "to_date(v.facility, 'DD/MM/YYYY')"  # the wrong column: no value is a date
     out = tools["replace_table_mapping"].invoke({"target_table": "visit_occurrence", "mapping_yaml": yaml.safe_dump(tm),
                                                  "rationale": "x"})
-    assert out.startswith("REJECTED: it would drop") and state.actions == []
-    # an edit that keeps every value is applied; so is one to a field that does not drop rows
+    assert out.startswith("OK:") and repair.COUNTED_EDIT in out, out
+    assert after_the_run().startswith("it would drop")
+    # an edit that keeps every value passes; so does one to a field that does not drop rows
+    state.spec, state.actions = before, []
     out = update({"target_table": "visit_occurrence", "target_field": "visit_start_date", "kind": "expression",
                   "expression": "to_date(v.visit_date, 'YYYY-MM-DD')", "rationale": "explicit template"})
     assert out.startswith("OK:"), out
+    assert after_the_run() is None
+    state.spec, state.actions = before, []
     out = update({"target_table": "visit_occurrence", "target_field": "visit_start_datetime", "kind": "expression",
                   "expression": "CASE WHEN v.visit_type = 'IPD' THEN v.visit_date::timestamp END", "rationale": "x"})
-    assert out.startswith("OK:"), out
+    assert out.startswith("OK:") and repair.UNCOUNTED_EDIT in out, out
+    assert after_the_run() is None
     # a constant NULL drops every row too
+    state.spec, state.actions = before, []
     out = update({"target_table": "visit_occurrence", "target_field": "visit_start_date", "kind": "constant",
                   "expression": "NULL", "rationale": "x"})
-    assert out.startswith("REJECTED: it would drop"), out
+    assert out.startswith("OK:"), out
+    assert after_the_run().startswith("it would drop")
+    state.spec, state.actions = before, []
     # with the source alias renamed, the old value does not fit the new mapping: the records of the
     # two cannot be paired, and the edit is refused
-    import omop_agent.quality.repair as repair
-
     current = state.spec.mapping_for("visit_occurrence")
     renamed = yaml.safe_load(yaml.safe_dump(current.model_dump()).replace("v.", "q."))
     renamed["source"]["alias"] = "q"
@@ -1326,6 +1344,24 @@ def test_dry_run_guard_rejects_invented_values(repair_env):
                   "expression": "EXTRACT(YEAR FROM COALESCE(to_date(i.dob, 'DD/MM/YYYY'), to_date(i.dob, 'YYYY-MM-DD')))::int",
                   "rationale": "x"})
     assert out.startswith("OK:"), out
+
+
+class _Told:
+    """Where ``validate_mapping`` reports what its guards could not judge, kept for a test."""
+
+    def __init__(self) -> None:
+        self.failed: list[tuple] = []
+        self.skipped: list[tuple] = []
+
+    def guard_failed(self, guard, table, field, error, cause, plan_error=None) -> None:
+        self.failed.append((guard, table, field, error, cause, plan_error))
+
+    def guard_skipped(self, guard, table) -> None:
+        self.skipped.append((guard, table))
+
+
+def _told() -> _Told:
+    return _Told()
 
 
 def _with_field(tm, field: str, expression: str, kind: str | None = None):
@@ -1401,7 +1437,8 @@ def test_dry_run_guards_give_the_same_answer_below_k(repair_env, k):
                    open_ids, "it would close {k} open episodes of observation_period on their start date"),
     }
     for what, (old, edit, ids, refusal) in cases.items():
-        answers = {n: validate_mapping(edit(ids[:n]), spec, conn, schemas, cfg, old=old) for n in (0, 1, k - 1, k)}
+        answers = {n: validate_mapping(edit(ids[:n]), spec, conn, schemas, cfg, old=old, events=_told())
+                   for n in (0, 1, k - 1, k)}
         assert answers[0] is None, (what, answers)
         assert answers[1] == answers[0] and answers[k - 1] == answers[0], (what, answers)
         assert answers[k] is not None and answers[k].startswith(refusal.format(k=k)), (what, answers)
@@ -1416,12 +1453,13 @@ def test_dry_run_guards_give_the_same_answer_below_k(repair_env, k):
 
     unpaired = repair._unpaired_issue("visit_occurrence", "visit_start_date")
     for n in (0, 1, k - 1, k):
-        assert validate_mapping(renamed_edit(visits[:n]), spec, conn, schemas, cfg, old=visit_tm) == unpaired, n
+        assert validate_mapping(renamed_edit(visits[:n]), spec, conn, schemas, cfg, old=visit_tm,
+                                events=_told()) == unpaired, n
 
     # a placeholder exit date shared by at least k episodes may become NULL, and one real exit more
     # (fewer than k) does not change the answer
     def opened(ids) -> str | None:
-        return validate_mapping(cases["opened"][1](ids), spec, conn, schemas, cfg, old=period)
+        return validate_mapping(cases["opened"][1](ids), spec, conn, schemas, cfg, old=period, events=_told())
 
     assert opened(placeholder_ids) is None
     assert opened(placeholder_ids + real_exit[:1]) is None
@@ -1435,7 +1473,7 @@ def test_dry_run_guards_give_the_same_answer_below_k(repair_env, k):
         subquery = (f"(SELECT max(w.visit_date::date) FROM {{src}}.clinic_visits w "
                     f"WHERE w.visit_id IN ({_listed(ids)}))")
         new = _with_field(visit_tm, "visit_start_date", f"COALESCE(v.visit_date::date, {subquery})")
-        return validate_mapping(new, spec, conn, schemas, cfg, old=visit_tm)
+        return validate_mapping(new, spec, conn, schemas, cfg, old=visit_tm, events=_told())
 
     answers = {n: filled(visits[:n]) for n in (0, 1, k - 1, k)}
     assert len(set(answers.values())) == 1 and answers[0] is not None, answers
@@ -1445,7 +1483,9 @@ def test_dry_run_guards_give_the_same_answer_below_k(repair_env, k):
 @pytest.mark.postgres
 def test_filled_guard_fails_closed(repair_env, monkeypatch):
     """The check that a required field gets no value of its own refuses the edit, with a fixed text
-    (no error text, no count), when it cannot decide: its probe fails to build, errors or times out."""
+    (no error text, no count), when it cannot decide: its probe fails to build, or errors on what it
+    computes. A probe that the database cancels at its statement timeout ends the repair loop
+    (RepairStopped), and the model is told nothing."""
     import omop_agent.etl.compiler as compiler
     import omop_agent.quality.repair as repair
 
@@ -1472,11 +1512,12 @@ def test_filled_guard_fails_closed(repair_env, monkeypatch):
     # it errors
     errors = guard("COALESCE(v.visit_date::date, (1 / 0)::text::date)")
     assert errors is not None and "cannot judge" in errors and "division" not in errors, errors
-    # it times out
+    # it times out: the repair loop ends
     monkeypatch.setattr(repair, "COUNT_TIMEOUT_MS", 300)
-    slow = guard("COALESCE(v.visit_date::date, DATE '2000-01-01' + "
-                 "(SELECT count(*) FROM generate_series(1, 200000000))::int)")
-    assert slow == errors, slow
+    with pytest.raises(repair.RepairStopped) as stop:
+        guard("COALESCE(v.visit_date::date, DATE '2000-01-01' + "
+              "(SELECT count(*) FROM generate_series(1, 200000000))::int)")
+    assert not isinstance(stop.value, ToolStopped) and stop.value.error == "QueryCanceled"
     # its probe cannot be built
     monkeypatch.setattr(repair, "COUNT_TIMEOUT_MS", 60_000)
 
@@ -1593,10 +1634,11 @@ SLOW = "(SELECT count(*) * 0 FROM generate_series(1, 500000 + length({a}.{c}))):
 
 @pytest.mark.postgres
 def test_dry_run_counts_that_cannot_run_refuse_the_edit(repair_env, monkeypatch, tmp_path):
-    """A dry-run count that fails or times out refuses the edit with one fixed text (no error text, no
-    count); the failure is written to the run's log and the audit log by
-    error type only, never sent to the model. A failure that is not the database's (a bug) refuses the
-    edit too, and the model gets no error text."""
+    """A dry-run count that fails on what it computes refuses the edit with one fixed text (no error
+    text, no count) and stops the repair; the failure is written to the run's log and the audit log by
+    error type only, never sent to the model. A count that the database cancels at its statement
+    timeout ends the repair loop (RepairStopped). A failure that is not the database's (a bug) refuses the edit too, and the
+    model gets no error text."""
     import omop_agent.etl.compiler as compiler
     import omop_agent.quality.repair as repair
     from omop_agent.etl.runner import run_etl
@@ -1619,51 +1661,57 @@ def test_dry_run_counts_that_cannot_run_refuse_the_edit(repair_env, monkeypatch,
     fixed = repair._uncounted_issue("visit_occurrence", "visit_start_date")
     assert "could not count" in fixed and not re.search(r"\d", fixed), fixed
     # the counts run, and decide
-    assert validate_mapping(drop(visits[:50], "0"), state.spec, conn, schemas, cfg, old=visit_tm).startswith(
+    assert validate_mapping(drop(visits[:50], "0"), state.spec, conn, schemas, cfg, old=visit_tm, events=_told()).startswith(
         "it would drop 50 rows")
     monkeypatch.setattr(repair, "COUNT_TIMEOUT_MS", 400)
-    # they time out: refused, whatever the edit drops
+    # they time out: the repair loop ends, whatever the edit drops
     for n in (0, 1, 50):
-        assert validate_mapping(drop(visits[:n]), state.spec, conn, schemas, cfg, old=visit_tm) == fixed, n
-    # after an alias rename the records cannot be paired: refused for that reason, slow or not
+        with pytest.raises(repair.RepairStopped) as stop:
+            validate_mapping(drop(visits[:n]), state.spec, conn, schemas, cfg, old=visit_tm, events=state)
+        assert not isinstance(stop.value, ToolStopped) and stop.value.error == "QueryCanceled", n
+    # after an alias rename the records cannot be paired: refused for that reason
     renamed = type(visit_tm).model_validate(
         yaml.safe_load(yaml.safe_dump(visit_tm.model_dump()).replace("v.", "q.")) | {"source": {
             "table": visit_tm.source.table, "alias": "q"}})
-    assert validate_mapping(drop(visits[:1], SLOW.format(a="q", c="visit_id"), renamed, "q"), state.spec, conn,
-                            schemas, cfg, old=visit_tm) == repair._unpaired_issue("visit_occurrence", "visit_start_date")
+    assert validate_mapping(drop(visits[:1], "0", renamed, "q"), state.spec, conn, schemas, cfg, old=visit_tm,
+                            events=state) == repair._unpaired_issue("visit_occurrence", "visit_start_date")
     # an open end
     opened = _with_field(period, end, f"CASE WHEN r.end_date IS NOT NULL AND {slow_r} = 0 THEN NULL "
                                       "ELSE r.end_date::date END")
-    assert validate_mapping(opened, state.spec, conn, schemas, cfg, old=period) == repair._uncounted_issue(
-        "observation_period", end)
-    assert not state.stopped
-    validate_mapping(opened, state.spec, conn, schemas, cfg, old=period, events=state)  # it stops the repair
-    assert state.stopped and [(e["guard"], e["cause"]) for e in state.ws.read_audit()
-                              if e["event"] == "repair_guard_failed"] == [("open episodes", "count_failed")]
+    with pytest.raises(repair.RepairStopped) as stop:
+        validate_mapping(opened, state.spec, conn, schemas, cfg, old=period, events=state)
+    assert not isinstance(stop.value, ToolStopped)
+    monkeypatch.setattr(repair, "COUNT_TIMEOUT_MS", 60_000)
+    # a count that fails on what it computes refuses the edit with the fixed text and stops the repair;
+    # the failure is logged and audited by its type
+    failing = (f"CASE WHEN v.visit_id IN ({_listed(visits[:50])}) THEN NULL "
+               "ELSE v.visit_date::date + 1 / (length(v.visit_id) - length(v.visit_id)) END")
+    assert validate_mapping(_with_field(visit_tm, "visit_start_date", failing), state.spec, conn, schemas, cfg,
+                            old=visit_tm, events=state) == fixed
+    assert state.stopped
     state.stopped = False
-    # through the tool: refused, and the repair stops there (no answer to the model); the failure is
-    # logged and audited by its type
+    # through the tool: accepted as counted during the run; the count after the run fails, which stops
+    # the repair
     before = state.spec
-    with pytest.raises(repair.RepairStopped):
-        tools["update_field_mapping"].invoke({
-            "target_table": "visit_occurrence", "target_field": "visit_start_date", "kind": "expression",
-            "expression": f"CASE WHEN v.visit_id IN ({_listed(visits[:50])}) THEN NULL ELSE v.visit_date::date + {slow_v} END",
-            "rationale": "x"})
-    assert state.spec is before and state.actions == []
+    out = tools["update_field_mapping"].invoke({
+        "target_table": "visit_occurrence", "target_field": "visit_start_date", "kind": "expression",
+        "expression": failing, "rationale": "x"})
+    assert out.startswith("OK:") and repair.COUNTED_EDIT in out and not state.stopped, out
+    assert repair.end_of_round(state, before) == [("visit_occurrence", "dry run")] and state.stopped
+    state.spec, state.actions = before, []
     failed = [e for e in state.ws.read_audit() if e["event"] == "repair_guard_failed"]
-    assert failed and {(e["error"], e["cause"]) for e in failed} == {("QueryCanceled", "count_failed")}, failed
+    assert failed and {(e["error"], e["cause"]) for e in failed} == {("DivisionByZero", "count_failed")}, failed
     assert all(set(e) <= {"ts", "event", "iteration", "guard", "table", "field", "error", "cause"} for e in failed), failed
-    assert any("QueryCanceled" in line for line in lines), lines
-    with pytest.raises(repair.RepairStopped):  # and every later call of that repair
+    assert any("DivisionByZero" in line for line in lines), lines
+    with pytest.raises(repair.RepairStopped):  # a stopped repair answers no call (kept as a defence)
         tools["get_cdm_table"].invoke({"table": "visit_occurrence"})
     state.stopped = False  # a new repair
-    monkeypatch.setattr(repair, "COUNT_TIMEOUT_MS", 60_000)
 
     # a current mapping is taken as never loaded only when it cannot be planned: an EXPLAIN that fails
     # otherwise (a lock, a timeout) leaves the edit counted
     plans = repair._plans
     monkeypatch.setattr(repair, "_plans", lambda *args: None)
-    assert validate_mapping(drop(visits[:50], "0"), state.spec, conn, schemas, cfg, old=visit_tm).startswith(
+    assert validate_mapping(drop(visits[:50], "0"), state.spec, conn, schemas, cfg, old=visit_tm, events=_told()).startswith(
         "it would drop 50 rows")
     monkeypatch.setattr(repair, "_plans", plans)
     # the counts cannot be built: refused the same way
@@ -1671,7 +1719,7 @@ def test_dry_run_counts_that_cannot_run_refuse_the_edit(repair_env, monkeypatch,
         raise compiler.CompileError("no counts for 'Nakato Sarah'")
 
     monkeypatch.setattr(compiler, "nulling_count_sql", unbuilt)
-    unbuilt_text = validate_mapping(drop(visits[:1], "0"), state.spec, conn, schemas, cfg, old=visit_tm)
+    unbuilt_text = validate_mapping(drop(visits[:1], "0"), state.spec, conn, schemas, cfg, old=visit_tm, events=_told())
     assert unbuilt_text == repair._uncounted_issue("visit_occurrence") and "Nakato" not in unbuilt_text
     # a bug: it is not hidden (the guard raises), and the model gets its type only
     def bug(*args, **kwargs):
@@ -1679,7 +1727,7 @@ def test_dry_run_counts_that_cannot_run_refuse_the_edit(repair_env, monkeypatch,
 
     monkeypatch.setattr(compiler, "nulling_count_sql", bug)
     with pytest.raises(AttributeError):
-        validate_mapping(drop(visits[:1], "0"), state.spec, conn, schemas, cfg, old=visit_tm)
+        validate_mapping(drop(visits[:1], "0"), state.spec, conn, schemas, cfg, old=visit_tm, events=_told())
     out = tools["update_field_mapping"].invoke({
         "target_table": "visit_occurrence", "target_field": "visit_start_date", "kind": "expression",
         "expression": "to_date(v.visit_date, 'YYYY-MM-DD')", "rationale": "x"})
@@ -1706,9 +1754,9 @@ def _probe(vid: str, vtype: str) -> str:
 
 @pytest.mark.postgres
 def test_a_count_that_fails_at_run_time_stops_the_repair(repair_env, tmp_path):
-    """A dry-run count that fails while it runs refuses the edit and stops the repair at once: the
-    model gets no tool result for that call and no further turn. The same edit is run where the count
-    fails and where it runs; up to the failing call the model is told the same in both."""
+    """A dry-run count that fails while it runs, after the agent run, refuses the round and stops the
+    repair. The same edit is run where the count fails and where it runs: the model is told the same
+    in both, call by call, and the run goes on to its end in both."""
     import omop_agent.quality.repair as repair
     from omop_agent.etl.runner import run_etl
     from test_openai_compatible import Server, call, llm_for, reply
@@ -1721,7 +1769,7 @@ def test_a_count_that_fails_at_run_time_stops_the_repair(repair_env, tmp_path):
     vid, vtype = row["visit_id"], row["visit_type"]
     other = conn.execute(f"SELECT min(visit_type) AS t FROM {src}.clinic_visits WHERE visit_type <> %s",
                          [vtype]).fetchone()["t"]
-    spec, told, asked, stops = state.spec, {}, {}, {}
+    spec, told, asked, refused = state.spec, {}, {}, {}
     for value in (vtype, other):
         state.spec, state.actions, state.stopped = spec, [], False
         state.ws = Workspace(tmp_path / f"ws_{value}")
@@ -1734,33 +1782,31 @@ def test_a_count_that_fails_at_run_time_stops_the_repair(repair_env, tmp_path):
             reply("", [call("get_table_mapping", {"target_table": "visit_occurrence"}, "c4")], finish="tool_calls"),
             reply("done"),
         )
-        try:
-            llm_for(server, state.ws).run_agent(stage="repair", key="iteration:1", system="s", prompt="p",
-                                                tools=build_repair_tools(state))
-            stops[value] = False
-        except repair.RepairStopped:
-            stops[value] = True
-        told[value] = [(m["tool_call_id"], m["content"]) for m in server.requests[-1]["messages"] if m["role"] == "tool"]
+        llm_for(server, state.ws).run_agent(stage="repair", key="iteration:1", system="s", prompt="p",
+                                            tools=build_repair_tools(state))
+        # the edit's own text is echoed back; it is what the model wrote, so it is set aside here
+        told[value] = [(m["tool_call_id"], m["content"].replace(f"v.visit_type = '{value}'", "v.visit_type = <t>"))
+                       for m in server.requests[-1]["messages"] if m["role"] == "tool"]
         asked[value] = len(server.requests)
-        if stops[value]:
-            assert state.spec is spec and state.actions == []
+        refused[value] = (repair.end_of_round(state, spec), state.stopped)
+        if state.stopped:
             (failed,) = [e for e in state.ws.read_audit() if e["event"] == "repair_guard_failed"]
             assert (failed["cause"], failed["error"], failed["table"]) == ("count_failed", "DivisionByZero",
                                                                          "visit_occurrence"), failed
             assert vid not in json.dumps(failed) and value not in json.dumps(failed)
-    # where the count failed: the model was asked twice, and told only the result before the edit
-    assert stops == {vtype: True, other: False} and asked == {vtype: 2, other: 4}
-    assert [i for i, _ in told[vtype]] == ["c1"] and told[vtype] == told[other][:1]
-    # where it ran: the edit was answered and the run went on
-    assert told[other][1][0] == "c2" and told[other][1][1].startswith("OK:")
+    # the run is the same call by call whether or not the count fails after it
+    assert asked == {vtype: 4, other: 4} and told[vtype] == told[other]
+    assert [i for i, _ in told[vtype]] == ["c1", "c2", "c3", "c4"] and told[vtype][1][1].startswith("OK:")
+    # only after the run does the count fail, and the round is refused and the repair stopped
+    assert refused == {vtype: ([("visit_occurrence", "dry run")], True), other: ([], False)}
 
 
 @pytest.mark.postgres
 def test_a_count_that_fails_stops_the_repair_when_nothing_can_be_recorded(repair_env, monkeypatch, tmp_path):
-    """The stop does not depend on recording it: with every audit write failing (a full disk), a
-    dry-run count that fails while it runs still ends the run at that call, the model is sent no
-    further request, and the repair raises ``RepairStopped`` (the loop's own failure to log the call
-    does not replace it), so the pipeline goes on as after undo-and-stop."""
+    """The stop does not depend on recording it: with every audit write failing (a full disk) from the
+    end of the agent run on, a dry-run count that fails after the run still stops the repair loop, nothing of the
+    round is kept, and the repair raises ``RepairStopped`` (the failure to record it does not replace it), so the pipeline
+    goes on as after undo-and-stop."""
     import errno
 
     import omop_agent.quality.repair as repair
@@ -1785,22 +1831,36 @@ def test_a_count_that_fails_stops_the_repair_when_nothing_can_be_recorded(repair
         TableLoadResult(target_table="visit_occurrence", step="05_visit_occurrence", error=NOT_NULL_ERROR,
                         sql="INSERT INTO cdm.visit_occurrence ...", source_rows=900)])
 
-    def full(*args, **kwargs):
-        raise OSError(errno.ENOSPC, "No space left on device")
+    # the disk fills once the agent run is over, as the dry run of the round starts
+    real_audit, real_end, filled = Workspace.audit, repair.end_of_round, []
+
+    def full(self, *args, **kwargs):
+        if filled:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_audit(self, *args, **kwargs)
+
+    def end_of_round(*args, **kwargs):
+        filled.append(True)
+        return real_end(*args, **kwargs)
 
     monkeypatch.setattr(Workspace, "audit", full)
+    monkeypatch.setattr(repair, "end_of_round", end_of_round)
     with pytest.raises(repair.RepairStopped):
         repair_spec(state.spec, iteration=1, dq=None, etl_result=etl, llm=llm_for(server, ws), conn=conn,
                     schemas=state.schemas, cfg=state.cfg, ws=ws, profile=None, link_columns={})
-    assert len(server.requests) == 2
-    assert not ws.spec_yaml.exists() and not ws.repairs_json.exists()
+    assert len(server.requests) == 4
+    # the spec is not written; the round's edit is recorded only as not applied
+    assert not ws.spec_yaml.exists()
+    assert [a.reverted for a in ws.load_json_list(ws.repairs_json, repair.RepairAction)] == [True]
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("error", ["OperationalError", "RuntimeError"])
+@pytest.mark.parametrize("error", ["UndefinedTable", "RuntimeError"])
 def test_a_failed_count_whose_plan_cannot_be_told_stops_the_repair(repair_env, monkeypatch, tmp_path, caplog, error):
-    """After a count fails while it runs, an error of the dry run while telling whether the count
-    plans leaves the outcome a count that could not run: the edit is refused and the repair stops."""
+    """After a count fails while it runs (after the agent run), an error of the dry run while telling
+    whether the count plans (one about its SQL, or a bug) leaves the outcome a count that could not
+    run: the round is refused and the repair stops. (A database that cannot tell it stops the run:
+    tests/test_repair_rounds.py.)"""
     import psycopg
 
     import omop_agent.quality.repair as repair
@@ -1811,20 +1871,21 @@ def test_a_failed_count_whose_plan_cannot_be_told_stops_the_repair(repair_env, m
     state.ws = Workspace(tmp_path / "ws")
 
     def setup_fails(*args, **kwargs):
-        raise (psycopg.OperationalError if error == "OperationalError" else RuntimeError)("cannot tell AL 20/120 tabs")
+        raise (psycopg.errors.UndefinedTable if error == "UndefinedTable" else RuntimeError)("cannot tell AL 20/120 tabs")
 
     monkeypatch.setattr(repair, "_never_loaded", lambda *args, **kwargs: False)
-    monkeypatch.setattr(repair, "_guard_count", lambda *args, **kwargs: (None, "QueryCanceled"))
+    monkeypatch.setattr(repair, "_guard_count", lambda *args, **kwargs: (None, "DivisionByZero"))
     monkeypatch.setattr(repair, "_plans", setup_fails)
     spec = state.spec
-    with pytest.raises(repair.RepairStopped):
-        tools["update_field_mapping"].invoke({
-            "target_table": "visit_occurrence", "target_field": "visit_start_date", "kind": "expression",
-            "expression": "v.visit_date::date + 0", "rationale": "x"})
-    assert state.stopped and state.spec is spec and state.actions == []
+    out = tools["update_field_mapping"].invoke({
+        "target_table": "visit_occurrence", "target_field": "visit_start_date", "kind": "expression",
+        "expression": "v.visit_date::date + 0", "rationale": "x"})
+    assert out.startswith("OK:") and not state.stopped, out
+    assert repair.end_of_round(state, spec) == [("visit_occurrence", "dry run")]
+    assert state.stopped
     audit = state.ws.read_audit()
     (failed,) = [e for e in audit if e["event"] == "repair_guard_failed"]
-    assert (failed["cause"], failed["error"], failed.get("plan_error")) == ("count_failed", "QueryCanceled", error)
+    assert (failed["cause"], failed["error"], failed.get("plan_error")) == ("count_failed", "DivisionByZero", error)
     assert not [e for e in audit if e["event"] == "repair_tool_failed"]
     # why the plan could not be told is logged and audited, by the error's type only
     assert any(error in r.getMessage() for r in caplog.records), [r.getMessage() for r in caplog.records]
@@ -1833,11 +1894,13 @@ def test_a_failed_count_whose_plan_cannot_be_told_stops_the_repair(repair_env, m
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("error", ["InsufficientPrivilege", "UndefinedTable"])
+@pytest.mark.parametrize("error", ["InsufficientPrivilege", "OperationalError", "UndefinedTable"])
 def test_a_dry_run_setup_error_refuses_the_edit(repair_env, monkeypatch, tmp_path, error):
-    """An error of the dry run's own setup (not of the EXPLAIN of the current mapping) is not taken
-    to mean that the current mapping never loaded a record: it refuses the edit, and the model gets
-    the error's type only."""
+    """An error of the dry run's own setup (not of the check of the current mapping's SQL) is not
+    taken to mean that the current mapping never loaded a record. One about the setup's SQL refuses
+    the edit, and the model gets the error's type only; one the database raises for any other reason
+    (a refused permission of the role the checks run as, a lost connection) stops the run
+    (ToolStopped)."""
     import psycopg
 
     import omop_agent.quality.repair as repair
@@ -1867,10 +1930,17 @@ def test_a_dry_run_setup_error_refuses_the_edit(repair_env, monkeypatch, tmp_pat
     monkeypatch.setattr(repair, "apply_session", apply_session)
     monkeypatch.setattr(repair, "_never_loaded", never_loaded)
     before = state.spec
-    out = tools["update_field_mapping"].invoke({
-        "target_table": "visit_occurrence", "target_field": "visit_start_date", "kind": "expression",
-        "expression": f"CASE WHEN v.visit_id IN ({_listed(visits[:50])}) THEN NULL ELSE v.visit_date::date END",
-        "rationale": "x"})
+    edit = {"target_table": "visit_occurrence", "target_field": "visit_start_date", "kind": "expression",
+            "expression": f"CASE WHEN v.visit_id IN ({_listed(visits[:50])}) THEN NULL ELSE v.visit_date::date END",
+            "rationale": "x"}
+    if error != "UndefinedTable":
+        with pytest.raises(ToolStopped) as stop:
+            tools["update_field_mapping"].invoke(edit)
+        assert error in str(stop.value) and "Nakato" not in str(stop.value)
+        assert state.spec is before and state.actions == []
+        assert not [e for e in state.ws.read_audit() if e["event"] in ("repair_tool_failed", "repair_guard_skipped")]
+        return
+    out = tools["update_field_mapping"].invoke(edit)
     assert out.startswith(f"ERROR: update_field_mapping failed ({error})") and "Nakato" not in out, out
     assert state.spec is before and state.actions == []
     events = state.ws.read_audit()
@@ -1881,14 +1951,16 @@ def test_a_dry_run_setup_error_refuses_the_edit(repair_env, monkeypatch, tmp_pat
 @pytest.mark.postgres
 def test_never_loaded_only_when_the_current_mapping_names_what_is_not_there(repair_env, monkeypatch, tmp_path):
     """A current mapping is taken as never having loaded a record only when it does not compile, or
-    its EXPLAIN finds a name that is not there; then the edit is not counted, and that is logged and
-    audited (``repair_guard_skipped``). An EXPLAIN that waits on a lock until it times out leaves the
-    edit counted; a count whose plan times out gets the text of a count that could not run."""
+    its SQL names something that is not there; then the edit is not counted, and that is logged and
+    audited (``repair_guard_skipped``). A check of the current mapping's SQL that waits on a lock until
+    it times out is not the mapping's failure: it ends the repair loop (RepairStopped), before or after
+    the count, and is never taken for a mapping that never loaded."""
     import psycopg
 
     import omop_agent.quality.repair as repair
     from conftest import DB_URL
     from omop_agent.etl.runner import run_etl
+    from omop_agent.llm.base import ToolStopped
 
     state, _ = repair_env
     conn, schemas, cfg, src = state.conn, state.schemas, state.cfg, state.schemas.src
@@ -1906,7 +1978,7 @@ def test_never_loaded_only_when_the_current_mapping_names_what_is_not_there(repa
     real = repair._never_loaded
     monkeypatch.setattr(repair, "COUNT_TIMEOUT_MS", 1500)
     try:
-        # the current mapping's EXPLAIN waits on a lock and times out: it is counted, not passed
+        # the check of the current mapping's SQL waits on a lock and times out: the repair loop ends
         def locked(*args, **kwargs):
             holder.execute(f"LOCK TABLE {qi(src)}.clinic_visits IN ACCESS EXCLUSIVE MODE")
             try:
@@ -1915,16 +1987,19 @@ def test_never_loaded_only_when_the_current_mapping_names_what_is_not_there(repa
                 holder.rollback()
 
         monkeypatch.setattr(repair, "_never_loaded", locked)
-        assert validate_mapping(drop, state.spec, conn, schemas, cfg, old=visit_tm).startswith("it would drop 50 rows")
-        # the count, and then its plan, time out: the text of a count that could not run
+        with pytest.raises(repair.RepairStopped) as stop:
+            validate_mapping(drop, state.spec, conn, schemas, cfg, old=visit_tm, events=_told())
+        assert not isinstance(stop.value, ToolStopped)
+        # the count, and then the check of its SQL, time out: the repair loop ends
         def locked_after(*args, **kwargs):
             result = real(*args, **kwargs)
             holder.execute(f"LOCK TABLE {qi(src)}.clinic_visits IN ACCESS EXCLUSIVE MODE")
             return result
 
         monkeypatch.setattr(repair, "_never_loaded", locked_after)
-        assert validate_mapping(drop, state.spec, conn, schemas, cfg, old=visit_tm) == repair._uncounted_issue(
-            "visit_occurrence", "visit_start_date")
+        with pytest.raises(repair.RepairStopped) as stop:
+            validate_mapping(drop, state.spec, conn, schemas, cfg, old=visit_tm, events=_told())
+        assert not isinstance(stop.value, ToolStopped)
         holder.rollback()
     finally:
         holder.rollback()
@@ -1944,8 +2019,9 @@ def test_never_loaded_only_when_the_current_mapping_names_what_is_not_there(repa
 
 @pytest.mark.postgres
 def test_a_privilege_error_from_the_current_mapping_plan_is_not_never_loaded(repair_env, monkeypatch):
-    """An EXPLAIN of the current mapping that fails for want of a privilege does not mean the mapping
-    never loaded a record: the edit is counted, not let through."""
+    """A check of the current mapping's SQL (``_plans``) that fails for want of a privilege does not
+    mean the mapping never loaded a record: the edit is not let through, and the run stops
+    (ToolStopped), as for any database that cannot run a check."""
     import psycopg
 
     import omop_agent.quality.repair as repair
@@ -1964,20 +2040,24 @@ def test_a_privilege_error_from_the_current_mapping_plan_is_not_never_loaded(rep
     real, seen = repair.execute, []
 
     def execute(c, stmt, *args, **kwargs):
-        if stmt == "EXPLAIN\n" + old_sql:
+        if stmt.startswith("PREPARE ") and stmt.endswith(" AS\n" + old_sql):
             seen.append(stmt)
             raise psycopg.errors.InsufficientPrivilege("permission denied")
         return real(c, stmt, *args, **kwargs)
 
     monkeypatch.setattr(repair, "execute", execute)
-    assert validate_mapping(drop, state.spec, conn, schemas, cfg, old=visit_tm).startswith("it would drop 50 rows")
+    from omop_agent.llm.base import ToolStopped
+
+    with pytest.raises(ToolStopped):
+        validate_mapping(drop, state.spec, conn, schemas, cfg, old=visit_tm, events=_told())
     assert seen
 
 
 @pytest.mark.postgres
 def test_identity_edits_are_relaxed_only_for_a_mapping_that_never_loaded(repair_env, monkeypatch):
-    """A changed person key is refused unless the current mapping never loaded a record. An EXPLAIN of
-    the current mapping that fails otherwise (a timeout) does not relax the refusal."""
+    """A changed person key is refused unless the current mapping never loaded a record. A check of
+    the current mapping's SQL that the database cancels at a statement timeout does not relax the
+    refusal: it ends the repair loop (RepairStopped), and the edit is not applied."""
     import psycopg
 
     import omop_agent.quality.repair as repair
@@ -1990,18 +2070,25 @@ def test_identity_edits_are_relaxed_only_for_a_mapping_that_never_loaded(repair_
     visit_tm = state.spec.mapping_for("visit_occurrence")
     person = next(f for f in visit_tm.fields if f.kind == "person_id")
     old_sql = compile_table(visit_tm, state.spec, schemas, etl=cfg.etl).rstrip().rstrip(";")
-    real = repair.execute
+    real, seen = repair.execute, []
 
     def execute(c, stmt, *args, **kwargs):
-        if stmt == "EXPLAIN\n" + old_sql:
+        if stmt.startswith("PREPARE ") and stmt.endswith(" AS\n" + old_sql):
+            seen.append(stmt)
             raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
         return real(c, stmt, *args, **kwargs)
 
     monkeypatch.setattr(repair, "execute", execute)
-    out = tools["update_field_mapping"].invoke({
-        "target_table": "visit_occurrence", "target_field": person.target_field, "kind": "person_id",
-        "expression": f"{person.expression} || ''", "rationale": "x"})
-    assert out.startswith("REJECTED:") and "Who exists in the CDM" in out, out
+    from omop_agent.llm.base import ToolStopped
+
+    before = state.spec
+    with pytest.raises(repair.RepairStopped) as stop:
+        tools["update_field_mapping"].invoke({
+            "target_table": "visit_occurrence", "target_field": person.target_field, "kind": "person_id",
+            "expression": f"{person.expression} || ''", "rationale": "x"})
+    assert not isinstance(stop.value, ToolStopped)
+    assert state.spec is before and state.actions == []
+    assert seen
 
 
 def test_repair_prompt_states_the_dry_run_rule():
@@ -2088,10 +2175,11 @@ def test_repair_spec_replay(staged, tmp_path):
                         sql="INSERT INTO cdm.visit_occurrence ...", source_rows=900),
     ])
     llm = ReplayLLM(replay_dir, ws)
-    new_spec, actions = repair_spec(spec, iteration=1, dq=None, etl_result=etl, llm=llm, conn=conn, schemas=schemas,
-                                    cfg=cfg, ws=ws, profile=None, link_columns={})
+    new_spec, actions, dropped = repair_spec(spec, iteration=1, dq=None, etl_result=etl, llm=llm, conn=conn,
+                                             schemas=schemas, cfg=cfg, ws=ws, profile=None, link_columns={})
 
     (action,) = actions
+    assert not dropped
     assert action.target_field == "visit_end_date" and action.trigger == "etl:05_visit_occurrence"
     fm = next(f for f in new_spec.mapping_for("visit_occurrence").fields if f.target_field == "visit_end_date")
     assert fm.expression == VISIT_END_FIX
@@ -2113,7 +2201,7 @@ def test_repair_spec_replay(staged, tmp_path):
     # replaying the same repair on the repaired spec changes nothing and leaves a reviewer's edits alone
     reviewed = "# reviewed by a human\n" + ws.spec_yaml.read_text()
     ws.spec_yaml.write_text(reviewed)
-    same_spec, no_actions = repair_spec(new_spec, iteration=1, dq=None, etl_result=etl, llm=llm, conn=conn,
+    same_spec, no_actions, _ = repair_spec(new_spec, iteration=1, dq=None, etl_result=etl, llm=llm, conn=conn,
                                         schemas=schemas, cfg=cfg, ws=ws, profile=None, link_columns={})
     assert no_actions == [] and same_spec == new_spec and ws.spec_yaml.read_text() == reviewed
     unchanged = [json.loads(p.read_text()) for p in sorted((ws.root / "llm_calls").glob("*repair*.json"))][-1]
@@ -2130,7 +2218,7 @@ def test_repair_spec_replay(staged, tmp_path):
             "expression": "CASE WHEN d.icd10 ~ '^[A-Z][0-9]{3}$' THEN substr(d.icd10,1,3)||'.'||substr(d.icd10,4) "
                           "ELSE d.icd10 END",
             "vocabulary": "ICD10", "rationale": "normalise codes written without the dot"}}]})
-    new_spec2, actions2 = repair_spec(new_spec, iteration=2, dq=dq, etl_result=None, llm=llm, conn=conn,
+    new_spec2, actions2, _ = repair_spec(new_spec, iteration=2, dq=dq, etl_result=None, llm=llm, conn=conn,
                                       schemas=schemas, cfg=cfg, ws=ws, profile=None, link_columns={})
     assert actions2[0].trigger == "standardConceptRecordCompleteness.condition_occurrence.condition_concept_id"
     assert [r["iteration"] for r in json.loads(ws.repairs_json.read_text())] == [1, 2]
@@ -2218,9 +2306,10 @@ def _repair_raising(state, monkeypatch, ws, scenario, log=None):
 @pytest.mark.postgres
 @pytest.mark.parametrize("scenario", ["runtime", "stop_llmerror", "stop_unavail"])
 def test_repair_spec_sorts_what_the_agent_run_raises(repair_env, monkeypatch, tmp_path, scenario):
-    """What the model run raises: an error that is neither the model's nor a stop is raised as it is
-    and nothing is written; after a stop, even the model's own errors end the repair as a stop, with
-    the iteration's edits recorded as reverted and the spec not written."""
+    """What the model run raises: an error that is neither the model's nor a stop is raised as it is,
+    after the iteration's edits are recorded as reverted, and nothing else is written; after a stop,
+    even the model's own errors end the repair as a stop, with the iteration's edits recorded as
+    reverted and the spec not written."""
     import omop_agent.quality.repair as repair
 
     state, _ = repair_env
@@ -2232,11 +2321,9 @@ def test_repair_spec_sorts_what_the_agent_run_raises(repair_env, monkeypatch, tm
     if scenario != "runtime":  # the model's error is kept as the stop's cause
         assert type(raised.value.__cause__) is {"stop_llmerror": LLMError, "stop_unavail": LLMUnavailable}[scenario]
     assert not ws.spec_yaml.exists()
-    if scenario == "runtime":
-        assert not ws.repairs_json.exists() and not [e for e in ws.read_audit() if e["event"] == "repair_error"]
-    else:
-        saved = json.loads(ws.repairs_json.read_text())
-        assert saved and all(a["reverted"] for a in saved)
+    saved = json.loads(ws.repairs_json.read_text())
+    assert saved and all(a["reverted"] for a in saved)
+    assert not [e for e in ws.read_audit() if e["event"] == "repair_error"]
 
 
 @pytest.mark.postgres
@@ -2301,13 +2388,15 @@ def test_a_failed_count_whose_plan_cannot_be_told_stops_the_repair_when_the_logg
         raise RuntimeError("cannot tell AL 20/120 tabs")
 
     monkeypatch.setattr(repair, "_never_loaded", lambda *args, **kwargs: False)
-    monkeypatch.setattr(repair, "_guard_count", lambda *args, **kwargs: (None, "QueryCanceled"))
+    monkeypatch.setattr(repair, "_guard_count", lambda *args, **kwargs: (None, "DivisionByZero"))
     monkeypatch.setattr(repair, "_plans", setup_fails)
-    with pytest.raises(repair.RepairStopped):
-        tools["update_field_mapping"].invoke({
-            "target_table": "visit_occurrence", "target_field": "visit_start_date", "kind": "expression",
-            "expression": "v.visit_date::date + 0", "rationale": "x"})
-    assert state.stopped and state.actions == []
+    spec = state.spec
+    out = tools["update_field_mapping"].invoke({
+        "target_table": "visit_occurrence", "target_field": "visit_start_date", "kind": "expression",
+        "expression": "v.visit_date::date + 0", "rationale": "x"})
+    assert out.startswith("OK:"), out
+    assert repair.end_of_round(state, spec) == [("visit_occurrence", "dry run")]
+    assert state.stopped
     audit = state.ws.read_audit()
     (failed,) = [e for e in audit if e["event"] == "repair_guard_failed"]
     assert (failed["cause"], failed.get("plan_error")) == ("count_failed", "RuntimeError")
@@ -2320,7 +2409,7 @@ def test_the_run_log_fallback_never_raises(raising_logger):
     state = RepairState(spec=load_ref(), conn=None, schemas=None, cfg=None, profile=None, iteration=1, actions=[], link_columns={})
     state.guard_failed("dropped records", "visit_occurrence", "visit_start_date", "CompileError", "not_judged")
     state.tool_failed("update_field_mapping", "KeyError")
-    state.guard_failed("dropped records", "visit_occurrence", "visit_start_date", "QueryCanceled", "count_failed")
+    state.guard_failed("dropped records", "visit_occurrence", "visit_start_date", "DivisionByZero", "count_failed")
     assert state.stopped
 
 
@@ -2329,7 +2418,7 @@ def test_the_run_log_fallback_logs_a_stop_or_a_bug_as_an_error_and_the_rest_as_a
     state = RepairState(spec=load_ref(), conn=None, schemas=None, cfg=None, profile=None, iteration=1, actions=[], link_columns={})
     state.guard_failed("dropped records", "visit_occurrence", "visit_start_date", "CompileError", "not_judged")
     state.tool_failed("update_field_mapping", "KeyError")
-    state.guard_failed("dropped records", "visit_occurrence", "visit_start_date", "QueryCanceled", "count_failed")
+    state.guard_failed("dropped records", "visit_occurrence", "visit_start_date", "DivisionByZero", "count_failed")
     levels = [(r.levelno, r.getMessage().split(" (")[0]) for r in caplog.records if r.name == "omop_agent.quality.repair"]
     assert [level for level, _ in levels] == [logging.WARNING, logging.ERROR, logging.ERROR], levels
     assert "could not judge" in levels[0][1] and "update_field_mapping failed" in levels[1][1]
@@ -2438,9 +2527,11 @@ def test_a_tool_that_stops_the_repair_and_returns_gives_the_model_no_result(tmp_
 class _SwallowsToolErrors:
     """A model run whose tool loop treats a tool's error as the real clients do (``replay.py``,
     ``openai_compatible.py``): a stop is raised, any other error goes back to the model as text and
-    the run goes on. It makes one accepted edit, then one whose dry-run count fails while it runs.
-    With ``swallow_stops``, the loop turns a stop into text too (a client that breaks the contract
-    of ``AgentStopped``) and returns normally."""
+    the run goes on. It makes one accepted edit, then one whose dry-run count fails while it runs
+    after the agent run. With ``swallow_stops``, the second edit stops the repair during the run (no
+    check made during the run does; this stands in for one, to reach the defence that keeps such a
+    stop) and the loop turns the stop into text (a client that breaks the contract of
+    ``AgentStopped``) and returns normally."""
 
     def __init__(self, monkeypatch, swallow_stops=False):
         self.monkeypatch, self.swallow_stops, self.results = monkeypatch, swallow_stops, []
@@ -2465,7 +2556,11 @@ class _SwallowsToolErrors:
             "target_table": "visit_occurrence", "target_field": "visit_end_date", "kind": "expression",
             "expression": VISIT_END_FIX, "rationale": "x"}))
         self.monkeypatch.setattr(repair, "_never_loaded", lambda *args, **kwargs: False)
-        self.monkeypatch.setattr(repair, "_guard_count", lambda *args, **kwargs: (None, "QueryCanceled"))
+        self.monkeypatch.setattr(repair, "_guard_count", lambda *args, **kwargs: (None, "DivisionByZero"))
+        if self.swallow_stops:
+            def stops(old, new, spec, conn, schemas, cfg, state):
+                state.guard_failed("dropped records", new.target_table, None, "DivisionByZero", repair.COUNT_FAILED)
+            self.monkeypatch.setattr(repair, "_count_plan_issue", stops)
         self.results.append(call("update_field_mapping", {
             "target_table": "visit_occurrence", "target_field": "visit_start_date", "kind": "expression",
             "expression": "v.visit_date::date + 0", "rationale": "x"}))
@@ -2481,9 +2576,10 @@ def _failed_visit_step() -> ETLRunResult:
 @pytest.mark.postgres
 @pytest.mark.parametrize("logger", ["logger_raises", "logger_works"])
 def test_a_stop_survives_a_failing_audit_and_a_failing_logger(staged, monkeypatch, tmp_path, caplog, request, logger):
-    """When a count fails while it runs, its audit cannot be written and the logger raises too, the
-    repair still stops: no error text goes back to the model, and the iteration's edit is not kept.
-    With a working logger, the stop is logged by the error's type."""
+    """When a count fails while it runs after the agent run, its audit cannot be written and the
+    logger raises too, the repair still stops: no error text goes back to the model, and the
+    iteration's edits are not kept. With a working logger, the stop is logged by the count's error type
+    and the record's."""
     import omop_agent.quality.repair as repair
 
     if logger == "logger_raises":
@@ -2495,19 +2591,21 @@ def test_a_stop_survives_a_failing_audit_and_a_failing_logger(staged, monkeypatc
     with pytest.raises(repair.RepairStopped):
         repair_spec(load_ref(), iteration=1, dq=None, etl_result=_failed_visit_step(), llm=llm, conn=conn,
                     schemas=schemas, cfg=cfg, ws=ws, profile=None, link_columns={})
-    assert len(llm.results) == 1 and llm.results[0].startswith("OK:"), llm.results
+    assert len(llm.results) == 2 and all(r.startswith("OK:") for r in llm.results), llm.results
     assert not ws.spec_yaml.exists()
     saved = json.loads(ws.repairs_json.read_text())
-    assert saved and all(a["reverted"] for a in saved)
+    assert len(saved) == 2 and all(a["reverted"] for a in saved)
     if logger == "logger_works":
         messages = [r.getMessage() for r in caplog.records]
-        assert "repair: the repair loop stops; update_field_mapping failed after the stop (PermissionError)" in messages
+        # the failed count's own type survives the record that could not be written
+        assert any("DivisionByZero" in m and "PermissionError" in m for m in messages), messages
 
 
 @pytest.mark.postgres
 def test_a_stop_holds_when_the_model_run_returns_after_it(staged, monkeypatch, tmp_path):
-    """A model run that returns normally after a stop (its tool loop turned the stop into text) still
-    ends the repair as a stop: the iteration's edit is recorded as reverted and the spec not written."""
+    """A model run that returns normally after a stop during the run (its tool loop turned the stop
+    into text) still ends the repair as a stop: the iteration's edit is recorded as reverted and the
+    spec not written. No check made during the run stops the repair; this keeps the defence tested."""
     import omop_agent.quality.repair as repair
 
     conn, schemas, cfg = staged
@@ -2617,11 +2715,11 @@ def test_repair_spec_without_llm_or_failures(staged, tmp_path):
     spec = load_ref()
     etl = ETLRunResult(started_at=NOW, steps=[TableLoadResult(target_table="visit_occurrence", step="05_v", error="x")])
     kwargs = dict(llm=NullLLM(ws), conn=conn, schemas=schemas, cfg=cfg, ws=ws, profile=None, link_columns={})
-    assert repair_spec(spec, iteration=1, dq=None, etl_result=etl, **kwargs) == (spec, [])
+    assert repair_spec(spec, iteration=1, dq=None, etl_result=etl, **kwargs) == repair.RepairResult(spec, [])
     assert [e["event"] for e in ws.read_audit()] == ["repair_skipped"]
     # nothing to repair: the model is not called
     clean = DQReport(run_at=NOW, passed=True, results=[])
-    assert repair_spec(spec, iteration=1, dq=clean, etl_result=None, **kwargs) == (spec, [])
+    assert repair_spec(spec, iteration=1, dq=clean, etl_result=None, **kwargs) == repair.RepairResult(spec, [])
     assert len(ws.read_audit()) == 1 and not ws.repairs_json.exists()
 
 
@@ -2744,15 +2842,17 @@ def test_repair_refuses_spec_sql_outside_the_project(repair_env):
 
 @pytest.mark.postgres
 def test_repair_checks_before_it_plans_or_counts(repair_env, monkeypatch):
-    """The repair agent's edit is checked before its EXPLAIN and its dry-run counts, whose errors
-    and numbers go back to the model."""
+    """During the agent run, the repair agent's edit is checked before its SQL is prepared (whose
+    error goes back to the model); it is planned and counted only after the run."""
     import omop_agent.quality.repair as repair
 
     state, tools = repair_env
     order: list[str] = []
-    scope, validate = repair.scope_issue, repair.validate_mapping
+    scope, validate, prepare = repair.scope_issue, repair.validate_mapping, repair.compile_issue
     monkeypatch.setattr(repair, "scope_issue", lambda *a, **k: (order.append("check"), scope(*a, **k))[1])
     monkeypatch.setattr(repair, "validate_mapping", lambda *a, **k: (order.append("plan"), validate(*a, **k))[1])
+    monkeypatch.setattr(repair, "compile_issue",
+                        lambda *a, **k: (order.append("prepare" if not k["plan"] else "plan"), prepare(*a, **k))[1])
     identifiers = repair.identifier_issue
     monkeypatch.setattr(repair, "identifier_issue",
                         lambda *a, **k: (order.append("identifiers"), identifiers(*a, **k))[1])
@@ -2760,7 +2860,8 @@ def test_repair_checks_before_it_plans_or_counts(repair_env, monkeypatch):
                                           "kind": "expression", "expression": "v.visit_date::date",
                                           "rationale": "x"})
     assert order and order[0] == "check", order
-    assert "plan" in order and order.index("identifiers") < order.index("plan"), order
+    assert "prepare" in order and order.index("identifiers") < order.index("prepare"), order
+    assert "plan" not in order, order
 
 
 @pytest.mark.postgres
@@ -4071,3 +4172,26 @@ def test_a_database_or_credential_stop_survives_a_failing_audit(monkeypatch, tmp
                            cfg=SimpleNamespace(llm=SimpleNamespace(max_agent_iterations=5)), ws=ws, profile=None,
                            link_columns={})
     assert any("PermissionError" in r.getMessage() for r in caplog.records)
+
+
+def test_an_error_is_about_the_sql_by_its_class_and_where_the_check_runs():
+    """An error is about the SQL a check reads when its SQLSTATE class is one of the SQL-statement
+    classes. A refused permission is about the SQL only where the check runs as the build's role,
+    whose grants define the scope; where it runs as the connection's role it is the grants', and
+    stops the run. An error with no SQLSTATE, a timeout or a lost connection never is."""
+    import psycopg
+
+    from omop_agent import pii_reads
+
+    lookup = psycopg.errors.lookup
+    for code in ("42601", "42P01", "22012", "0A000", "3F000", "21000", "54001"):
+        assert pii_reads.about_the_sql(lookup(code)("x"), permission_is_sql=True), code
+        assert pii_reads.about_the_sql(lookup(code)("x"), permission_is_sql=False), code
+    assert pii_reads.about_the_sql(lookup("42501")("x"), permission_is_sql=True)
+    assert not pii_reads.about_the_sql(lookup("42501")("x"), permission_is_sql=False)
+    for error in (lookup("57014")("x"), lookup("57P01")("x"), lookup("55P03")("x"), lookup("XX000")("x"),
+                  psycopg.OperationalError("x")):
+        assert not pii_reads.about_the_sql(error, permission_is_sql=True), error
+        assert not pii_reads.about_the_sql(error, permission_is_sql=False), error
+    # one definition: the repair module keeps no copy of its own
+    assert not hasattr(repair, "_about_the_sql") and not hasattr(repair, "_SQL_CLASSES")

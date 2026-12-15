@@ -3,9 +3,15 @@
 The agent never touches the data. It reads context through tools (the table mapping and its
 compiled SQL, the CDM table conventions, the privacy-filtered source profile), tests hypotheses
 with ``count_records``, and edits the ``ETLSpec`` through two tools that apply a change only if
-it passes the static SQL and privacy checks and the table still compiles and ``EXPLAIN``s
-cleanly. Each applied change is recorded as a ``RepairAction`` (``repairs.json`` and the audit
-log); the pipeline then rebuilds and re-checks.
+it passes the static SQL and privacy checks, the checks that read no record, and its SQL is valid
+(``PREPARE``, never planned). After the agent run the round's changes are planned and counted once
+(``end_of_round``); if that dry run refuses any of them, every change of the round is dropped, and
+if it cannot compile or plan a changed table, or a count fails on what it computes, the repair
+stops. A check that the database cancels at its statement timeout ends the repair loop too, during
+the run or after it (``CheckTimedOut``); a database that cannot run a check otherwise stops the run
+(``ToolStopped``). Each
+change is recorded as a ``RepairAction`` (``repairs.json`` and the audit log; a dropped one as
+``reverted``); the pipeline then rebuilds and re-checks.
 
 Privacy:
 
@@ -43,10 +49,11 @@ import json
 import logging
 import re
 import sys
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Any, Callable, Iterable, Iterator, Literal, Protocol
+from typing import Any, Callable, Iterable, Iterator, Literal, NamedTuple, Protocol
 
 import psycopg
 import yaml
@@ -73,7 +80,15 @@ from ..models import (
     TableLoadResult,
     TableMapping,
 )
-from ..pii_reads import SCOPE_REFUSED, SQL_UNREADABLE, IdentifierCheckError, SQLScopeError, identifier_reads, mapping_scope
+from ..pii_reads import (
+    SCOPE_REFUSED,
+    SQL_UNREADABLE,
+    IdentifierCheckError,
+    SQLScopeError,
+    about_the_sql,
+    identifier_reads,
+    mapping_scope,
+)
 from ..privacy import _entries, name_rule, pii_columns, pii_references, profile_prompt_text
 from ..profiling.profiler import KEY_MAX_LISTED_DISTINCT, _is_key_column
 from ..sqlguard import fragment_issues, strip_literals, strip_values
@@ -106,18 +121,44 @@ class GuardEvents(Protocol):
     def guard_skipped(self, guard: str, table: str) -> None: ...
 
 
-# why a guard could not judge an edit: a count that failed while it ran, or a guard that could not
-# be built, or decided by a probe that reads no table row
-COUNT_FAILED, NOT_JUDGED = "count_failed", "not_judged"
+# why a guard could not judge an edit: a count that failed while it ran, a changed table that could
+# not be compiled or planned after the agent run, or a guard that could not be built, or decided by a
+# probe that reads no table row. The first two stop the repair.
+COUNT_FAILED, PLAN_FAILED, NOT_JUDGED = "count_failed", "plan_failed", "not_judged"
+STOPPING_CAUSES = frozenset({COUNT_FAILED, PLAN_FAILED})
 
 
 class RepairStopped(AgentStopped):
-    """A dry-run count failed while it ran: the edit is refused, the model gets no result for that
-    call and no further turn, and the repair loop ends (``Pipeline.build_check_repair``)."""
+    """The repair loop ends: the dry run after the agent run (``end_of_round``) could not complete (a
+    count failed on what it computes, or a changed table could not be compiled or planned), or a check
+    took too long, during the run or after it (:class:`CheckTimedOut`). No edit of the round is kept,
+    the model gets no further turn, and the run goes on (``Pipeline.build_check_repair``)."""
+
+
+# a statement the database cancelled at its statement timeout (or a cancel request)
+QUERY_CANCELED = "57014"
+
+
+class CheckTimedOut(RepairStopped):
+    """A check of the repair that the database cancelled at its statement timeout
+    (``QUERY_CANCELED``): it took too long, which says nothing about the SQL or the database. It ends
+    the repair loop as a failed count does: the call that met it gets no answer, the model no further
+    turn, the round's edits are recorded as reverted, and the run goes on. ``error`` is the error's
+    type, the only part of it that is recorded (``RepairState.check_timed_out``)."""
+
+    def __init__(self, error: str) -> None:
+        super().__init__(f"a check of the repair took too long ({error}); the repair loop stops")
+        self.error = error
 
 MAX_FAILURES_IN_PROMPT = 30
 COUNT_TIMEOUT_MS = 30_000
 MAX_FILTER_VALUES = 100
+# count_records' answer to an error about its query's SQL (about_the_sql): one text whatever the error, so that no
+# answer depends on the records the query reads (the error's type is audited)
+COUNT_RECORDS_FAILED = (
+    "ERROR: the count could not run; its message is withheld. Check that each filter value can be read as the "
+    "column's type (dates as YYYY-MM-DD, numbers as digits), or count without that filter."
+)
 
 REPAIR_SYSTEM = """\
 You are the data-quality repair agent of an OMOP CDM v5.4 ETL pipeline: the ETL developer who \
@@ -178,8 +219,12 @@ and drug_exposure_end_date to the start date (etlDefaultedValue tells you where 
 exist); a row without another required value (a start date, year_of_birth, death_date) is dropped
 (etlRequiredFieldNull). Keep such a field's value where it has one: an edit that makes it NULL for at
 least the minimum cell count of records is refused (an edit the dry run cannot judge is refused too;
-an edit that renames or removes an alias that its current expression reads is refused as well), and
-a repair after which a CDM table loads fewer records than the build before it is undone and ends the
+an edit that renames or removes an alias that its current expression reads is refused as well). Those
+counts run once, after you finish, over every edit of the round, with a plan of each table you
+changed: if the dry run refuses any edit (a counted edit, or edits that together fail a check), every
+edit of that round is dropped and the spec stays as it was (an accepted edit says whether it is
+counted); if it cannot compile or plan a table you changed, every edit of that round is dropped and
+the repair ends. A repair after which a CDM table loads fewer records than the build before it is undone and ends the
 repair. observation_period is loaded one row per episode, with a NULL end for an
 episode that is still open: the build merges each person's overlapping and back-to-back episodes,
 ends open ones at cdm_source.source_release_date or at death, drops episodes that end before they
@@ -212,8 +257,8 @@ How to work:
    (get_source_profile), and test hypotheses with count_records.
 2. Fix the ETL spec, not the data: update_field_mapping changes one field, replace_table_mapping changes
    the source, joins, filter or several fields at once. A change is applied only if it passes the SQL and
-   privacy checks and the table still compiles and EXPLAINs cleanly; if it comes back REJECTED, read the
-   reason and try again.
+   privacy checks and the checks that read no record, and the table's SQL is valid; if it comes back
+   REJECTED, read the reason and try again. It is counted after you finish, as said above.
 3. Prefer the smallest change that follows OMOP conventions (for example, a visit without an end date
    ends on its start date; an unknown value maps to concept 0 rather than to a guessed concept).
 4. Do not paper over real data problems. Never filter out or delete records just to make a check pass,
@@ -252,42 +297,90 @@ class RepairState:
     table_triggers: dict[str, list[str]] = field(default_factory=dict)
     ws: Workspace | None = None  # where failures of the tools and the dry run are audited
     log: Callable[[str], None] | None = None  # the run's log
-    stopped: bool = False  # a dry-run count failed while it ran: the repair stops (RepairStopped)
+    # the repair stops (RepairStopped): a dry-run count failed while it ran, a changed table could not be
+    # compiled or planned after the agent run, or a check took too long
+    stopped: bool = False
+    # the spec at the start of this round (iteration): what the counts after the agent run compare with
+    start_spec: ETLSpec | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if self.start_spec is None:
+            self.start_spec = self.spec
 
     def guard_failed(self, guard: str, table: str, field: str | None, error: str, cause: str,
                      plan_error: str | None = None) -> None:
         """Record that a dry-run guard could not judge an edit (it was refused): the guard, the
         table and field, the error's type (never its text, which can quote the SQL) and the cause,
         and the type of the error that kept a failed count's plan from being told, if one did. A
-        count that failed while it ran (``COUNT_FAILED``) also stops the repair, as undo-and-stop does
-        (``RepairStopped``); the stop is set before anything is written, so a failed write cannot
-        keep it from happening."""
-        if cause == COUNT_FAILED:
+        count that failed while it ran (``COUNT_FAILED``), or a changed table that could not be
+        compiled or planned after the agent run (``PLAN_FAILED``), also stops the repair, as
+        undo-and-stop does (``RepairStopped``); the stop is set before anything is written, so a
+        failed write cannot keep it from happening. It never raises: a record that cannot be written
+        is logged with the failure's own type and the record's."""
+        if cause in STOPPING_CAUSES:
             self.stopped = True
-        if self.ws is not None:
-            self.ws.audit("repair_guard_failed", iteration=self.iteration, guard=guard, table=table, field=field,
-                          error=error, cause=cause, **({"plan_error": plan_error} if plan_error else {}))
         where = f"{table}.{field}" if field else table
-        if cause == COUNT_FAILED:
-            self._say(f"  ! repair dry run: a count of the {guard} check could not run for an edit of {where} "
-                      f"({error}); the edit was refused and the repair loop stops", loud=True)
-        else:
-            self._say(f"  ! repair dry run: the {guard} check could not judge an edit of {where} ({error}); "
-                      "the edit was refused")
+        try:
+            if self.ws is not None:
+                self.ws.audit("repair_guard_failed", iteration=self.iteration, guard=guard, table=table,
+                              field=field, error=error, cause=cause,
+                              **({"plan_error": plan_error} if plan_error else {}))
+            if cause == COUNT_FAILED:
+                self._say(f"  ! repair dry run: a count of the {guard} check could not run for an edit of {where} "
+                          f"({error}); the edits of this round are not applied and the repair loop stops", loud=True)
+            elif cause == PLAN_FAILED:
+                self._say(f"  ! repair dry run: the changed {where} mapping could not be compiled or planned after "
+                          f"the agent run ({error}); the edits of this round are not applied and the repair loop "
+                          "stops", loud=True)
+            else:
+                self._say(f"  ! repair dry run: the {guard} check could not judge an edit of {where} ({error}); "
+                          "the edit was refused")
+        except Exception as record_error:  # noqa: BLE001 - the guard's outcome stands; its own type is kept here
+            _log_last_resort(logging.ERROR, "repair dry run: the %s check could not judge an edit of %s (%s, %s); "
+                             "its record could not be written (%s)", guard, where, error, cause,
+                             type(record_error).__name__)
 
     def guard_skipped(self, guard: str, table: str) -> None:
         """Record that a guard did not count an edit because the current mapping never loaded a
-        record (``_never_loaded``): the guard and the table only."""
-        if self.ws is not None:
-            self.ws.audit("repair_guard_skipped", iteration=self.iteration, guard=guard, table=table)
-        self._say(f"  repair dry run: the current {table} mapping never loaded a record, so this edit was not "
-                  f"counted by the {guard} check")
+        record (``_never_loaded``): the guard and the table only. It never raises: a record that
+        cannot be written is logged with its type, and cannot replace the outcome of the dry run."""
+        try:
+            if self.ws is not None:
+                self.ws.audit("repair_guard_skipped", iteration=self.iteration, guard=guard, table=table)
+            self._say(f"  repair dry run: the current {table} mapping never loaded a record, so this edit was not "
+                      f"counted by the {guard} check")
+        except Exception as record_error:  # noqa: BLE001 - the guard's outcome stands; its own type is kept here
+            _log_last_resort(logging.ERROR, "repair dry run: the %s check did not count an edit of %s (its current "
+                             "mapping never loaded a record); its record could not be written (%s)", guard, table,
+                             type(record_error).__name__)
+
+    def check_timed_out(self, check: str, error: str) -> None:
+        """Record that a check took too long (:class:`CheckTimedOut`): the check (a tool, or ``dry run``
+        after the agent run) and the error's type only. The repair stops; the stop is set before
+        anything is written, and this never raises: a record that cannot be written is logged by its
+        type."""
+        self.stopped = True
+        try:
+            if self.ws is not None:
+                self.ws.audit("repair_check_timed_out", iteration=self.iteration, check=check, error=error)
+            self._say(f"  ! repair: a check of {check} took too long ({error}); the edits of this round are not "
+                      "applied and the repair loop stops", loud=True)
+        except Exception as record_error:  # noqa: BLE001 - the stop stands; its record is logged by type
+            _log_last_resort(logging.ERROR, "repair: a check of %s took too long (%s); its record could not be "
+                             "written (%s)", check, error, type(record_error).__name__)
 
     def tool_failed(self, tool: str, error: str) -> None:
         """Record that a repair tool raised (a bug): the tool and the error's type only."""
         if self.ws is not None:
             self.ws.audit("repair_tool_failed", iteration=self.iteration, tool=tool, error=error)
         self._say(f"  ! repair tool {tool} failed ({error}): a bug; its call was refused", loud=True)
+
+    def count_failed(self, error: str) -> None:
+        """Record that a query of ``count_records`` failed: the error's type only (the model gets
+        ``COUNT_RECORDS_FAILED``)."""
+        if self.ws is not None:
+            self.ws.audit("repair_count_failed", iteration=self.iteration, error=error)
+        self._say(f"  repair tool count_records: the count could not run ({error}); the model was told so")
 
     def _say(self, line: str, loud: bool = False) -> None:
         if self.log is not None:
@@ -333,7 +426,8 @@ class RecordFilter(_ToolInput):
     column: str = Field(..., description="A column of the counted table.")
     op: FilterOp = Field(
         ...,
-        description="Comparison: =, <>, <, >, <=, >= and like (SQL LIKE pattern with % and _) take `value`; "
+        description="Comparison: =, <>, <, >, <=, >= and like (SQL LIKE pattern: % matches any text, _ one "
+        "character, and every other character, a backslash included, matches itself) take `value`; "
         "in / not_in take `values`; is_null / not_null take neither.",
     )
     value: str | int | float | None = Field(None, description="The value compared with (cast to the column's type).")
@@ -671,8 +765,8 @@ def _filter_sql(f: RecordFilter, column: str) -> tuple[pgsql.Composable, list[st
         return pgsql.SQL("{} {} ({})").format(ident, keyword, marks), [str(v) for v in f.values]
     if f.value is None:
         return f"filter on {f.column}: op '{f.op}' needs a `value` (use is_null / not_null for NULL)"
-    if f.op == "like":
-        return pgsql.SQL("{}::text LIKE {}").format(ident, pgsql.Placeholder()), [str(f.value)]
+    if f.op == "like":  # no escape character: a backslash in the pattern matches a backslash
+        return pgsql.SQL("{}::text LIKE {} ESCAPE ''").format(ident, pgsql.Placeholder()), [str(f.value)]
     return pgsql.SQL("{} {} {}").format(ident, pgsql.SQL(f.op), pgsql.Placeholder()), [str(f.value)]
 
 
@@ -699,7 +793,11 @@ def _table_text(rows: list[dict], cols: list[str]) -> list[str]:
 
 
 def count_records(state: RepairState, inp: CountRecordsInput) -> str:
-    """Counts only: the query is built here from the structured input, never from model SQL."""
+    """Counts only: the query is built here from the structured input, never from model SQL. An error
+    about the count's SQL (a filter value its column cannot read) gets one fixed text
+    (``COUNT_RECORDS_FAILED``). A count the database cancels at its statement timeout ends the repair
+    loop (``CheckTimedOut``); one it cannot run otherwise (a lost connection, a refused permission of
+    the connection's role) stops the run (``ToolStopped``)."""
     k = state.min_cell_count
     try:
         with _readonly(state.conn):
@@ -783,8 +881,14 @@ def count_records(state: RepairState, inp: CountRecordsInput) -> str:
                 "FROM (SELECT COUNT(*) AS n {src} GROUP BY {g}) s"
             ).format(src=src, g=idents)
             st = _rows(state.conn, stats, [threshold, threshold, *params])[0]
-    except psycopg.Error as e:  # a filter value is a word the model wrote, not a name
-        return f"ERROR: {redact_error(short_error(e), known=state.known_identifiers())}"
+    except psycopg.Error as e:  # about the SQL: one fixed text, its type audited, never its text
+        _raise_unless_about_the_sql(e)
+        try:
+            state.count_failed(type(e).__name__)
+        except Exception as record_error:  # noqa: BLE001 - the answer is the same whether or not it is recorded
+            _log_last_resort(logging.ERROR, "repair tool count_records: the failed count (%s) could not be recorded "
+                             "(%s)", type(e).__name__, type(record_error).__name__)
+        return COUNT_RECORDS_FAILED
 
     shown, withheld = int(st["shown"]), int(st["withheld"])
     lines = [label]
@@ -1244,7 +1348,7 @@ def identifier_issue(state: RepairState, tm: TableMapping) -> str | None:
         return (f"could not check which source columns its SQL reads ({why}); a mapping that may load a direct "
                 "identifier, or select its rows by one, cannot be applied until the check can run")
     except psycopg.Error as e:  # raised only when the database could not run the check (pii_reads)
-        raise _database_stopped(e) from e
+        raise _cannot_run(e) from e
     if pii:
         return (f"loads direct-identifier (PII) column(s) {', '.join(pii)} into a CDM field; direct identifiers must "
                 "never be loaded into the CDM (only a person_id or visit_id key may read one)")
@@ -1254,24 +1358,51 @@ def identifier_issue(state: RepairState, tm: TableMapping) -> str | None:
     return None
 
 
-def _database_stopped(e: psycopg.Error) -> ToolStopped:
-    """What a check that the database could not run raises: the run stops, and the model is told
-    nothing (the error is not about its SQL, and only its type is named)."""
+def _cannot_run(e: psycopg.Error) -> CheckTimedOut | ToolStopped:
+    """What a check raises for a database error that is not about its SQL; the model is told nothing,
+    and only the error's type is named. A statement the database cancelled at its timeout
+    (``QUERY_CANCELED``) took too long: the repair loop ends (:class:`CheckTimedOut`). Any other
+    error means the database could not run the check: the run stops (``ToolStopped``). Every check of
+    the repair other than the scope and identifier checks runs as the connection's role, so it tells an
+    error about its SQL from the database's with ``about_the_sql(e, permission_is_sql=False)``: a
+    refused permission there means the connection's grants are wrong, and stops the run."""
+    if e.sqlstate == QUERY_CANCELED:
+        return CheckTimedOut(type(e).__name__)
     return ToolStopped(f"the database could not run the check of this edit ({type(e).__name__}); this is not a "
                        "problem of the spec, and the repair stops")
+
+
+def _database_stop(e: BaseException) -> BaseException:
+    """The stop (``_cannot_run``, caused by ``e``) for a database error that is not about the SQL of a
+    check run as the connection's role, which is every check of the repair but the scope and
+    identifier checks (``about_the_sql(e, permission_is_sql=False)``: a refused permission is the
+    connection's grants, not the SQL); ``e`` itself for any other error."""
+    if isinstance(e, psycopg.Error) and not about_the_sql(e, permission_is_sql=False):
+        stop = _cannot_run(e)
+        stop.__cause__ = e
+        return stop
+    return e
+
+
+def _raise_unless_about_the_sql(e: BaseException) -> None:
+    """Raise the stop of a database error that is not about the SQL of a check run as the connection's
+    role (``_database_stop``); return for an error about the SQL, and for any other error."""
+    stop = _database_stop(e)
+    if stop is not e:
+        raise stop
 
 
 def scope_issue(state: RepairState, tm: TableMapping) -> str | None:
     """Why ``tm`` may not be applied because its SQL reads or calls something outside the project,
     as the database records it (``pii_reads.mapping_scope``); a mapping that cannot be checked is
-    refused. A database that could not run the check raises :class:`ToolStopped`."""
+    refused. A database that could not run the check raises as ``_cannot_run`` decides."""
     try:
         mapping_scope(state.conn, state.schemas, tm, state.cfg)
     except SQLScopeError as e:
         reason = redact_error(e.detail, known=state.known_identifiers())
         return f"{SCOPE_REFUSED if e.refused else SQL_UNREADABLE}: {reason}"
     except psycopg.Error as e:  # raised only when the database could not run the check (pii_reads)
-        raise _database_stopped(e) from e
+        raise _cannot_run(e) from e
     return None
 
 
@@ -1283,7 +1414,8 @@ def validate_mapping(
     cfg: ProjectConfig | None = None,
     old: TableMapping | None = None,
     known: set[str] | None = None,
-    events: GuardEvents | None = None,
+    *,
+    events: GuardEvents,
 ) -> str | None:
     """None if ``tm`` compiles and its INSERT EXPLAINs cleanly (under the build's session
     settings), else the error, with only the names in ``known`` (``known_identifiers``) and the
@@ -1294,23 +1426,92 @@ def validate_mapping(
     opens closed observation period episodes or closes open ones on their start date would change
     observation time, which the repair agent may not do (``drop_guard``; refused from
     ``privacy.min_cell_count`` records on, so fewer give the same answer as none; an edit it cannot
-    judge is refused, and reported to ``events``)."""
-    from ..cdm.ddl import create_etl_tables
-    from ..etl.compiler import compile_table
+    judge is refused, and reported to ``events``). A mapping that does not compile or cannot be
+    planned is reported to ``events`` (required) by the error's type (``PLAN_FAILED``, which stops the
+    repair); a database that could not plan it raises as ``_cannot_run`` decides. This runs only after the agent run
+    (``end_of_round``), never for an answer the model gets during it (``compile_issue`` with
+    ``plan=False``)."""
+    error = compile_issue(tm, spec, conn, schemas, cfg, known, plan=True, events=events)
+    if error:
+        return error
+    return drop_guard(old, tm, spec, conn, schemas, cfg, events) if old is not None else None
 
+
+def compile_issue(
+    tm: TableMapping,
+    spec: ETLSpec,
+    conn: psycopg.Connection,
+    schemas: Schemas,
+    cfg: ProjectConfig | None,
+    known: set[str] | None,
+    *,
+    plan: bool,
+    events: GuardEvents | None = None,
+) -> str | None:
+    """None if ``tm`` compiles and its INSERT is valid, else the error (only the names in
+    ``known`` and the CDM's kept). ``plan`` EXPLAINs it, after the agent run only, and needs
+    ``events``: a mapping that the spec compiler refuses (``CompileError``) or that cannot be planned
+    is reported there by the error's type (``PLAN_FAILED``, which ends the repair). Without ``plan`` it
+    is only parsed and analysed (``_prepare``), which is what an answer during the agent run may
+    depend on. Any other error of the compiler is raised. Either way, a database error of the check
+    that is not about the SQL (``about_the_sql``) raises as ``_cannot_run`` decides; an error of its
+    setup (``rollback_only``, the ETL helper functions, the session settings) is raised as it is, and
+    its callers (``_refused_on_error``, the catch around ``end_of_round``) convert it the same way."""
+    from ..cdm.ddl import create_etl_tables
+    from ..etl.compiler import CompileError, compile_table
+
+    if plan and events is None:
+        raise TypeError("compile_issue(plan=True) needs events: a table that cannot be planned ends the repair")
     etl = cfg.etl if cfg is not None else None
     try:
         sql = compile_table(tm, spec, schemas, etl=etl)
-    except Exception as e:  # CompileError, or anything else the compiler trips over
+    except CompileError as e:  # the compiler's own refusal; anything else it trips over is raised
+        if plan:
+            _report(events, "plan", tm.target_table, None, type(e).__name__, PLAN_FAILED)
         return f"does not compile: {e}"
+    names = known or known_identifiers(None, schemas)
+    statement = sql.rstrip().rstrip(";")
+    with rollback_only(conn):
+        create_etl_tables(conn, schemas)  # the INSERT calls the ETL helper functions
+        apply_session(conn, cfg)
+        if plan:
+            try:
+                execute(conn, "EXPLAIN\n" + statement)
+            except psycopg.Error as e:
+                _raise_unless_about_the_sql(e)
+                _report(events, "plan", tm.target_table, None, type(e).__name__, PLAN_FAILED)
+                return f"EXPLAIN failed: {redact_error(short_error(e), known=names)}"
+            return None
+        error = _prepare(conn, statement)
+    return f"the SQL is not valid: {redact_error(short_error(error), known=names)}" if error is not None else None
+
+
+def _prepare(conn: psycopg.Connection, sql: str) -> psycopg.Error | None:
+    """Parse, analyse and rewrite ``sql`` without planning or running it (PREPARE, then DEALLOCATE: a
+    prepared statement outlives the transaction): the error, or None. No row is read and the
+    planner is never invoked. A statement with a query parameter ($1), which PREPARE accepts and
+    the build cannot run, is refused as an undefined parameter. Only an error about the SQL
+    (``about_the_sql``) is returned; any other database error raises as ``_cannot_run`` decides, and a
+    prepared statement that cannot be read back raises ``RuntimeError`` (it is never taken for a
+    statement that names something that is not there). Call it inside a transaction that is rolled
+    back."""
+    name = f"omop_agent_check_{uuid.uuid4().hex}"
     try:
-        with rollback_only(conn):
-            create_etl_tables(conn, schemas)  # the INSERT calls the ETL helper functions
-            apply_session(conn, cfg)
-            execute(conn, "EXPLAIN\n" + sql.rstrip().rstrip(";"))
+        execute(conn, f"PREPARE {name} AS\n{sql}")
     except psycopg.Error as e:
-        return f"EXPLAIN failed: {redact_error(short_error(e), known=known or known_identifiers(None, schemas))}"
-    return drop_guard(old, tm, spec, conn, schemas, cfg, events) if old is not None else None
+        _raise_unless_about_the_sql(e)
+        return e
+    try:
+        params = fetch_one(conn, "SELECT cardinality(parameter_types) AS n FROM pg_prepared_statements "
+                                 "WHERE name = %s", [name])
+        execute(conn, f"DEALLOCATE {name}")
+    except psycopg.Error as e:  # our own statements: an error here is the database's, not the SQL's
+        raise _cannot_run(e) from e
+    if params is None:
+        raise RuntimeError("the prepared statement of the validity check could not be read back")
+    if params["n"]:
+        return psycopg.errors.UndefinedParameter("the SQL holds a query parameter ($n), which spec SQL cannot have")
+    return None
 
 
 def repair_system(cfg: ProjectConfig | None = None) -> str:
@@ -1340,9 +1541,10 @@ def drop_guard(
     records give the same answer as none. An edit that drops fewer than k records is therefore
     applied: the build counts what it drops (etlRequiredFieldNull, etlRecordRetention), and a build after the
     repair that loads fewer rows is undone (``pipeline._BuildHistory``). A count that cannot be
-    built, fails or times out refuses the edit with a fixed text (``_uncounted_issue``) and is
+    built or fails on what it computes refuses the edit with a fixed text (``_uncounted_issue``) and is
     reported to ``events`` by the error's type; one that failed while it ran (``COUNT_FAILED``) also
-    stops the repair (``RepairState.guard_failed``). A current mapping that does not compile, or
+    stops the repair (``RepairState.guard_failed``). Every count runs before the first refusal is
+    returned, so a count that fails is reported whatever the others find. A current mapping that does not compile, or
     whose plan names something that is not there, never loaded a record: the edit is not counted
     (``_never_loaded``), and that is reported to ``events``. (``spec`` differs from the spec the
     current mapping ran under only in the edited mapping, and compiling a mapping reads no other
@@ -1369,15 +1571,17 @@ def drop_guard(
             events.guard_skipped("dropped records", table)
         return None
     k = cfg.privacy.min_cell_count if cfg is not None else PrivacyConfig().min_cell_count
+    issues: list[str] = []  # every count runs, so that one that fails is reported whatever the others find
     for name, sql in counts.items():
         row, error = _guard_count(conn, schemas, cfg, sql.rows)
         if sql.what == "open":
             if row is None:
                 _report(events, "open episodes", table, name, error, COUNT_FAILED)
-                return _uncounted_issue(table, name)
+                issues.append(_uncounted_issue(table, name))
+                continue
             issue = _open_end_issue(row, table, name, k)
             if issue:
-                return issue
+                issues.append(issue)
             continue
         guard = "visit key" if sql.what == "visit_key" else "dropped records"
         if row is not None:
@@ -1387,26 +1591,28 @@ def drop_guard(
             if planned is False:
                 # the old value reads a name the new mapping does not have: the records of the two cannot
                 # be paired, so the records it drops cannot be counted. Refused whatever the data holds.
-                return _unpaired_issue(table, name)
-            # it plans (or the plan cannot be told): the count failed while it ran
+                issues.append(_unpaired_issue(table, name))
+                continue
+            # it is valid (or that cannot be told): the count failed while it ran
             _report(events, guard, table, name, error, COUNT_FAILED, plan_error)
-            return _uncounted_issue(table, name)
+            issues.append(_uncounted_issue(table, name))
+            continue
         if n >= k and sql.what == "visit_key":
-            return (
+            issues.append(
                 f"it would take the visit key away from {n} rows of {table}: "
                 f"{table}.{name} becomes NULL for them (their key is not NULL with the current mapping), "
                 "which hides records that lose their visit instead of linking them. Keep the key: write it so that it "
                 "gives the visit mapping's key (etlVisitLinkage counts the records whose key links to no visit of "
                 "their person)"
             )
-        if n >= k:
-            return (
+        elif n >= k:
+            issues.append(
                 f"it would drop {n} rows of {table}: the required field "
                 f"{table}.{name} becomes NULL for them (it is not NULL with the current mapping), and a "
                 "record without it cannot be loaded. Keep the rows: fix the expression so it still gives a value "
                 "for them"
             )
-    return None
+    return issues[0] if issues else None
 
 
 def _report(events: GuardEvents | None, guard: str, table: str, name: str | None, error: str | None,
@@ -1417,13 +1623,25 @@ def _report(events: GuardEvents | None, guard: str, table: str, name: str | None
 
 
 def _uncounted_issue(table: str, name: str | None = None) -> str:
-    """The fixed refusal of ``drop_guard`` when a count cannot be built, fails or times out: no error
-    text, no count, the same whatever the edit changes."""
+    """The fixed refusal of ``drop_guard`` when a count cannot be built or fails on what it computes:
+    no error text, no count, the same whatever the edit changes."""
     field = f"{table}.{name}" if name else f"the required fields of {table}"
     return (
-        f"the dry run could not count the records this edit changes in {field} (a count failed or took too "
-        "long), so the edit is refused. Write the expression so that it is quick to evaluate on every row, "
+        f"the dry run could not count the records this edit changes in {field} (a count could not be built "
+        "or failed), so the edit is refused. Write the expression so that it is quick to evaluate on every row, "
         "or leave it for a person to decide"
+    )
+
+
+def _unbuilt_count_issue(table: str, name: str | None = None) -> str:
+    """The fixed refusal, during the agent run, of an edit whose dry-run count after the run cannot be
+    built, or whose count SQL the database does not accept (``_count_plan_issue``): no count ran, and
+    the text is the same whatever the edit changes."""
+    field = f"{table}.{name}" if name else f"the required fields of {table}"
+    return (
+        f"the dry run after you finish could not build or validate the count of the records this edit changes "
+        f"in {field}, so the edit is refused. Keep the current expression's form for that field, or leave it for a "
+        "person to decide"
     )
 
 
@@ -1442,9 +1660,10 @@ def _unpaired_issue(table: str, name: str) -> str:
 def _never_loaded(
     old: TableMapping, spec: ETLSpec, conn: psycopg.Connection, schemas: Schemas, cfg: ProjectConfig | None,
 ) -> bool:
-    """Whether the current mapping cannot be planned (it does not compile, or its INSERT names a
-    table, column, function or schema that is not there), so its build step loaded no record and an
-    edit can drop none. Decided without executing it; an error of the dry run's setup is raised."""
+    """Whether the current mapping cannot run (it does not compile, or its INSERT names a table,
+    column, function or schema that is not there), so its build step loaded no record and an edit
+    can drop none. Decided from its SQL alone (``_plans``: never planned or executed); an error of
+    the dry run's setup is raised."""
     from ..etl.compiler import CompileError, compile_table
 
     try:
@@ -1463,26 +1682,30 @@ def _planned(
     conn: psycopg.Connection, schemas: Schemas, cfg: ProjectConfig | None, sql: str,
 ) -> tuple[bool | None, str | None]:
     """``_plans`` for a count that failed while it ran, and the type of the error that kept the plan
-    from being told: any error means it cannot be told (None), so the outcome stays a count that
-    could not run."""
+    from being told: an error about the SQL, or a bug, means it cannot be told (None), so the outcome
+    stays a count that could not run. A database that cannot check the SQL or set up the check raises
+    as ``_cannot_run`` decides."""
     try:
         return _plans(conn, schemas, cfg, sql), None
+    except AgentStopped:  # the database could not check the SQL (``_prepare``): that stops the run
+        raise
     except Exception as e:  # noqa: BLE001 - after a failed count, anything that cannot tell the plan stops the repair
+        _raise_unless_about_the_sql(e)  # the dry run's setup (``_dry_run``) could not be done
         _log_last_resort(logging.WARNING, "repair dry run: the plan of a failed count could not be told (%s)",
                          type(e).__name__)
         return None, type(e).__name__
 
 
 def _plans(conn: psycopg.Connection, schemas: Schemas, cfg: ProjectConfig | None, sql: str) -> bool | None:
-    """Whether ``sql`` can be planned (EXPLAIN: nothing is executed). False when its plan names
-    something that is not there (``NOT_THERE``), None when the EXPLAIN fails otherwise (a timeout,
-    a lock, a privilege). An error of the dry run's setup is raised, not judged."""
+    """Whether ``sql`` is valid as written (``_prepare``: parsed and analysed, never planned or
+    run). False when it names something that is not there (``NOT_THERE``), None when the database
+    refuses it otherwise. A database that could not check it raises as ``_cannot_run`` decides, and an error of
+    the dry run's setup is raised, not judged (its caller tells the database's from a bug)."""
     with _dry_run(conn, schemas, cfg):
-        try:
-            execute(conn, "EXPLAIN\n" + sql)
-        except psycopg.Error as e:
-            return False if e.sqlstate in NOT_THERE else None
-    return True
+        error = _prepare(conn, sql)
+    if error is None:
+        return True
+    return False if error.sqlstate in NOT_THERE else None
 
 
 def _filled_issue(
@@ -1495,10 +1718,12 @@ def _filled_issue(
     build date) and the old one did not. Such rows are left out by the CDM convention; a value the
     source does not hold would bring them back (people with an invented birth year, deaths with an
     invented date). It is decided without reading a record (``_filled``); when it cannot be (the
-    expression reads any table, or its probe cannot be built, fails or times out) the edit is refused
-    with a fixed text (``_unjudged_issue``), which tells nothing about the data, and a failure is
-    reported to ``events`` by the error's type. Its failure does not stop the repair: its probe
-    reads no table row."""
+    expression reads any table, or its probe cannot be built or fails on what it computes) the edit
+    is refused with a fixed text (``_unjudged_issue``), which tells nothing about the data, and a
+    failure is reported to ``events`` by the error's type. The current expression is run only when
+    the current mapping passes the scope check the new mapping gets (``mapping_scope``); otherwise
+    its value cannot be judged either. Such a refusal does not stop the repair: its probe reads no
+    table row. A database that cannot run the probe raises as ``_cannot_run`` decides."""
     from ..etl.compiler import CompileError, filled_without_source_sql
 
     table = new.target_table
@@ -1507,6 +1732,14 @@ def _filled_issue(
     except CompileError as e:  # validate_mapping compiled it already: refuse what cannot be judged
         _report(events, "value of its own", table, None, type(e).__name__, NOT_JUDGED)
         return _unjudged_issue(table)
+    scoped: bool | None = None  # whether the current mapping passes the scope check, once asked
+
+    def old_in_scope() -> bool:
+        nonlocal scoped
+        if scoped is None:
+            scoped = _in_scope(old, conn, schemas, cfg)
+        return scoped
+
     for name, (new_sql, old_sql) in queries.items():
         def failed(error: str, name: str = name) -> None:
             _report(events, "value of its own", table, name, error, NOT_JUDGED)
@@ -1516,7 +1749,12 @@ def _filled_issue(
             return _unjudged_issue(table, name)
         if not now:
             continue
-        was = _filled(conn, schemas, cfg, old_sql, failed) if old_sql is not None else False
+        if old_sql is None:
+            was: bool | None = False
+        elif old_in_scope():
+            was = _filled(conn, schemas, cfg, old_sql, failed)
+        else:  # the current expression is not run: what it would give cannot be judged
+            was = None
         if was is None:
             return _unjudged_issue(table, name)
         if was:
@@ -1530,6 +1768,19 @@ def _filled_issue(
             "to decide"
         )
     return None
+
+
+def _in_scope(tm: TableMapping, conn: psycopg.Connection, schemas: Schemas, cfg: ProjectConfig | None) -> bool:
+    """Whether ``tm`` passes the scope check (``pii_reads.mapping_scope``) that an edited mapping gets
+    (``scope_issue``): a mapping refused for its scope, or whose SQL the check cannot read, is not.
+    A database that cannot run the check raises as ``_cannot_run`` decides."""
+    try:
+        mapping_scope(conn, schemas, tm, cfg)
+    except SQLScopeError:
+        return False
+    except psycopg.Error as e:  # raised only when the database could not run the check (pii_reads)
+        raise _cannot_run(e) from e
+    return True
 
 
 def _unjudged_issue(table: str, name: str | None = None) -> str:
@@ -1548,8 +1799,11 @@ def _filled(
     failed: Callable[[str], None] | None = None,
 ) -> bool | None:
     """Whether a probe of ``filled_without_source_sql`` gives a value, read without reading a table
-    row: a probe that reads any table (a subquery), or that fails or times out
-    (``COUNT_TIMEOUT_MS``), is None (cannot be judged); a failure's type is passed to ``failed``."""
+    row: a probe that reads any table (a subquery), or that fails on what it computes (an error
+    about its SQL), is None (cannot be judged); a failure's type is passed to ``failed``. A database
+    that cancels it at ``COUNT_TIMEOUT_MS`` ends the repair loop (``CheckTimedOut``); one that cannot
+    run it or set it up otherwise (the connection is lost, the connection's role lacks a grant) stops
+    the run (``ToolStopped``)."""
     from ..pii_reads import relations_read
 
     try:
@@ -1559,6 +1813,7 @@ def _filled(
             execute(conn, "SET LOCAL transaction_read_only = on")
             row = fetch_one(conn, sql)
     except (psycopg.Error, IdentifierCheckError) as e:
+        _raise_unless_about_the_sql(e)
         if failed is not None:
             failed(type(e).__name__)
         return None
@@ -1606,12 +1861,16 @@ def _guard_count(
     conn: psycopg.Connection, schemas: Schemas, cfg: ProjectConfig | None, sql: str,
 ) -> tuple[dict | None, str | None]:
     """One read-only count of ``drop_guard`` under ``COUNT_TIMEOUT_MS``: (its row, None), or (None,
-    the error's type) when it failed or timed out."""
+    the error's type) when it failed on what it computes (an error about its SQL). One the database
+    cancels at that timeout ends the repair loop (``CheckTimedOut``); a database that cannot run it
+    otherwise (the connection is lost, the connection's role lacks a grant) stops the run
+    (``ToolStopped``)."""
     try:
         with _dry_run(conn, schemas, cfg):
             execute(conn, "SET LOCAL transaction_read_only = on")
             row = fetch_one(conn, sql)
     except psycopg.Error as e:
+        _raise_unless_about_the_sql(e)
         return None, type(e).__name__
     return (dict(row), None) if row else (None, "no row")
 
@@ -1726,8 +1985,8 @@ def identity_issues(old: TableMapping | None, new: TableMapping, *, old_runs: bo
     decide: a changed person_id expression (in any table: it re-attributes records), a changed key
     of person or visit_occurrence, a new mapping into person, visit_occurrence or death, and a
     removed or changed filter of those tables (a new or changed filter is also data loss). When
-    the old mapping cannot run at all (``old_runs`` False: it does not compile or EXPLAIN, e.g. a
-    misspelled key column), it never loaded a record, so its keys may be fixed."""
+    the old mapping cannot run at all (``old_runs`` False: it does not compile or names something
+    that is not there, ``_never_loaded``, e.g. a misspelled key column), it never loaded a record, so its keys may be fixed."""
     target = new.target_table.lower()
     if old is None:
         if target in IDENTITY_TABLES:
@@ -1809,8 +2068,8 @@ def _apply(
     issues = mapping_issues(state, new_tm)
     if issues:
         return "REJECTED: " + "; ".join(issues)
-    # before anything plans or runs the new SQL: an EXPLAIN evaluates some functions, and its
-    # errors, estimates and the guards' counts are told to the model
+    # before anything prepares the new SQL: what is told to the model during the run is decided
+    # from the spec, the catalog and the model's own input, never from a record
     error = scope_issue(state, new_tm) or identifier_issue(state, new_tm)
     if error:
         return f"REJECTED: {error}"
@@ -1824,28 +2083,135 @@ def _apply(
             "by people: leave the spec as it is and describe the change you would make in your summary, for a "
             "person to decide."
         )
-    error = validate_mapping(new_tm, new_spec, state.conn, state.schemas, state.cfg, old=old_tm,
-                             known=state.known_identifiers(), events=state)
-    if state.stopped:  # a count failed while it ran: no answer, and no further turn
+    # only checks that read no record and invoke no planner answer the model during its run; the
+    # plan and the dry-run counts run once after it (``end_of_round``)
+    error = compile_issue(new_tm, new_spec, state.conn, state.schemas, state.cfg, state.known_identifiers(), plan=False)
+    if error is None and old_tm is not None:
+        error = (_filled_issue(old_tm, new_tm, state.conn, state.schemas, state.cfg, state)
+                 or _count_plan_issue(old_tm, new_tm, new_spec, state.conn, state.schemas, state.cfg, state))
+    if state.stopped:  # a defence: a check made during the run stops the repair by raising, never by returning
         raise RepairStopped()
     if error:
         return f"REJECTED: {error}"
-    state.spec = new_spec
-    state.actions.append(
-        RepairAction(
-            iteration=state.iteration,
-            target_table=new_tm.target_table,
-            target_field=target_field,
-            change=change,
-            rationale=rationale,
-            trigger=state.trigger_for(new_tm.target_table),
-        )
-    )
-    return (
+    # the answer and the record are made first, and the edit is applied last: a failure before that
+    # point leaves the spec and the round's edits as they were, as the refusal on error says
+    start = state.start_spec.table_mappings if state.start_spec is not None else []
+    first = start[pos] if pos is not None and pos < len(start) else None  # this mapping at the start of the round
+    answer = (
         f"OK: {new_tm.target_table}{'.' + target_field if target_field else ''} updated ({change}). "
-        "The table compiles and EXPLAINs cleanly; runtime errors (e.g. NOT NULL violations) show up when "
-        "the ETL is rebuilt after you finish."
+        "It passed the checks that read no record, and the table's SQL is valid; after you finish, the dry run plans "
+        "each table you changed, and runtime errors (e.g. NOT NULL violations) show up when the ETL is rebuilt. "
+        + (COUNTED_EDIT if _counted(first, new_tm, new_spec, state.schemas, state.cfg) else UNCOUNTED_EDIT)
+        + " " + ROUND_RULE
     )
+    action = RepairAction(
+        iteration=state.iteration,
+        target_table=new_tm.target_table,
+        target_field=target_field,
+        change=change,
+        rationale=rationale,
+        trigger=state.trigger_for(new_tm.target_table),
+    )
+    state.spec = new_spec
+    state.actions.append(action)
+    return answer
+
+
+# What an accepted edit is told: whether the dry run counts it after the agent run (decided from the
+# edit alone), the rule that one refusal after the run (a count, or the checks that read no record,
+# rerun over the round) drops every edit of the round, and that a table it cannot plan ends the repair.
+COUNTED_EDIT = ("This edit is counted: after you finish, the dry run counts the records it changes (a required field "
+                "whose NULL drops the record, a visit key or an open end).")
+UNCOUNTED_EDIT = "This edit is not counted by the dry run after you finish."
+ROUND_RULE = ("If the dry run after you finish refuses any edit of this round (a counted edit, or edits that "
+              "together fail a check), every edit of this round is dropped and the spec stays as it was; to keep "
+              "other edits, make a counted edit in a round of its own. If it cannot compile or plan a table you "
+              "changed, every edit of this round is dropped and the repair ends.")
+
+
+def _counted(
+    first: TableMapping | None, new: TableMapping, spec: ETLSpec, schemas: Schemas, cfg: ProjectConfig,
+) -> bool:
+    """Whether ``end_of_round`` counts records for the change of ``first`` (the mapping at the start
+    of the round; None for an added one, which is not counted) into ``new``: a pure function of the
+    two mappings, read without the database. One whose counts cannot be built is counted (it is
+    refused after the run)."""
+    from ..etl.compiler import CompileError, filled_without_source_sql, nulling_count_sql
+
+    if first is None:
+        return False
+    try:
+        return bool(nulling_count_sql(first, new, spec, schemas, etl=cfg.etl, na_values=cfg.source.effective_na_values)
+                    or filled_without_source_sql(first, new, schemas, etl=cfg.etl))
+    except CompileError:
+        return True
+
+
+def _count_plan_issue(
+    old: TableMapping, new: TableMapping, spec: ETLSpec, conn: psycopg.Connection, schemas: Schemas,
+    cfg: ProjectConfig | None, events: GuardEvents | None = None,
+) -> str | None:
+    """Why the dry run after the agent run could not count the edit ``old`` -> ``new``, decided
+    without reading a record or invoking the planner: its counts cannot be built (``_unbuilt_count_issue``),
+    or one is not valid as written (``_prepare``) because the old value reads a name the new mapping
+    does not have (``_unpaired_issue``) or for another reason (``_unbuilt_count_issue``). A current
+    mapping that never loaded a record (``_never_loaded``) is not counted, as in ``drop_guard``."""
+    from ..etl.compiler import CompileError, nulling_count_sql
+
+    table = new.target_table
+    try:
+        counts = nulling_count_sql(old, new, spec, schemas, etl=cfg.etl if cfg is not None else None,
+                                   na_values=cfg.source.effective_na_values if cfg is not None else ())
+    except CompileError as e:
+        _report(events, "counts", table, None, type(e).__name__, NOT_JUDGED)
+        return _unbuilt_count_issue(table)
+    if not counts or _never_loaded(old, spec, conn, schemas, cfg):
+        return None
+    for name, sql in counts.items():
+        with _dry_run(conn, schemas, cfg):
+            error = _prepare(conn, sql.rows)
+        if error is None:
+            continue
+        if error.sqlstate in NOT_THERE:
+            return _unpaired_issue(table, name)
+        _report(events, "counts", table, name, type(error).__name__, NOT_JUDGED)
+        return _unbuilt_count_issue(table, name)
+    return None
+
+
+def end_of_round(state: RepairState, start: ETLSpec) -> list[tuple[str, str]]:
+    """After the agent run: for every mapping position whose logic changed between ``start`` (the
+    spec at the start of the round) and ``state.spec``, the checks that read no record again from
+    start to final (an added mapping: from nothing), then the EXPLAIN of the final INSERT and the
+    dry-run counts (``validate_mapping`` with ``old``). Returns (table, check) for each mapping that
+    is refused: empty when every edit may be kept. A position refused by a check that reads no
+    record is not planned or counted; every other position is, so a count that fails or a table that
+    cannot be compiled or planned (either sets ``state.stopped``) is found whatever the others find.
+    Names only: the refusals' texts, which hold counts, are neither returned nor told to the model."""
+    from ..etl.routing import same_table_twin
+
+    final = state.spec
+    conn, schemas, cfg = state.conn, state.schemas, state.cfg
+    refused: list[tuple[str, str]] = []
+    for i, new in enumerate(final.table_mappings):
+        old = start.table_mappings[i] if i < len(start.table_mappings) else None
+        if old is not None and _same_mapping_logic(old, new):
+            continue
+        others = final.model_copy(update={"table_mappings": [tm for j, tm in enumerate(final.table_mappings)
+                                                               if j != i]})
+        free = (era_issues(start, new, old) + data_loss_issues(old, new) + observation_period_end_issues(old, new)
+                + routing_issues(old, new, start, final))
+        if old is None and same_table_twin(others, new) is not None:
+            free.append("twin")
+        identity = identity_issues(old, new)
+        if identity and old is not None and _never_loaded(old, start, conn, schemas, cfg):
+            identity = identity_issues(old, new, old_runs=False)
+        if free or identity:
+            refused.append((new.target_table, "checks"))
+            continue
+        if validate_mapping(new, final, conn, schemas, cfg, old=old, known=state.known_identifiers(), events=state):
+            refused.append((new.target_table, "dry run"))
+    return refused
 
 
 # --------------------------------------------------------------------------------------
@@ -1865,11 +2231,11 @@ def build_repair_tools(state: RepairState) -> list[AgentTool]:
             )
         tm = state.spec.table_mappings[pos]
         text = f"# TableMapping {tm.target_table} #{inp.mapping_index} ({n} mapping(s) feed this table)\n{_yaml(tm)}"
-        from ..etl.compiler import compile_table
+        from ..etl.compiler import CompileError, compile_table
 
         try:
             text += "\n-- compiled SQL\n" + compile_table(tm, state.spec, state.schemas, etl=state.cfg.etl)
-        except Exception as e:
+        except CompileError as e:  # the compiler's own refusal; anything else is a bug (``_refused_on_error``)
             text += f"\n-- the mapping does not compile: {e}"
         return text
 
@@ -1989,16 +2355,18 @@ def build_repair_tools(state: RepairState) -> list[AgentTool]:
         AgentTool(
             "update_field_mapping",
             "Set how one CDM field is populated (replaces the field's mapping, or adds it). Applied only if it "
-            "passes the SQL and privacy checks and the table still compiles and EXPLAINs cleanly; otherwise "
-            "returns REJECTED with the reason.",
+            "passes the SQL and privacy checks and the checks that read no record, and the table's SQL is valid; "
+            "otherwise returns REJECTED with the reason. The dry run plans the table after you finish, and counts a "
+            "counted edit: if it refuses any edit, every edit of the round is dropped.",
             UpdateFieldMappingInput,
             update_field_mapping,
         ),
         AgentTool(
             "replace_table_mapping",
             "Replace a whole table mapping (source, joins, where, fields) with a new one given as YAML. Applied "
-            "only if it passes the SQL and privacy checks and compiles and EXPLAINs cleanly; otherwise returns "
-            "REJECTED with the reason.",
+            "only if it passes the SQL and privacy checks and the checks that read no record, and its SQL is "
+            "valid; otherwise returns REJECTED with the reason. The dry run plans the table after you finish, and "
+            "counts a counted edit: if it refuses any edit, every edit of the round is dropped.",
             ReplaceTableMappingInput,
             replace_table_mapping,
         ),
@@ -2007,7 +2375,11 @@ def build_repair_tools(state: RepairState) -> list[AgentTool]:
 
 def _refused_on_error(state: RepairState, tool: AgentTool) -> AgentTool:
     """``tool``, refusing a call that raises (a bug) with a fixed text that names the error's type
-    only: its text can quote SQL or a value, and must not reach the model. The failure is audited
+    only: its text can quote SQL or a value, and must not reach the model. A database error that is
+    not about the SQL (``about_the_sql``; the setup of a check, run as the connection's role) raises
+    as ``_cannot_run`` decides; a check that took too long (``CheckTimedOut``) is recorded
+    (``RepairState.check_timed_out``) and left to the tool loop, so the call gets no answer and the
+    agent run ends. The failure is audited
     and logged (``RepairState.tool_failed``); if that record cannot be written, the model still gets
     the fixed text, and the failed record is logged by its type. Invalid arguments
     (``ValidationError``) are left to the tool loop, as before; so is ``RepairStopped``. Once the
@@ -2021,15 +2393,24 @@ def _refused_on_error(state: RepairState, tool: AgentTool) -> AgentTool:
             raise RepairStopped()
         try:
             out = fn(inp)
-        except AgentStopped:  # left to the tool loop
-            raise
-        except Exception as e:  # noqa: BLE001 - any bug: the call is refused, and recorded by type
+        except Exception as raised:  # noqa: BLE001 - a stop is raised; any bug: the call is refused, recorded by type
+            # a database error that is not about the SQL (a check's setup) becomes its stop, here, once
+            e = _database_stop(raised)
+            # in this order: a run stop before the repair's own stop, so a database that cannot run a
+            # check stops the run even after this call stopped the repair
+            if isinstance(e, CheckTimedOut):  # a check took too long: recorded, then left to the tool loop
+                state.check_timed_out(tool.name, e.error)
+                raise e
+            if isinstance(e, ToolStopped):  # the database could not run or set up a check: the run stops
+                raise e
+            if isinstance(e, AgentStopped):  # a stop: left to the tool loop
+                raise e
             if state.stopped:  # the repair stopped inside this call (recording it may be what failed)
                 _log_last_resort(logging.ERROR, "repair: the repair loop stops; %s failed after the stop (%s)",
                                  tool.name, type(e).__name__)
-                raise RepairStopped() from e
+                raise RepairStopped() from raised
             if isinstance(e, ValidationError):  # invalid arguments: left to the tool loop
-                raise
+                raise e
             try:
                 state.tool_failed(tool.name, type(e).__name__)
             except Exception as record_error:  # noqa: BLE001 - its text must not reach the model; logged by type
@@ -2134,6 +2515,11 @@ def _routing_line(spec: ETLSpec) -> str:
             "routing for a person to decide.")
 
 
+# The one thing the next prompt says about a round that was dropped (``end_of_round``): no table,
+# field, count, check, cause, or which edit.
+DROPPED_ROUND_NOTE = "The previous round's edits were not kept. Propose a different fix."
+
+
 def build_repair_prompt(
     spec: ETLSpec,
     iteration: int,
@@ -2143,10 +2529,13 @@ def build_repair_prompt(
     *,
     profile: SourceProfile | None = None,
     schemas: Schemas | None = None,
+    previous_dropped: bool = False,
 ) -> str:
     k = cfg.privacy.min_cell_count
     known = known_identifiers(profile, schemas)
     lines: list[str] = [f"Repair iteration {iteration} of at most {cfg.quality.max_repair_iterations}."]
+    if previous_dropped:
+        lines.append(DROPPED_ROUND_NOTE)
     if etl_errors:
         lines.append(f"The last ETL build failed: {len(etl_errors)} step(s) raised an error.\n\nFAILED ETL STEPS")
         for i, s in enumerate(etl_errors, 1):
@@ -2260,26 +2649,14 @@ def _save_repairs(ws: Workspace, actions: list[RepairAction]) -> None:
     ws.save_json(ws.repairs_json, existing + actions)
 
 
-def _record_reverted(state: RepairState, ws: Workspace | None, iteration: int) -> None:
-    """After a stop, record the iteration's edits in repairs.json as reverted: none of them is kept.
-    A failure to record them is logged and audited by type and never changes the stop."""
-    if ws is None or not state.actions:
-        return
-    try:
-        _save_repairs(ws, [a.model_copy(update={"reverted": True}) for a in state.actions])
-    except Exception as save_error:  # noqa: BLE001 - the stop is what is raised; this is logged
-        line = (f"  ! repair iteration {iteration} stopped, and its {len(state.actions)} edit(s) could "
-                f"not be recorded as reverted in repairs.json ({type(save_error).__name__})")
-        try:
-            state._say(line, loud=True)
-        except Exception as log_error:  # noqa: BLE001 - the run's log failed too: the module logger has it
-            _log_last_resort(logging.ERROR, "%s; the run's log failed too (%s)", line.strip(),
-                             type(log_error).__name__)
-        try:
-            ws.audit("repairs_not_recorded", iteration=iteration, error=type(save_error).__name__)
-        except Exception as audit_error:  # noqa: BLE001 - recording it never changes the outcome
-            _log_last_resort(logging.ERROR, "repair: the audit of the unrecorded edits could not be "
-                             "written (%s)", type(audit_error).__name__)
+class RepairResult(NamedTuple):
+    """What one repair iteration (round) gives: the spec after it, the edits kept, and whether the
+    round's edits were dropped after the agent run (``end_of_round``), which ``Pipeline.build_check_repair``
+    follows with another round on the same build, unlike a round with no edits."""
+
+    spec: ETLSpec
+    actions: list[RepairAction]
+    dropped: bool = False
 
 
 def repair_spec(
@@ -2296,14 +2673,24 @@ def repair_spec(
     profile: SourceProfile | None,
     link_columns: dict[str, set[str]],
     log: Callable[[str], None] | None = None,
-) -> tuple[ETLSpec, list[RepairAction]]:
-    """Let the repair agent fix ``spec`` for the current failures. Returns (new spec, actions).
+    previous_dropped: bool = False,
+) -> RepairResult:
+    """Let the repair agent fix ``spec`` for the current failures.
     ``link_columns``: the columns a join may link on (``privacy.link_columns``: the reviewed flags only).
-    Raises ``RepairStopped`` when a dry-run count failed while it ran: the edits of this iteration
-    are recorded as reverted and not applied, and the repair loop is to end."""
+    ``previous_dropped``: the previous round's edits were dropped (the prompt says so, and nothing more).
+    During the agent run each edit is answered from checks that read no record; on every exit that
+    keeps edits (the run returns, reaches its iteration limit, or the model fails with ``LLMError``)
+    the dry run then plans and counts them (``end_of_round``). If it refuses any, every edit of the
+    round is dropped: they are recorded as reverted, the spec is not written, and the result says
+    ``dropped``. Raises ``RepairStopped`` when a dry-run count failed while it ran, or a changed table
+    could not be compiled or planned: the edits of this iteration are recorded as reverted and not
+    applied, and the repair loop is to end. Any other error of that dry run is recorded the same way,
+    and raised (a database that could not run it as ``ToolStopped``). A check that took too long,
+    during the run or after it, ends the repair loop the same way (``CheckTimedOut``, a
+    ``RepairStopped``)."""
     etl_errors, checks = repair_triggers(dq, etl_result, cfg, spec)
     if not etl_errors and not checks:
-        return spec, []
+        return RepairResult(spec, [])
 
     table_triggers: dict[str, list[str]] = {}
     if etl_errors:
@@ -2327,8 +2714,10 @@ def repair_spec(
         table_triggers=table_triggers,
         ws=ws,
         log=log,
+        start_spec=spec,
     )
-    prompt = build_repair_prompt(spec, iteration, etl_errors, checks, cfg, profile=profile, schemas=schemas)
+    prompt = build_repair_prompt(spec, iteration, etl_errors, checks, cfg, profile=profile, schemas=schemas,
+                                 previous_dropped=previous_dropped)
     try:
         result = llm.run_agent(
             stage="repair",
@@ -2342,11 +2731,12 @@ def repair_spec(
         if state.stopped:  # the run returned after a stop (its tool loop kept it as text): it still stops
             raise RepairStopped()
     except Exception as e:  # noqa: BLE001 - a stop first; then the model's errors; anything else is raised
-        if isinstance(e, RepairStopped) or state.stopped:
+        if isinstance(e, RepairStopped) or (state.stopped and not isinstance(e, ToolStopped)):
             # the run stopped at a tool call (and may then have failed to log it): the edits made
             # before the stop are not kept, the spec (and the build) stand as they were, and the
-            # repair loop ends as after undo-and-stop
-            _record_reverted(state, ws, iteration)
+            # repair loop ends as after undo-and-stop. A database that cannot run a check stops the
+            # run even after the repair stopped (the ToolStopped branch below)
+            _record_stop(state, ws, iteration)
             if isinstance(e, RepairStopped):
                 raise
             # on the module logger: ``log`` here is the run's log, which may be what failed
@@ -2362,28 +2752,85 @@ def repair_spec(
         if isinstance(e, (ToolStopped, LLMCredentialsRefused)):
             # the database failed under a tool, or the model server refused the credentials: the run
             # stops, the spec as it was: the edits made before it are recorded as reverted
-            _record_reverted(state, ws, iteration)
+            _record_stop(state, ws, iteration)
             if ws is not None:
                 try:
-                    ws.audit("repair_stopped", iteration=iteration, error=str(e), trigger=state.trigger)
+                    # the type of the database error under a ToolStopped (whose text names only it), or the stop's
+                    ws.audit("repair_stopped", iteration=iteration, error=str(e), error_type=_error_type(e),
+                             trigger=state.trigger)
                 except Exception as audit_error:  # noqa: BLE001 - recording it never changes the outcome
                     _log_last_resort(logging.ERROR, "repair: the audit of the stop (%s) could not be written (%s)",
                                      type(e).__name__, type(audit_error).__name__)
             raise
         if isinstance(e, LLMUnavailable):
+            # the edits accepted before the model became unavailable are not kept: recorded as reverted
+            _record_stop(state, ws, iteration)
             if ws is not None:
-                ws.audit("repair_skipped", iteration=iteration, reason=str(e), trigger=state.trigger)
-            return spec, []
+                try:
+                    ws.audit("repair_skipped", iteration=iteration, reason=str(e), trigger=state.trigger)
+                except Exception as audit_error:  # noqa: BLE001 - recording it never changes the outcome
+                    _log_last_resort(logging.ERROR, "repair: the audit of the skip (%s) could not be written (%s)",
+                                     type(e).__name__, type(audit_error).__name__)
+            return RepairResult(spec, [])
         if not isinstance(e, LLMError):
+            # any other error (a model-call log that could not be written, a bug): nothing of the round is
+            # kept, and its edits are recorded as reverted before it is raised
+            _record_stop(state, ws, iteration)
             raise
-        # keep the validated changes made before the model gave up
+        # the edits made before the model gave up are counted like those of a run that returned
         final_text = f"(the repair agent stopped with an error: {e})"
         if ws is not None:
-            ws.audit("repair_error", iteration=iteration, error=str(e))
+            try:
+                ws.audit("repair_error", iteration=iteration, error=str(e))
+            except Exception as audit_error:  # noqa: BLE001 - recording it never changes the outcome
+                _log_last_resort(logging.ERROR, "repair: the audit of the model's error (%s) could not be written "
+                                 "(%s)", type(e).__name__, type(audit_error).__name__)
 
+    # the dry run of the round, once, after the agent run: any error of it stops the repair, before
+    # the spec is written: the round's edits are recorded as reverted and the error audited by type
+    try:
+        refused = end_of_round(state, spec) if state.actions else []
+    except Exception as raised:  # noqa: BLE001 - recorded by type; then the database's stop, a stop, or the error
+        # a database error that is not about the SQL (a check's setup) becomes its stop, here, once
+        e = _database_stop(raised)
+        if isinstance(e, CheckTimedOut):  # a check took too long: the repair loop ends, the run goes on
+            state.check_timed_out("dry run", e.error)
+            _record_stop(state, ws, iteration)
+            raise e
+        error = _error_type(e)
+        _record_stop(state, ws, iteration)
+        _log_last_resort(logging.ERROR, "repair: the repair loop stops; the dry run after the agent run failed (%s)",
+                         error)
+        if ws is not None:
+            try:
+                # ``raised``: what follows, a run stop (ToolStopped) or the error itself
+                ws.audit("repair_dry_run_failed", iteration=iteration, error=error, raised=type(e).__name__)
+            except Exception as audit_error:  # noqa: BLE001 - recording it never changes the outcome
+                _log_last_resort(logging.ERROR, "repair: the audit of that failure could not be written (%s)",
+                                 type(audit_error).__name__)
+        # the database could not run a check (ToolStopped), or a stop; any other error, a bug among
+        # them, is raised as itself, even after a count failed or a table could not be planned
+        raise e
+    if state.stopped:  # a count failed, or a table could not be planned: no edit is kept and the loop ends
+        _record_stop(state, ws, iteration)
+        raise RepairStopped()
+    dropped = state.actions if refused else []
+    kept = [] if refused else state.actions
+    if refused:
+        tables = sorted({t for t, _ in refused})
+        line = (f"  repair iteration {iteration}: the dry run after the agent run refused an edit of "
+                f"{', '.join(tables)}; the {len(dropped)} edit(s) of this iteration are dropped (not applied)")
+        try:
+            state._say(line)
+        except Exception as log_error:  # noqa: BLE001 - the drop is recorded below whatever the run's log does
+            _log_last_resort(logging.ERROR, "%s; the run's log failed (%s)", line.strip(), type(log_error).__name__)
     if ws is not None:
-        _save_repairs(ws, state.actions)
-        if state.actions:
+        _save_repairs(ws, [a.model_copy(update={"reverted": True}) for a in dropped] + kept)
+        if refused:
+            ws.audit("repair_edits_dropped", iteration=iteration, edits=len(dropped),
+                     tables=sorted({t for t, _ in refused}),
+                     refused=[{"table": t, "check": c} for t, c in refused])
+        if kept:
             when = utcnow().strftime("%Y-%m-%d %H:%M UTC")
             ws.save_yaml(ws.spec_yaml, state.spec, header=SPEC_HEADER.format(iteration=iteration, when=when))
             try:
@@ -2395,9 +2842,40 @@ def repair_spec(
         ws.audit(
             "repair",
             iteration=iteration,
-            actions=len(state.actions),
-            changes=[f"{a.target_table}.{a.target_field or '*'}: {a.change}" for a in state.actions],
+            actions=len(kept),
+            changes=[f"{a.target_table}.{a.target_field or '*'}: {a.change}" for a in kept],
             trigger=state.trigger,
             summary=final_text[:2000],
+            **({"dropped": len(dropped)} if refused else {}),
         )
-    return state.spec, state.actions
+    if refused:
+        return RepairResult(spec, [], dropped=True)
+    return RepairResult(state.spec, state.actions)
+
+
+def _error_type(e: BaseException) -> str:
+    """The type of ``e`` for a record: under a ``ToolStopped``, the database error's (its own text
+    names only that type)."""
+    return type(e.__cause__ if isinstance(e, ToolStopped) and e.__cause__ is not None else e).__name__
+
+
+def _record_stop(state: RepairState, ws: Workspace | None, iteration: int) -> None:
+    """The edits of a round that stopped are not kept: record them as reverted. A failure to record
+    them is logged and audited by its type, and never keeps the stop from happening."""
+    if ws is None or not state.actions:
+        return
+    try:
+        _save_repairs(ws, [a.model_copy(update={"reverted": True}) for a in state.actions])
+    except Exception as save_error:  # noqa: BLE001 - the stop is what is raised; this is logged
+        line = (f"  ! repair iteration {iteration} stopped, and its {len(state.actions)} edit(s) could "
+                f"not be recorded as reverted in repairs.json ({type(save_error).__name__})")
+        try:
+            state._say(line, loud=True)
+        except Exception as log_error:  # noqa: BLE001 - the run's log failed too: the module logger has it
+            _log_last_resort(logging.ERROR, "%s; the run's log failed too (%s)", line.strip(),
+                             type(log_error).__name__)
+        try:
+            ws.audit("repairs_not_recorded", iteration=iteration, error=type(save_error).__name__)
+        except Exception as audit_error:  # noqa: BLE001 - recording it never changes the outcome
+            _log_last_resort(logging.ERROR, "repair: the audit of the unrecorded edits could not be "
+                             "written (%s)", type(audit_error).__name__)
