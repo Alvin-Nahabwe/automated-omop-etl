@@ -18,7 +18,7 @@ Rules below refer to these by name.
 
 ## Verification commands
 
-Run on 2026-11-24 in a Claude Code cloud session; each printed what is shown. Shell variables do
+Run on 2026-11-24 in a Claude Code cloud session (the `serve` line of the web-app block: 2026-12-14); each printed what is shown. Shell variables do
 not carry from one tool call to the next: run the blocks you need in one call, or repeat the
 `export` and the `WORK=` line.
 
@@ -55,7 +55,7 @@ database overwrite each other unless each passes its own `--schema-prefix`.
 
 ```bash
 printf 'local-check-1234\n' | omop-agent users add check --role operator --password-stdin --data-dir "$WORK/data"
-omop-agent serve --projects "$WORK/projects" --data-dir "$WORK/data" --port 8765 > "$WORK/serve.log" 2>&1 &
+OMOP_AGENT_DB_URL="$OMOP_AGENT_TEST_DB_URL" omop-agent serve --projects "$WORK/projects" --data-dir "$WORK/data" --port 8765 > "$WORK/serve.log" 2>&1 &
 sleep 5 && curl -fsS http://127.0.0.1:8765/healthz
 ```
 

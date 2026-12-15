@@ -203,7 +203,8 @@ def _db_reads_pii(
     profile: SourceProfile | None, privacy: PrivacyConfig | None, cfg: ProjectConfig | None = None,
 ) -> str | None:
     """What makes ``expr`` unfit to read for the LLM, as the database records the columns it
-    reads (``pii_reads``), or None. A read that cannot be checked is unfit."""
+    reads (``pii_reads``), or None. A read the database cannot read is unfit; a database that cannot
+    run the check raises its own error, which stops the stage."""
     try:
         refs = identifier_reads(conn, schemas, tm, [expr], _identifier_test(profile, privacy), cfg,
                                 profiled=[t.name for t in profile.tables] if profile else None)
@@ -880,6 +881,26 @@ def _exact_match(t: SourceTerm, hits: list[_Hit]) -> MappingDecision | None:
     )
 
 
+NO_LLM_REVIEW = "No LLM review ("  # how the rationale of a decision the model did not review begins
+# why the model did not review a batch, when it failed: the reason ends with the model server's words
+MODEL_FAILURES = {LLMUnavailable: "LLM unavailable: ", LLMError: "LLM answer unusable: "}
+
+
+def model_failure(e: Exception) -> str:
+    """Why the model did not review a batch, when calling it failed with ``e``."""
+    prefix = next((p for kind, p in MODEL_FAILURES.items() if isinstance(e, kind)), None)
+    if prefix is None:
+        raise TypeError(f"not a model failure: {type(e).__name__}")
+    return f"{prefix}{clip(str(e), 200)}"
+
+
+def model_failed_review(rationale: object) -> bool:
+    """Whether ``rationale`` holds the reason the model did not review a term when calling it failed
+    (``model_failure``, which ends with the model server's words), wherever it stands and whatever
+    surrounds it: a later note can come first."""
+    return isinstance(rationale, str) and any(p in rationale for p in MODEL_FAILURES.values())
+
+
 def _lexical(t: SourceTerm, hits: list[_Hit], why: str) -> MappingDecision:
     """The best lexical match of the target domain as an UNCHECKED suggestion (no LLM)."""
     top = next((h.candidate for h in hits if _in_target_domain(t, h.candidate)), None)
@@ -892,14 +913,14 @@ def _lexical(t: SourceTerm, hits: list[_Hit], why: str) -> MappingDecision:
             confidence=top.score,
             status="UNCHECKED",
             method="lexical",
-            rationale=f"No LLM review ({why}). Best lexical match, score {top.score:.2f}; check it before approving.",
+            rationale=f"{NO_LLM_REVIEW}{why}). Best lexical match, score {top.score:.2f}; check it before approving.",
         )
     return _decision(
         t,
         hits,
         status="UNCHECKED",
         method="lexical",
-        rationale=f"No LLM review ({why}) and no lexical match scored {LEXICAL_MIN_SCORE} or more; map it manually.",
+        rationale=f"{NO_LLM_REVIEW}{why}) and no lexical match scored {LEXICAL_MIN_SCORE} or more; map it manually.",
     )
 
 
@@ -1020,12 +1041,9 @@ class _VocabMapper:
             )
             self.stats["llm_calls"] += 1
             return out
-        except LLMUnavailable as e:
+        except tuple(MODEL_FAILURES) as e:
             self.stats["llm_unavailable"] += 1
-            return f"LLM unavailable: {clip(str(e), 200)}"
-        except LLMError as e:
-            self.stats["llm_unavailable"] += 1
-            return f"LLM answer unusable: {clip(str(e), 200)}"
+            return model_failure(e)
 
     def _apply(self, t: SourceTerm, ch: TermChoice | None) -> MappingDecision:
         hits = self.hits[t.source_code]

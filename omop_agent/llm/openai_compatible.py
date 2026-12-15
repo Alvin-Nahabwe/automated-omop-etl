@@ -31,8 +31,8 @@ import re
 import ssl
 import time
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlparse
+from typing import Any, NoReturn
+from urllib.parse import quote, quote_plus, urlparse
 
 import httpx
 import pydantic
@@ -40,7 +40,10 @@ import pydantic
 from ..config import LLMConfig
 from ..textclip import clip
 from ..workspace import Workspace, without_lone_surrogates
-from .base import AgentResult, AgentTool, LLMClient, LLMError, LLMUnavailable, T
+from .base import (
+    STOPPED_RESULT, AgentResult, AgentStopped, AgentTool, LLMClient, LLMCredentialsRefused, LLMError, LLMUnavailable, T,
+    ToolStopped,
+)
 from .replay import save_recording
 
 log = logging.getLogger(__name__)
@@ -56,7 +59,108 @@ log = logging.getLogger(__name__)
 _TRANSIENT = (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ConnectTimeout, httpx.PoolTimeout)
 _NOTHING_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 RETRY_STATUS = frozenset({429, 502, 503, 504})
+# a 403 whose reason is about the credentials (not about the model or a policy)
+_ABOUT_THE_KEY = re.compile(r"\b(api[ _-]?keys?|keys?|credentials?|unauthenticated|authentication|bearer|password|"
+                            r"(invalid|expired|revoked) (access )?token)\b", re.I)
+# a credential a server echoes after its scheme (an Authorization header written back); a plain
+# word there, lower case or capitalised and ending at a space or a sentence's punctuation ("Basic
+# authentication failed"), is kept
+_AUTH_VALUE = re.compile(r"\b(Bearer|Basic)\s+(?!(?-i:[A-Z]?[a-z]{1,19})[.,;:!?\"')\]]*(?:\s|$))\S+", re.I)
+_EDGE_PUNCTUATION = "\"'`.,;:()[]{}<>"
+_STARS = re.compile(r"[*\u2022\u2026]+|\.{3,}")  # how a server may mask part of a credential it echoes
 QUICK_FAILURE_SECONDS = 30.0
+
+
+def _error_text(r: httpx.Response) -> str | None:
+    """The server's own short error text in a JSON answer: ``error.message``, else ``error.code``,
+    else a string ``error`` (Ollama, TGI), else a top-level string ``message`` (older vLLM), else a
+    string ``detail`` (FastAPI); None when there is none. A ``detail`` list (a FastAPI validation
+    error, which can echo the request) is not read."""
+    try:
+        body = r.json()
+    except ValueError:
+        return None
+    if isinstance(body, list) and body and isinstance(body[0], dict):  # some servers wrap the error in a list
+        body = body[0]
+    if not isinstance(body, dict):
+        return None
+    error = body.get("error")
+    candidates = [error.get("message"), error.get("code")] if isinstance(error, dict) else [error]
+    candidates += [body.get("message"), body.get("detail")]
+    for value in candidates:
+        if isinstance(value, int) and not isinstance(value, bool):
+            return str(value)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
+_MARK = "\x00"  # stands, inside _mask, where a long form of a credential was
+
+
+def _spaced(form: str) -> str:
+    """A pattern for ``form`` (4 characters or more) as a server may echo it: in any case (the
+    caller's flag), split anywhere by whitespace, and with its own whitespace runs widened, changed
+    or (with 4 or more other characters) dropped. Whitespace in the pattern always stands next to
+    one of the form's other characters, never next to more whitespace, so it takes linear time."""
+    words = form.split()
+    if not words:  # a form of whitespace only
+        return re.escape(form)
+    if sum(map(len, words)) >= 4:
+        return r"\s*".join(re.escape(c) for c in "".join(words))
+    # with 3 or fewer other characters, the form's whitespace stays required: a run at its start
+    # is matched only from where a run begins, so it is scanned once
+    body = r"\s+".join(r"\s*".join(map(re.escape, w)) for w in words)
+    lead = r"(?<!\s)\s+" if form[0].isspace() else ""
+    trail = r"\s+" if form[-1].isspace() else ""
+    return lead + body + trail
+
+
+_FINISH_REASONS = frozenset({"stop", "length", "content_filter", "tool_calls", "function_call"})
+
+
+def _answer_defect(data: Any) -> str | None:
+    """What makes a chat completion answer unusable, by its structure only (never its content), or
+    None when it is usable."""
+    if not isinstance(data, dict):
+        return "not a JSON object"
+    choices = data.get("choices")
+    if choices is None:
+        return "no `choices`"
+    if not isinstance(choices, list):
+        return "`choices` is not a list"
+    if not choices:
+        return "`choices` is empty"
+    first = choices[0]
+    if not isinstance(first, dict):
+        return "`choices[0]` is not an object"
+    if not isinstance(first.get("message"), dict):
+        finish = first.get("finish_reason")
+        if not isinstance(finish, str):
+            return "`choices[0]` has no `message`"
+        # a reason is shown only if it is one the API defines: any other text is the server's own, and
+        # may carry what it was sent
+        shown = f": {finish}" if finish in _FINISH_REASONS else " withheld"
+        return f"`choices[0]` has no `message` (finish_reason{shown})"
+    return None
+
+
+def _secret_forms(secret: str) -> set[str]:
+    """The forms in which ``secret`` may be echoed: as written, JSON-escaped (``/`` too, and with
+    or without non-ASCII characters escaped), URL-encoded, and the part of its base64 (standard and
+    URL-safe) that does not depend on what surrounds it, at each of the three byte alignments it can
+    have inside a longer encoded text."""
+    import base64
+
+    escaped = json.dumps(secret)[1:-1]
+    forms = {secret, secret.replace("/", "\\/"), quote(secret, safe=""), quote_plus(secret), escaped,
+             escaped.replace("/", "\\/"), json.dumps(secret, ensure_ascii=False)[1:-1]}
+    raw = secret.encode()
+    for k in range(3):
+        core = base64.b64encode(b"\0" * k + raw).decode()[4 if k else 0:((k + len(raw)) // 3) * 4]
+        if len(core) >= 4:
+            forms |= {core, core.replace("+", "-").replace("/", "_")}
+    return {f for f in forms if f}
 # what httpx raises for an llm.base_url it cannot send to (IDNA, control characters): no retry, and
 # an unknown served model for answer_identity
 _UNUSABLE_URL = (httpx.InvalidURL, UnicodeError)
@@ -213,6 +317,23 @@ def _add_usage(total: dict[str, int], more: dict[str, int]) -> None:
         total[k] = total.get(k, 0) + v
 
 
+def _ca_context(path: Path) -> ssl.SSLContext:
+    """An SSL context that trusts only the authority in ``llm.ca_file``. A path that does not exist,
+    is not a file or holds no PEM certificate raises ValueError naming the setting (a path is
+    configuration, never patient data)."""
+    if not path.exists():
+        raise ValueError(f"llm.ca_file {path} does not exist: name the PEM file of the model server's "
+                         "certificate authority (relative to the project), or remove the setting")
+    if not path.is_file():
+        raise ValueError(f"llm.ca_file {path} is not a file: name the PEM file of the model server's "
+                         "certificate authority")
+    try:
+        return ssl.create_default_context(cafile=str(path))
+    except (OSError, ssl.SSLError) as e:  # unreadable, or no certificate in it
+        raise ValueError(f"llm.ca_file {path} could not be read as PEM certificates "
+                         f"({type(e).__name__}: {e.strerror or getattr(e, 'reason', None) or e})") from None
+
+
 class OpenAICompatibleLLM(LLMClient):
     provider = "openai_compatible"
 
@@ -241,18 +362,23 @@ class OpenAICompatibleLLM(LLMClient):
             # A local server must not be reached through the outbound proxy.
             trust_env=not endpoint_is_private(self.base_url),
             # trust_env off ignores SSL_CERT_FILE: a private CA is named in the config instead
-            verify=ssl.create_default_context(cafile=str(cfg.ca_file)) if cfg.ca_file else True,
+            verify=_ca_context(cfg.ca_file) if cfg.ca_file else True,
         )
         self.record_dir: Path | None = cfg.record_dir
         self._sleep = time.sleep
         self._clock = time.monotonic
         self._served: dict[str, str] | None = None  # the model the server reports (answer_identity)
         self._down = False  # a call found the server unreachable through all its retries (see _post)
+        # where the credential comes from, for the message of a refusal (names only, never a value)
+        self._key_from = next((v for v in cfg.api_key_env if os.environ.get(v)), None)
+        self._credentials_refused: str | None = None  # set by the first HTTP 401/403 (see _post)
 
     # ---- HTTP ----------------------------------------------------------------------------
     def _post(self, payload: dict[str, Any], stage: str, key: str) -> dict[str, Any]:
         if self._refused:
             raise LLMError(self._refused)
+        if self._credentials_refused:  # the same credentials would be refused again: nothing is sent
+            raise LLMCredentialsRefused(self._credentials_refused)
         body = {"model": self.cfg.model, **self.cfg.extra_body, **payload}
         if self.cfg.temperature is not None:
             body.setdefault("temperature", self.cfg.temperature)
@@ -301,17 +427,108 @@ class OpenAICompatibleLLM(LLMClient):
                 continue
             break
         if r.status_code in (401, 403):
-            raise LLMUnavailable(f"the model server at {self.server} refused the credentials (HTTP {r.status_code})") from None
-        # scrubbed before it is cut, so that no head of a secret survives at the cut
+            self._refuse(r, stage, key)
+        # what the server said about the error, never its body (_server_reason)
         if r.status_code >= 400:
-            raise LLMError(f"{stage}/{key}: the model server answered HTTP {r.status_code}: "
-                           f"{clip(self._scrub(r.text), 500)}") from None
+            raise LLMError(f"{stage}/{key}: the model server answered HTTP {self._server_reason(r)}") from None
         try:
             data = r.json()
-            data["choices"][0]["message"]
-        except (ValueError, KeyError, IndexError, TypeError):
-            raise LLMError(f"{stage}/{key}: unexpected response from the model server: {clip(self._scrub(r.text), 500)}") from None
+        except ValueError:
+            data, defect = None, "not JSON"
+        else:
+            defect = _answer_defect(data)
+        if defect:  # what is wrong with it, never what it holds
+            raise LLMError(f"{stage}/{key}: unexpected response from the model server "
+                           f"(HTTP {self._server_reason(r)}; {self._mask(defect)})") from None
         return data
+
+    def _refuse(self, r: httpx.Response, stage: str, key: str) -> NoReturn:
+        """An HTTP 401 or 403: every later request would be answered the same, so the run stops here
+        (:class:`LLMCredentialsRefused`), and later calls send nothing."""
+        self._credentials_refused = self._refusal_message(r.status_code, self._server_reason(r))
+        log.warning("%s", self._credentials_refused)
+        if self.workspace is not None:
+            self.workspace.audit("llm_credentials_refused", stage=stage, key=key, destination=self.server,
+                                 status=r.status_code)
+        raise LLMCredentialsRefused(self._credentials_refused) from None
+
+    def _server_reason(self, r: httpx.Response) -> str:
+        """What an error answer (or an answer that is not one the client can use) is shown as: the
+        status code with its standard phrase, and the server's own short error text
+        (:func:`_error_text`), masked (:meth:`_mask`) and cut short; with no such text, the status
+        and, when there is a body, that it is withheld and its size. Never the body or a header: a
+        server may echo in them the credentials or the request it was sent."""
+        # the standard phrase for the status, not the server's own status-line text, which may echo
+        # what it was sent
+        status = f"{r.status_code} {httpx.codes.get_reason_phrase(r.status_code)}".rstrip()
+        said = _error_text(r)
+        if said is None:
+            return f"{status} (the body, {len(r.content)} bytes, is withheld)" if r.content else status
+        # masked on the text as the server wrote it, before whitespace is collapsed and it is cut
+        said = " ".join(self._mask(said).split())
+        return clip(f"{status}: {said}" if said else status, 300)
+
+    def _mask(self, text: str) -> str:
+        """``text`` (from the server) with the credentials masked wherever they can be recognised in
+        the forms a server may echo them (:func:`_secret_forms`: as written, JSON-escaped, URL-encoded,
+        base64), also after ``Bearer`` or ``Basic`` and when the server has changed their case, split
+        them or partly masked them. It errs toward masking too much of an error rather than too
+        little; the tests in tests/test_openai_compatible.py pin each rule."""
+        text = self._scrub(text, short=False)
+        forms = {f for secret in self._secrets for f in _secret_forms(secret)}
+        if not forms:
+            return _AUTH_VALUE.sub(r"\1 ***", text)
+        long_forms = {f.lower() for f in forms if len(f) >= 8}
+        short_forms = sorted((f for f in forms if len(f) < 8), key=lambda f: (-len(f), f))  # longest first, always alike
+
+        compact = {"".join(f.split()).lower() for f in forms}
+
+        def hide(m: re.Match[str]) -> str:
+            raw = m.group(0).lower()
+            if _MARK in raw:
+                return "***"
+            if _STARS.search(raw):  # partly masked by the server: what it left around its stars
+                left = [p for p in (q.strip(_EDGE_PUNCTUATION) for q in _STARS.split(raw)) if p]
+                if any(all(p in f for p in left) and sum(map(len, left)) >= (2 if len(f) < 8 else 4) for f in compact):
+                    return "***"
+            for piece in {raw, raw.strip(_EDGE_PUNCTUATION)}:  # (a shorter piece holds no 6 characters)
+                if len(piece) >= 6 and any(f[:6] in piece or f[-6:] in piece or piece in f for f in long_forms):
+                    return "***"
+            return m.group(0)
+
+        # whole forms first, as written or re-spaced, in any case (the pieces after them would
+        # otherwise leave the rest of a credential that has whitespace in it). A long one is marked,
+        # and the piece of text it stands in is masked whole: the rest of an encoding around it
+        for f in sorted(long_forms, key=lambda f: (-len(f), f)):
+            text = re.sub(_spaced(f), _MARK, text, flags=re.I)
+        for f in short_forms:
+            if len(f) >= 4:
+                text = re.sub(_spaced(f), "***", text, flags=re.I)
+        # then what follows a scheme, once a credential written there with whitespace is masked whole
+        text = _AUTH_VALUE.sub(r"\1 ***", text)
+        text = re.sub(r"\S+", hide, text)
+        for f in short_forms:
+            text = re.sub(rf"(?<![\w-]){re.escape(f)}(?![\w-])", "***", text)
+        return text
+
+    def _refusal_message(self, status: int, reason: str) -> str:
+        """What a refusal says: the setting that holds the credentials, never their value, and the
+        server's reason. "Check that key" only when the reason is about the key (a 401 always is; a
+        403 can be about the model or a policy instead)."""
+        names = ", ".join(self.cfg.api_key_env) or "none"
+        about_the_key = status == 401 or _ABOUT_THE_KEY.search(reason) is not None
+        refused = "refused the credentials" if about_the_key else "refused this request"
+        if self._key_from:
+            what = (f"{refused} (HTTP {status}); the API key sent was read from the environment variable "
+                    f"{self._key_from} (llm.api_key_env: {names})" + (": check that key" if about_the_key else ""))
+        elif _url_credentials(self.base_url):
+            what = (f"{refused} (HTTP {status}); the credentials sent are those written in llm.base_url"
+                    + (": check them" if about_the_key else ""))
+        else:
+            what = (f"answered HTTP {status}, and no API key was sent: none of the environment variables in "
+                    f"llm.api_key_env ({names}) is set; set the server's key in one of them")
+        return (f"the model server at {self.server} {what}. The server said: {reason}. "
+                "The run stops here: every later request would be refused the same way")
 
     def answer_identity(self) -> dict[str, Any] | None:
         """The request settings plus the model the server reports serving: llama-server answers with
@@ -335,10 +552,12 @@ class OpenAICompatibleLLM(LLMClient):
         A failure is not remembered, so the next call asks again."""
         if self._served is not None:
             return self._served
-        if self._down or self._refused:
+        if self._down or self._refused or self._credentials_refused:
             return None  # not worth another wait; nothing is kept until the server answers again
         try:
             r = self.client.get(f"{self.base_url}/models", timeout=30.0)
+            if r.status_code in (401, 403):  # the completions would be refused the same way
+                self._refuse(r, "answer_identity", "models")
             r.raise_for_status()
             served = r.json()["data"][0]["id"]
         except (httpx.HTTPError, *_UNUSABLE_URL, ValueError, KeyError, IndexError, TypeError) as e:
@@ -382,11 +601,14 @@ class OpenAICompatibleLLM(LLMClient):
             self.workspace.audit("llm_http_retry", stage=stage, key=key, attempt=attempt, reason=reason, wait_seconds=wait)
         self._sleep(wait)
 
-    def _scrub(self, text: str) -> str:
-        """``text`` with the server's URL shown as :func:`safe_url` and every credential part of it removed."""
+    def _scrub(self, text: str, short: bool = True) -> str:
+        """``text`` with the server's URL shown as :func:`safe_url` and every credential part of it
+        removed; with ``short`` False, only the parts of 8 characters or more (:meth:`_mask` masks
+        the shorter ones where they stand alone)."""
         text = text.replace(self.base_url, self.server) if self.base_url else text
         for secret in self._secrets:
-            text = text.replace(secret, "***")
+            if short or len(secret) >= 8:
+                text = text.replace(secret, "***")
         return text
 
     def _response_format(self, output: type[pydantic.BaseModel]) -> dict[str, Any] | None:
@@ -399,6 +621,19 @@ class OpenAICompatibleLLM(LLMClient):
         if mode == "json_object":
             return {"type": "json_object"}
         return None
+
+    def probe_without_key(self) -> int | None:
+        """The HTTP status of one chat request sent without the API key; None when no key is configured.
+        Raises LLMError when a key is configured but this client would not send it (llm.allow_http_key);
+        httpx errors propagate."""
+        if self._refused:
+            raise LLMError(self._refused)
+        if "authorization" not in self.client.headers:
+            return None
+        request = self.client.build_request("POST", f"{self.base_url}/chat/completions", timeout=30.0, json={
+            "model": self.cfg.model, "messages": [{"role": "user", "content": "ok"}], "max_tokens": 1})
+        del request.headers["authorization"]
+        return self.client.send(request).status_code
 
     def schema_accepted(self, output: type[pydantic.BaseModel]) -> tuple[bool, str]:
         """Whether the server can constrain an answer to this schema (asks for one token)."""
@@ -434,11 +669,11 @@ class OpenAICompatibleLLM(LLMClient):
         if fmt is not None:
             payload["response_format"] = fmt
         parsed: T | None = None
-        error: LLMError | LLMUnavailable | None = None
+        error: LLMError | LLMUnavailable | LLMCredentialsRefused | None = None
         for attempt in range(self.cfg.structured_retries + 1):
             try:
                 data = self._post({**payload, "messages": messages}, stage, key)
-            except (LLMError, LLMUnavailable) as e:
+            except (LLMError, LLMUnavailable, LLMCredentialsRefused) as e:
                 error = e
                 break
             _add_usage(usage, _usage(data))
@@ -464,10 +699,14 @@ class OpenAICompatibleLLM(LLMClient):
                 ]
         if parsed is None:
             err = error or LLMError(f"{stage}/{key}: no structured output in response")
-            self._log_call(
-                stage=stage, key=key, kind="structured", system=system, prompt=prompt, response=None,
-                started=started, usage=usage, transcript=transcript, error=str(err),
-            )
+            try:
+                self._log_call(
+                    stage=stage, key=key, kind="structured", system=system, prompt=prompt, response=None,
+                    started=started, usage=usage, transcript=transcript, error=str(err),
+                    error_type=type(err).__name__,
+                )
+            except Exception as log_error:  # the stage fails on the log's error; the call's is its cause
+                raise log_error from err
             raise err
         self._log_call(
             stage=stage, key=key, kind="structured", system=system, prompt=prompt,
@@ -509,7 +748,7 @@ class OpenAICompatibleLLM(LLMClient):
         messages: list[dict[str, Any]] = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
         limit = max_iterations or self.cfg.max_agent_iterations
         text = ""
-        error: LLMError | LLMUnavailable | None = None
+        error: LLMError | LLMUnavailable | LLMCredentialsRefused | AgentStopped | None = None
         stopped_at_limit = False
         try:
             for i in range(limit):
@@ -552,6 +791,9 @@ class OpenAICompatibleLLM(LLMClient):
                         else:
                             try:
                                 result = tool.invoke(args)
+                            except AgentStopped:  # no result for the model, and no further turn (ToolStopped too)
+                                calls.append({"name": name, "input": args, "result": STOPPED_RESULT})
+                                raise
                             except pydantic.ValidationError as e:
                                 result = f"REJECTED: invalid arguments for {name}: {e}"
                             except Exception as e:  # a tool bug must not abort the run; the model sees the error
@@ -561,20 +803,33 @@ class OpenAICompatibleLLM(LLMClient):
                 text = content
             else:
                 stopped_at_limit = True
-        except (LLMError, LLMUnavailable) as e:
+        except (LLMError, LLMUnavailable, LLMCredentialsRefused, AgentStopped) as e:
             error = e
         if stopped_at_limit:
             text = (text + "\n" if text else "") + f"(stopped: iteration limit of {limit} reached)"
             if self.workspace:
                 self.workspace.audit("agent_iteration_limit", stage=stage, key=key, limit=limit)
-        self._log_call(
+        logged = dict(
             stage=stage, key=key, kind="agent", system=system, prompt=prompt, response=text,
             started=started, usage=usage, tool_calls=calls, transcript=transcript,
-            error=str(error) if error else None,
+            # a ToolStopped's message is the tool's own words; other stops are logged by a fixed text
+            error=("stopped by a tool" if isinstance(error, AgentStopped) and not isinstance(error, ToolStopped)
+                   else str(error)) if error else None,
+            error_type=type(error).__name__ if error else None,
         )
-        if error is not None:
-            # Tool calls already made (e.g. applied repairs) stay visible to the caller via the log.
+        if isinstance(error, AgentStopped):
+            # a stop is never lost: a log that cannot be written does not take its place (row 101)
+            self._log_ended_call(error, **logged)
             raise error
+        if error is not None:
+            # a model error whose verbatim record cannot be written raises the log's error, caused by
+            # the model's: its caller keeps nothing of the call
+            try:
+                self._log_call(**logged)
+            except Exception as log_error:
+                raise log_error from error
+            raise error
+        self._log_call(**logged)
         if self.record_dir:
             save_recording(
                 self.record_dir, stage, key,

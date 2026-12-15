@@ -66,14 +66,21 @@ Edit `.env`:
 * `LLM_MODEL_FILE`, `LLM_MODEL_NAME`, `LLM_CONTEXT`: the model's GGUF file in `models/` (the first
   part, for a model split into several files), the
   name projects use for it, and its context length. The defaults are for gpt-oss-120b.
+* `OMOP_AGENT_LLM_API_KEY`: the model server's key, needed to start the `llm` service, which
+  refuses to start without one (so nobody else on the compose network can use the model).
+  At least 16 letters and digits only, for example from `openssl rand -hex 24`. The app sends the same key to
+  it, and a key is sent over plain `http` only to this machine's own loopback address, so each
+  project that uses the `llm` service needs `allow_http_key: true` under `llm:` in its
+  `omop_agent.yaml`.
 * `LLAMA_CPP_IMAGE`: only to run another llama.cpp release than the pinned one, or to pull it
   from a mirror (see "Updating").
 * `ATHENA_DOWNLOAD_URL`: the link Athena e-mails you, if you download the vocabulary here.
   Treat it like a password.
-* `OMOP_AGENT_WEB_SECRET`: optional. A key of at least 32 characters for signing sessions,
-  for example from `openssl rand -hex 32`. If it is empty, one is generated in `data/secret_key`
-  and kept across restarts. The app does not start on a key file it cannot use (fewer than 32
-  printable characters, or not a readable file); see Troubleshooting.
+* `OMOP_AGENT_WEB_SECRET`: optional. A key of at least 32 characters, with at least 8
+  different ones, for signing sessions, for example from `openssl rand -hex 32`. If it is empty,
+  one is generated in `data/secret_key` and kept across restarts. The app does not start on a key
+  file it cannot use (fewer than 32 printable characters, fewer than 8 different characters, or
+  not a readable file); see Troubleshooting.
 * `OMOP_AGENT_UID` and `OMOP_AGENT_GID`: the output of `id -u` and `id -g`. The app then writes
   files as you, and you can edit them.
 
@@ -89,7 +96,7 @@ Then start it:
 
 ```bash
 mkdir -p projects data athena source models
-docker compose --profile llm up -d --build
+docker compose --profile llm up -d --build --wait  # waits until healthy: up to the model server's 15-minute start period
 docker compose ps                                   # all three should be "healthy"
 docker compose run --rm app users add YOUR-NAME --role operator --full-name "Your Name"
 ```
@@ -169,6 +176,9 @@ internal network or VPN.
    another machine you control, uncomment `on_premises: true` under `llm:`. Until then the
    project stops for the privacy review. Leave it commented when the
    address forwards to a model elsewhere, such as a tunnel, a gateway or an Ollama cloud model.
+   The bundle's `llm` service needs a key (see `.env`), and the app sends a key over plain
+   `http` only to this machine's own loopback address, so for this service also uncomment
+   `allow_http_key: true` under `llm:`: it is not set for you.
    Set two values the build cannot know:
    * `cdm_source.source_release_date`: the date of the data extract. Residency episodes that are
      still open (no exit date) end on it. Unset, the build derives a date from the exit dates and
@@ -267,7 +277,9 @@ tar czf omop-files-$(date +%F).tgz projects data .env
 ```
 
 `data/` holds the session key and the account password hashes. `.env` holds the database
-passwords and API keys. Store both like other secrets.
+passwords and API keys. Store both like other secrets. Files restored from a backup must be owned
+by the account the app runs as (`OMOP_AGENT_UID`) with mode 0600: the app narrows wider modes at
+start and warns, but cannot do so for a file owned by another account.
 
 ## Updating
 
@@ -279,11 +291,17 @@ docker compose up -d --build
 Accounts, projects, approvals and the database are kept.
 
 `docker compose up` leaves the model server alone, because it is in the `llm` profile. After an
-update that changes it, or after setting `LLAMA_CPP_IMAGE`, recreate it:
+update that changes it, or after setting `LLAMA_CPP_IMAGE`, recreate it, together with the app (which
+takes the same key):
 
 ```bash
-docker compose --profile llm up -d llm
+docker compose --profile llm up -d --wait
 ```
+
+`--wait` returns when every container is healthy, and fails when one is not: a server that refuses to
+start, or one whose health check never passes. Loading the weights can take up to the health check's
+start period (15 minutes) plus five failed checks 30 seconds apart before it reports a failure. Without
+`--wait`, `up -d` prints "Started" for a container that then restarts in a loop.
 
 The bundle runs llama.cpp release b13043, pinned by digest. Releases are listed at
 https://github.com/ggml-org/llama.cpp/releases (tags `b<number>`). To move to a newer one, read the
@@ -296,12 +314,32 @@ docker buildx imagetools inspect ghcr.io/ggml-org/llama.cpp:server-b13043
 with that release's number in place of 13043. Set
 `LLAMA_CPP_IMAGE=ghcr.io/ggml-org/llama.cpp:server-b<release>@sha256:<digest>` in `.env`, recreate
 the service as above, and check it with
-`docker compose run --rm app llm-check -c /srv/projects/<name>/omop_agent.yaml`. When a digest is
+`docker compose run --rm app llm-check -c /srv/projects/<name>/omop_agent.yaml`, which also sends one
+request without the key and fails when the server does not refuse it. The image must contain
+`/bin/sh`, `curl` and `/app/llama-server`, and its server must read its key from `LLAMA_API_KEY` and
+require it on `/props`, as the releases from b6000 to b13043 do (their source lists the paths that are
+open: `/props` is on none of the lists): the service's health check asks `/props` with and without
+the key. When a digest is
 given the tag is not checked: a new tag with the old digest still runs the old image.
 
+The database image is pinned the same way (`postgres:16` by digest, read from Docker Hub on
+2026-12-14); `POSTGRES_IMAGE` in `.env` replaces it. A PostgreSQL major version cannot be started on
+the data of another: dump and restore first.
+
+All containers run with `no-new-privileges`. The app and the model server also run with every Linux
+capability dropped and a read-only root file system (the app writes only to its three writable mounted
+folders and `/tmp`); the model server reads the files in `models/` as root without the
+capability that bypasses file permissions, so they must be readable by everyone on the server.
+
 Run on 2026-12-08: the `imagetools inspect` command, which printed
-`Digest: sha256:fd349ea1bebb5b2eb1e31987260d955261d6c9f2d72bf7768d7922e76f0dcb1a`. Not run: the
-`--profile llm up` and `llm-check` commands inside the bundle.
+`Digest: sha256:fd349ea1bebb5b2eb1e31987260d955261d6c9f2d72bf7768d7922e76f0dcb1a`. Run on 2026-12-14:
+`docker compose --profile llm up -d --wait` with an empty key (exit 1 after 7 s, `container ... is
+unhealthy`, the reason in `docker compose logs llm`) and with a key (exit 0 in 7 s, all three containers
+healthy), with a llama.cpp b13043 server built from source in place of the pinned image (a model of
+1 MB), and the check of the key sent without it (`llm-check`'s first check) against that server,
+against one started without a key (failed, as intended) and against stand-ins. Not run: the pinned
+llama.cpp image itself (its download host was refused), a full `llm-check` on the bundle's model and
+the `docker compose --profile llm up -d` of the pinned image.
 
 An update can change the CDM that an unchanged design builds. The update that added one row per
 key, the observation-period merge, routing by domain and the eras does: the first build of each
@@ -341,11 +379,47 @@ approved. Things to check after an update:
   it your proxy's CA certificate:
   `docker build --secret id=extra_ca,src=/path/to/ca.crt --build-arg HTTPS_PROXY=$HTTPS_PROXY -t omop-agent:local ..`.
   Then run `docker compose up -d` without `--build`.
+* **The `llm` container keeps restarting.** `docker compose logs llm` says why, and
+  `docker compose --profile llm up -d` reports "Started" either way (use `--wait`), so look there
+  first. One `unauthorized: Invalid API Key` line per container start is the health check asking
+  whether a request without a key is refused, and each `llm-check` run adds one; any others come
+  from a client with a wrong or missing key. Without
+  `OMOP_AGENT_LLM_API_KEY` in `.env` (or with a key of fewer than 16 characters or with anything but
+  letters and digits in it) the model server refuses to start. A variable of the same name exported in
+  your shell overrides `.env`: unset it. After fixing `.env`, run
+  `docker compose --profile llm up -d --wait`, not `up -d llm`: the app has to be recreated too, to
+  receive the new key. Another cause: the files in `models/` must be readable by the model
+  container's user (root, without the capability that bypasses file permissions): `chmod a+r
+  models/*.gguf` (every part of a split model) and `chmod a+rx models` (Not run: the log then names
+  "Permission denied"). A third: the log restarts in the middle of loading with no error, which is a
+  kill for lack of memory (the model needs about its file size in free RAM, besides the context):
+  `docker inspect --format '{{.State.OOMKilled}}' <container>` says true for a limit set on the
+  container (Run: it printed false for a healthy container), and for a kill by the host `dmesg` or
+  `journalctl -k` holds an "Out of memory" line (Not run in this bundle; seen in a session that loaded a
+  model larger than the free memory).
+* **"cannot reach the model server" from a project on the `llm` service.** Check
+  `docker compose logs llm` first: while that container is restarting its name does not resolve, and
+  the cause is in its own log, not in the project's configuration. A "refused the credentials"
+  message after setting the key usually means the app was not recreated: run
+  `docker compose --profile llm up -d --wait`.
 * **"Permission denied" under `projects/` or `data/`.** Set `OMOP_AGENT_UID` and
   `OMOP_AGENT_GID` in `.env` to the folders' owner, or `chown` the folders to 10001:10001.
 * **The `app` container keeps restarting.** `docker compose logs app` says why. When it names the
   session key file, delete `data/secret_key` (a new key is generated, which signs everyone out), or
   write a key into it as the README describes under "Upgrading".
+* **Every page says "Sign-in unavailable"** (HTTP 503). The accounts file `data/users.json` cannot
+  be read, went missing after accounts were seen, or holds something this program does not write: an
+  empty file, a missing field, a value of another type, or an account name `omop-agent users add`
+  would refuse (a hand edit, for example). `docker compose logs app` names the file, the account and
+  the field while pages are requested: again when the reason changes, otherwise at most once a minute,
+  and a `WARNING` line says when the file can be read again. Restore it from a backup, owned by
+  `OMOP_AGENT_UID` with mode 0600, or correct the named field by hand; no restart is needed. A browser
+  that stayed signed in through the outage is checked as usual once the file is back, so the page
+  offers it a sign-out meanwhile. `/healthz`, which the container's health check reads, reports only
+  that the app answers, so the container stays healthy during this. When the file cannot be read at
+  start, the app does not start: the container keeps restarting and its log gives the same reason. A
+  missing file at start is a first run: the app starts with no accounts. (Not run in this bundle; the
+  page and the log lines were seen with `omop-agent serve` outside Docker.)
 * **"The vocabulary database cannot be reached"** on the mappings page. Check
   `docker compose ps` and `docker compose logs db`.
 * **`init` scripts did not run** (no `omop` role). They only run when the database volume is

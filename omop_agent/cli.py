@@ -32,6 +32,7 @@ def _exclusive(p):
     import psycopg
 
     from .etl.runner import server_error
+    from .llm import LLMCredentialsRefused, ToolStopped
     from .pipeline import PipelineStopped
     from .runlock import RunInProgress, run_lock
 
@@ -51,6 +52,10 @@ def _exclusive(p):
             raise typer.Exit(2)
         except psycopg.errors.LockNotAvailable as e:  # a lock_timeout of the role or the server (design/validate.py)
             console.print(f"[red]{escape(server_error(e))}[/]", highlight=False)
+            p.close()
+            raise typer.Exit(1)
+        except (LLMCredentialsRefused, ToolStopped) as e:  # the stage is normally marked failed and audited already
+            console.print(f"[red]{escape(str(e))}[/]", highlight=False)
             p.close()
             raise typer.Exit(1)
 
@@ -184,6 +189,10 @@ llm:
   # itself runs on infrastructure you control: not when a local address forwards to a remote model
   # (an SSH tunnel, a gateway or VPN, an Ollama ":cloud" model).
   # on_premises: true
+  # A key for the model server (OMOP_AGENT_LLM_API_KEY) is sent only over https or over http to this
+  # machine. The bundle's "llm" service is another host on the compose network, reached over http:
+  # uncomment this only for a server you control on a network you trust.
+  # allow_http_key: true
   reasoning_effort: medium     # gpt-oss: low | medium (its default) | high
   # timeout_seconds: 3600      # CPU inference is slow; one call may take minutes
   # record_dir: ./recordings   # save live answers for offline replay
@@ -380,15 +389,20 @@ def mapping_memory(config: Path = ConfigOpt) -> None:
         if memory is None:
             console.print("No mapping memory: set mapping.memory_path in the project config.")
             raise typer.Exit(1)
+        failed = False
         if p.ws.decisions_json.exists():
             n = p.remember_mappings(import_review(p.ws))
             if n is not None:
                 console.print(f"recorded {n} reviewed mappings of this project")
+            failed = n is None  # the pipeline's log above says why
         st = memory.stats()
-        if memory.warning:
-            console.print(f"[yellow]{memory.warning}[/]")
+        for text in (memory.warning, memory.notice):
+            if text:
+                console.print(f"[yellow]{escape(text)}[/]", highlight=False)
         console.print(f"{memory.path}: {st['mappings']} mappings to {st['concepts']} concepts "
                       f"from {st['projects']} project(s)")
+        if failed:
+            raise typer.Exit(1)
     finally:
         p.close()
 
@@ -611,18 +625,24 @@ def serve(
     except ImportError as e:
         console.print(f"[red]The web app needs extra packages ({e.name}): pip install 'omop-agent[web]'[/]")
         raise typer.Exit(1)
-    from .web.security import SecretKeyError
-    from .web.users import UserStore
+    from .web.security import SecretKeyError, warnings_to_stderr
+    from .web.users import UserError, UserStore
 
+    warnings_to_stderr()
     try:
         web = create_app(
             projects, data_dir, secure_cookies=secure_cookies, session_hours=session_hours,
             secret_key=os.environ.get("OMOP_AGENT_WEB_SECRET"),
         )
-    except SecretKeyError as e:
+    except (SecretKeyError, UserError) as e:
         console.print(f"[red]{escape(str(e))}[/]", highlight=False, soft_wrap=True)
         raise typer.Exit(1)
-    if not UserStore(data_dir).list():
+    try:
+        no_accounts = not UserStore(data_dir).list()
+    except UserError as e:
+        console.print(f"[red]{escape(str(e))}[/]", highlight=False, soft_wrap=True)
+        raise typer.Exit(1)
+    if no_accounts:
         console.print(f"[yellow]No accounts yet. Create one: omop-agent users add NAME --role operator --data-dir {data_dir}[/]")
     console.print(f"Serving projects from {projects.resolve()} on http://{host}:{port}")
     uvicorn.run(
@@ -644,8 +664,10 @@ def _password(password_stdin: bool) -> str:
 
 
 def _users(data_dir: Path):
+    from .web.security import warnings_to_stderr
     from .web.users import UserStore
 
+    warnings_to_stderr()
     return UserStore(data_dir)
 
 
@@ -655,7 +677,7 @@ def _user_change(fn, *args) -> None:
     try:
         user = fn(*args)
     except UserError as e:
-        console.print(f"[red]{e}[/]")
+        console.print(f"[red]{escape(str(e))}[/]", highlight=False, soft_wrap=True)
         raise typer.Exit(1)
     if user is not None:
         console.print(f"{user.name}: {user.role}{'' if user.active else ' (disabled)'}")
@@ -676,8 +698,15 @@ def users_add(
 @users_app.command("list")
 def users_list(data_dir: Path = DataDirOpt) -> None:
     """List the accounts."""
+    from .web.users import UserError
+
     table = Table("name", "full name", "role", "active", "created")
-    for u in _users(data_dir).list():
+    try:
+        accounts = _users(data_dir).list()
+    except UserError as e:
+        console.print(f"[red]{escape(str(e))}[/]", highlight=False, soft_wrap=True)
+        raise typer.Exit(1)
+    for u in accounts:
         table.add_row(u.name, u.full_name, u.role, "yes" if u.active else "no", u.created_at)
     console.print(table)
 

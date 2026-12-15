@@ -77,6 +77,7 @@ code { font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; 
 .stat .k { color: var(--muted); font-size: 12px; }
 
 .tw { overflow-x: auto; margin: 8px 0 4px; }
+.tw:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
 table { border-collapse: collapse; width: 100%; font-size: 14px; }
 th, td { text-align: left; vertical-align: top; padding: 6px 10px; border-bottom: 1px solid var(--border); }
 th { font-size: 12px; font-weight: 600; color: var(--text-2); text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; border-bottom-width: 2px; }
@@ -178,7 +179,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
 <section id="s2" class="card">
   <h2><span class="sn">2</span>Pipeline timeline</h2>
   {% if timeline.has_state %}
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Pipeline timeline"><table>
     <thead><tr><th>Stage</th><th>Status</th><th>Updated</th><th>Details</th></tr></thead>
     <tbody>
     {% for s in timeline.stages %}
@@ -189,7 +190,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
   {% else %}{{ empty('Not run: no state.json in the workspace.') }}{% endif %}
   <h3>Reviews</h3>
   <p class="muted">As they stand for this build.</p>
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Reviews"><table>
     <thead><tr><th>Review</th><th>State</th><th>Approved by</th><th>When</th><th>Note</th><th>Last run</th></tr></thead>
     <tbody>
     {% for r in reviews %}
@@ -210,7 +211,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
     <div class="stat"><div class="v">{{ source.pii|length }}</div><div class="k">PII columns withheld</div></div>
   </div>
   <p class="muted">{{ source.source_type }} source, profiled {{ source.generated_at }}.</p>
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Source summary"><table>
     <thead><tr><th>Table</th><th class="n">Rows</th><th class="n">Columns</th><th class="n">PII</th><th>Description</th><th>Grain</th></tr></thead>
     <tbody>
     {% for t in source.tables %}
@@ -224,7 +225,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
   {% else %}{{ empty('None detected.') }}{% endif %}
   <h3>Reading the values</h3>
   {% if source.reading %}
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Reading the values"><table>
     <thead><tr><th>Column</th><th>Type</th><th>Format</th><th>Shapes</th><th class="n">Do not fit</th><th>Their shapes</th><th class="n">Partial dates</th><th>Offsets</th><th class="n">NA markers</th><th>Notes</th></tr></thead>
     <tbody>{% for d in source.reading %}<tr><td><code>{{ d.table }}.{{ d.column }}</code></td><td>{{ d.type }}</td><td>{% if d.format %}<code>{{ d.format }}</code>{% endif %}</td><td class="wrap">{{ d.shapes }}</td><td class="n">{{ d.nonconforming }}</td><td class="wrap">{{ d.nonconforming_shapes }}</td><td class="n">{{ d.partial }}</td><td class="wrap">{{ d.offsets }}</td><td class="n">{{ d.na_markers }}</td><td class="wrap">{{ d.notes }}</td></tr>{% endfor %}</tbody>
   </table></div>
@@ -250,7 +251,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
   <h3>What the build does beyond the mappings</h3>
   <dl class="facts rules">{% for r in design.rules %}<div><dt>{{ r.label }}</dt><dd>{{ r.text }}</dd></div>{% endfor %}</dl>
   <p class="muted">Fields by kind: {% for k in design.kinds_total %}{{ k.kind }} {{ k.n }}{{ ' · ' if not loop.last else '' }}{% endfor %}</p>
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Design overview by table"><table>
     <thead><tr><th>Target</th><th>Source</th><th>Joins / filter</th><th class="n">Fields</th><th>Kinds</th><th>Rationale</th></tr></thead>
     <tbody>
     {% for t in design.tables %}
@@ -280,14 +281,14 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
   {% if vocab %}
   <p>Vocabulary version: <strong>{{ vocab.vocabulary_version or 'unknown' }}</strong> · {{ vocab.loaded|length }} vocabularies loaded · {{ vocab.required|length }} required, {{ vocab.n_missing }} missing</p>
   {% if vocab.required %}
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Vocabulary"><table>
     <thead><tr><th>Required vocabulary</th><th>Present</th><th>Reason</th></tr></thead>
     <tbody>{% for r in vocab.required %}<tr><td>{{ r.vocabulary_id }}</td><td>{{ badge('present', 'ok') if r.present else badge('missing', 'fail') }}</td><td class="wrap">{{ r.reason }}</td></tr>{% endfor %}</tbody>
   </table></div>
   {% endif %}
   <h3>Code coverage</h3>
   {% if vocab.coverage %}
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Code coverage"><table>
     <thead><tr><th>Target field</th><th>Vocabulary</th><th>Source table</th><th class="n">Distinct codes</th><th class="n">Found</th><th class="n">Mapped to standard</th><th class="n">Records</th><th class="n">Records mapped</th><th class="n">%</th><th>Top unmatched</th></tr></thead>
     <tbody>
     {% for c in vocab.coverage %}
@@ -307,7 +308,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
 <section id="s6" class="card">
   <h2><span class="sn">6</span>Vocabulary mapping</h2>
   {% if mapping %}
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Vocabulary mapping"><table>
     <thead><tr><th>Source vocabulary</th><th class="n">Terms</th><th class="n">Approved</th><th class="n">Unchecked</th><th class="n">Flagged</th><th class="n">Rejected</th><th class="n">Unmapped (0)</th><th class="n">Suppressed</th><th class="n">Records mapped</th><th class="n">%</th></tr></thead>
     <tbody>
     {% for v in mapping.vocabularies + [mapping.totals] %}
@@ -318,7 +319,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
   <p class="muted">UNCHECKED mappings are {{ 'loaded into' if mapping.use_unchecked_in_etl else 'excluded from' }} the ETL (<code>mapping.use_unchecked_in_etl</code>).</p>
   <h3>Terms needing human review ({{ mapping.review_total }})</h3>
   {% if mapping.review %}
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Terms needing human review"><table>
     <thead><tr><th>Status</th><th>Vocabulary</th><th>Code</th><th>Term</th><th class="n">Frequency</th><th>Proposed concept</th><th>Equivalence</th><th class="n">Confidence</th></tr></thead>
     <tbody>
     {% for r in mapping.review %}
@@ -344,7 +345,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
     <div class="stat"><div class="v">{{ etl.duration|secs }}</div><div class="k">duration</div></div>
   </div>
   <p class="muted">Started {{ etl.started_at }}{% if etl.finished_at %}, finished {{ etl.finished_at }}{% endif %}.</p>
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="ETL run"><table>
     <thead><tr><th>Step</th><th>Table</th><th class="n">Rows inserted</th><th class="n">Source rows</th><th class="n">Retention</th><th>Statistics</th><th>Visit links</th><th class="n">Time</th><th>Error</th></tr></thead>
     <tbody>
     {% for s in etl.steps %}
@@ -355,7 +356,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
   <p class="muted">Retention: source rows kept per source row, as etlRecordRetention counts them (rows that lost to another row of their key are not lost, and the extra rows of a code mapped to several concepts do not count). Statistics: for steps that keep one row per key, source rows that lost to another row of their key (dup), keys an earlier mapping loaded (earlier), keys whose rows disagree (conflicting), visits whose rows are separate stays; for the observation-period merge, the episodes loaded and the periods they became (episodes that end before they start are dropped; open episodes end at the source release date, configured or derived from the exit dates, or at death; overlapping and back-to-back episodes merge; the persons with overlapping episodes, or with an open episode followed by a later one, are counted for review), and the persons without a period that the fill gave one from their events; for the route steps, the records they moved to the table of their concept's domain (they load none, so they have no retention); for the eras, the table they are derived from; for the id-map steps, the new keys they numbered, and for the pruning steps the keys they retired (people and visits not loaded; they keep their ids for when they return); for other mappings, the extra rows their codes with several concepts added (1-to-many). Visit links: records linked to a visit of their own person / records with a visit key; others name another person's visit, a visit a visit mapping left out (filtered), or a key no visit mapping reads.</p>
   {% if etl.moved %}
   <h3>Records moved to the table of their concept's domain</h3>
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Records moved to the table of their concept's domain"><table>
     <thead><tr><th>From</th><th>To</th><th>Concept domain</th><th class="n">Records</th><th class="n">With a value dropped</th></tr></thead>
     <tbody>
     {% for m in etl.moved %}
@@ -367,7 +368,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
   {% endif %}
   {% if etl.value_rows %}
   <h3>Values not loaded as written</h3>
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Values not loaded as written"><table>
     <thead><tr><th>Field</th><th>Step</th><th class="n">Unreadable</th><th class="n">Partial date completed</th><th class="n">Partial date left NULL</th><th class="n">Required value defaulted</th><th class="n">Row dropped (required value NULL)</th><th class="n">Offset ignored</th><th class="n">Offset converted</th></tr></thead>
     <tbody>
     {% for v in etl.value_rows %}
@@ -398,7 +399,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
   </div>
   {% endif %}
   {% for title, rows in [('Severity', dq.by_severity), ('Kahn category', dq.by_category)] %}
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Data quality by {{ title|lower }}"><table>
     <thead><tr><th>{{ title }}</th><th class="n">Passed</th><th class="n">Failed</th><th class="n">Error</th><th class="n">Not applicable</th><th class="n">Total</th></tr></thead>
     <tbody>
     {% for r in rows %}
@@ -410,7 +411,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
   {% if dq.failed or not dq.derived_failed %}
   <h3>Failed checks{% if dq.derived_failed %} of the loaded tables{% endif %}</h3>
   {% if dq.failed %}
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Failed checks"><table>
     <thead><tr><th>Check</th><th>Severity</th><th>Category</th><th class="n">Violated rows</th><th class="n">% violated</th><th class="n">Threshold</th><th>Description</th></tr></thead>
     <tbody>
     {% for f in dq.failed %}
@@ -427,7 +428,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
   {% endif %}
   {% for g in dq.derived_failed %}
   <h3>Failed checks of {{ g.table }} <span class="muted">({% if g.not_built %}not built: {{ g.not_built }}{% else %}derived by the build from {{ g.source }}{% endif %})</span></h3>
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Failed checks of {{ g.table }}"><table>
     <thead><tr><th>Check</th><th>Severity</th><th>Category</th><th class="n">Violated rows</th><th class="n">% violated</th><th class="n">Threshold</th><th>Description</th></tr></thead>
     <tbody>
     {% for f in g.failed %}
@@ -447,7 +448,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
   {% elif dq.derived_failed %}<p class="muted">These checks are never sent to the repair agent.</p>{% endif %}
   {% if dq.errors %}
   <h3>Checks that errored</h3>
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Checks that errored"><table>
     <thead><tr><th>Check</th><th>Severity</th><th>Error</th></tr></thead>
     <tbody>{% for e in dq.errors %}<tr{% if e.blocking %} class="blocking"{% endif %}><td><code>{{ e.key }}</code></td><td>{{ e.severity }}</td><td class="err">{{ e.error }}</td></tr>{% endfor %}</tbody>
   </table></div>
@@ -466,16 +467,16 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
   {% endif %}
   {% for it in repairs.iterations %}
   <h3>Iteration {{ it.iteration }}</h3>
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Iteration {{ it.iteration }}"><table>
     <thead><tr><th>Field</th><th>Change</th><th>Rationale</th><th>Trigger</th></tr></thead>
     <tbody>{% for a in it.actions %}<tr><td><code>{{ a.target }}</code></td><td class="wrap">{{ a.change }}</td><td class="wrap">{{ a.rationale }}</td><td class="wrap"><code>{{ a.trigger }}</code></td></tr>{% endfor %}</tbody>
   </table></div>
   {% endfor %}
   {% if repairs.events %}
   <h3>Repair agent runs (audit log)</h3>
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Repair agent runs (audit log)"><table>
     <thead><tr><th>Time</th><th class="n">Iteration</th><th>Outcome</th><th>Trigger</th><th>Detail</th></tr></thead>
-    <tbody>{% for e in repairs.events %}<tr><td class="n">{{ e.at }}</td><td class="n">{{ e.iteration }}</td><td>{{ badge(e.outcome, {'done': 'ok', 'skipped': 'warn', 'failed': 'fail'}[e.outcome]) }}</td><td class="wrap"><code>{{ e.trigger }}</code></td><td class="wrap">{{ e.detail }}</td></tr>{% endfor %}</tbody>
+    <tbody>{% for e in repairs.events %}<tr><td class="n">{{ e.at }}</td><td class="n">{{ e.iteration }}</td><td>{{ badge(e.outcome, {'done': 'ok', 'skipped': 'warn', 'failed': 'fail', 'undone': 'warn', 'stopped': 'warn'}[e.outcome]) }}</td><td class="wrap"><code>{{ e.trigger }}</code></td><td class="wrap">{{ e.detail }}</td></tr>{% endfor %}</tbody>
   </table></div>
   {% endif %}
   {% endif %}
@@ -488,21 +489,21 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
   <p class="muted">Counts below {{ cdm.min_cell_count }} are shown as &lt;{{ cdm.min_cell_count }} and drawn without a bar.{% if cdm.cdm_source %} CDM source: {{ cdm.cdm_source.cdm_source_name }} (CDM {{ cdm.cdm_source.cdm_version }}, vocabulary {{ cdm.cdm_source.vocabulary_version }}).{% endif %}</p>
   <h3>Record counts</h3>
   {% if cdm.record_counts %}
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Record counts"><table>
     <thead><tr><th>Table</th><th class="n">Records</th><th><span class="muted">relative</span></th></tr></thead>
     <tbody>{% for r in cdm.record_counts %}<tr><td>{{ r.table }}</td><td class="n">{{ r.display }}</td>{{ bar(r) }}</tr>{% endfor %}</tbody>
   </table></div>
   {% else %}{{ empty('The CDM tables are empty.') }}{% endif %}
   {% if cdm.gender %}
   <h3>Persons by gender</h3>
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Persons by gender"><table>
     <thead><tr><th>Gender</th><th class="n">Concept id</th><th class="n">Persons</th><th></th></tr></thead>
     <tbody>{% for r in cdm.gender %}<tr><td>{{ r.concept_name }}</td><td class="n">{{ r.concept_id }}</td><td class="n">{{ r.display }}</td>{{ bar(r) }}</tr>{% endfor %}</tbody>
   </table></div>
   {% endif %}
   {% if cdm.birth_decades %}
   <h3>Year of birth by decade</h3>
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Year of birth by decade"><table>
     <thead><tr><th>Decade</th><th class="n">Persons</th><th></th></tr></thead>
     <tbody>{% for r in cdm.birth_decades %}<tr><td>{{ r.decade }}</td><td class="n">{{ r.display }}</td>{{ bar(r) }}</tr>{% endfor %}</tbody>
   </table></div>
@@ -527,7 +528,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
   {% endif %}
   {% for t in cdm.top_concepts %}
   <h3>Top concepts: {{ t.table }} <span class="muted">({{ t.field }})</span></h3>
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Top concepts: {{ t.table }} ({{ t.field }})"><table>
     <thead><tr><th class="n">Concept id</th><th>Name</th><th class="n">Records</th><th></th></tr></thead>
     <tbody>{% for r in t.rows %}<tr><td class="n">{{ r.concept_id }}</td><td class="wrap">{{ r.concept_name }}</td><td class="n">{{ r.display }}</td>{{ bar(r) }}</tr>{% endfor %}</tbody>
   </table></div>
@@ -550,7 +551,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
   </div>
   <p class="muted">Configured: {{ project.llm }}.</p>
   {% if llm.stages %}
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="LLM usage"><table>
     <thead><tr><th>Stage</th><th class="n">Calls</th><th class="n">Input tokens</th><th class="n">Output tokens</th><th class="n">Errors</th><th class="n">Time</th></tr></thead>
     <tbody>{% for s in llm.stages %}<tr><td>{{ s.stage }}</td><td class="n">{{ s.calls }}</td><td class="n">{{ s.input_tokens|num }}</td><td class="n">{{ s.output_tokens|num }}</td><td class="n">{{ s.errors }}</td><td class="n">{{ s.seconds|secs }}</td></tr>{% endfor %}</tbody>
   </table></div>

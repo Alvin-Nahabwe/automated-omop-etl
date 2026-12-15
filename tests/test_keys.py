@@ -16,6 +16,7 @@ from omop_agent.models import CustomSQL, ETLRunResult, FieldMapping, TableLoadRe
 from omop_agent.quality.checks import etl_checks, gate, run_builtin_checks
 from omop_agent.quality.repair import _mapping_diff, _same_mapping_logic, data_loss_issues, identity_issues
 from test_etl import S, count, fixed_ref, id_map, set_field
+from test_quality import _told
 from test_quality import repair_env as repair_env  # a fixture
 
 EMR_KEY = "COALESCE({a}.hdss_id, 'EMR:' || {a}.patient_no)"
@@ -268,7 +269,7 @@ def test_one_row_per_key_tables_are_deduplicated():
 
 def test_validator_key_warnings():
     def keyed(spec) -> list[str]:
-        return [str(i) for i in validate_spec(spec) if "id space" in i.message or "another form" in i.message
+        return [str(i) for i in validate_spec(spec, link_columns={}) if "id space" in i.message or "another form" in i.message
                 or "key table" in i.message or "dedup_order" in i.message]
 
     assert keyed(multi_spec()) == []  # prefixed keys, visit keys written as the visit mappings do
@@ -294,7 +295,7 @@ def test_validator_key_warnings():
         spec = fixed_ref()
         spec.mapping_for("death").dedup_order = bad
         assert any(i.severity == "error" and i.target_table == "death" and "dedup_order" in i.message
-                   for i in validate_spec(spec)), bad
+                   for i in validate_spec(spec, link_columns={})), bad
 
 
 def test_dedup_order_paren_refused_at_runtime():
@@ -320,7 +321,7 @@ def test_dedup_order_must_not_draw():
         assert "changes from call to call" in dedup_order_issue(order), order
         spec = multi_spec(order)
         assert any(i.severity == "error" and i.target_table == "death" and "changes from call to call" in i.message
-                   for i in validate_spec(spec)), order
+                   for i in validate_spec(spec, link_columns={})), order
     for order in ("w.verified = '1' DESC", "to_date(w.va_date, 'DD/MM/YYYY') DESC", "'random()'", None):
         assert dedup_order_issue(order) is None, order
 
@@ -823,7 +824,7 @@ def test_validator_explains_the_generated_steps(staged, monkeypatch):
     conn, schemas, cfg = staged
     stage_extra(conn, schemas.src)
     spec = multi_spec()
-    assert [str(i) for i in validate_spec(spec, conn=conn, schemas=schemas, cfg=cfg) if i.severity == "error"] == []
+    assert [str(i) for i in validate_spec(spec, conn=conn, schemas=schemas, cfg=cfg, link_columns={}) if i.severity == "error"] == []
 
     def explained(clean: list[TableMapping]) -> list[str]:
         with rollback_only(conn):  # a visit map table that is not there: its steps cannot run
@@ -928,7 +929,7 @@ def test_key_texts_compare_as_the_id_maps_do():
     for written in ("i.individual_id::text", "(i.individual_id)::varchar", "( I.individual_id :: TEXT )"):
         spec = set_field(fixed_ref(), "person", "person_id", expression=written)
         assert key_sources(spec, "person") == [], written
-        assert not any("person key table" in i.message for i in validate_spec(spec)), written
+        assert not any("person key table" in i.message for i in validate_spec(spec, link_columns={})), written
     spec = set_field(fixed_ref(), "person", "person_id", expression="i.individual_id::int")
     assert [tm.source.table for tm, _, _ in key_sources(spec, "person")] == ["individuals"]
 
@@ -937,7 +938,7 @@ def test_visit_key_shapes_follow_the_visit_mappings():
     # the visit mapping writes the key in another form than the visit_key: records written like the
     # visit_key link to nothing, so their shape is reported
     spec = set_field(fixed_ref(), "visit_occurrence", "visit_occurrence_id", expression="'OPD:' || v.visit_id")
-    msgs = [str(i) for i in validate_spec(spec) if "another form than the visit keys" in i.message]
+    msgs = [str(i) for i in validate_spec(spec, link_columns={}) if "another form than the visit keys" in i.message]
     assert any(m.startswith("WARNING condition_occurrence.visit_occurrence_id: the visit key is written as d.visit_id")
                for m in msgs), msgs
     assert not any("(visit_key, clinic_visits)" in m for m in msgs)
@@ -1070,13 +1071,23 @@ def test_repair_keeps_visit_keys_and_fixes_keys_that_never_ran(repair_env):
                        "expression": expression, "rationale": "x"})
 
     # making visit keys NULL hides the records that lost their visit from the link checks: refused,
-    # a key that tests a value by the key grammar, a NULL constant by the record-drop guard
+    # a key that tests a value by the key grammar during the run, a NULL constant by the visit-key
+    # count after the run (the edit is counted, and the round is dropped)
+    import omop_agent.quality.repair as repair
+
     for expression in ("NULLIF(d.visit_id, d.visit_id)", "CASE WHEN d.visit_id ~ '^X' THEN d.visit_id END"):
         out = edit("visit_occurrence_id", "visit_id", expression)
         assert out.startswith("REJECTED:") and "a key is written only from columns" in out, (expression, out)
-    out = edit("visit_occurrence_id", "constant", "NULL")
-    assert out.startswith("REJECTED: it would take the visit key away from"), out
     assert state.actions == []
+    start = state.spec
+    out = edit("visit_occurrence_id", "constant", "NULL")
+    assert out.startswith("OK:") and repair.COUNTED_EDIT in out, out
+    assert repair.end_of_round(state, start) == [("condition_occurrence", "dry run")]
+    old, new = start.mapping_for("condition_occurrence"), state.spec.mapping_for("condition_occurrence")
+    refusal = repair.validate_mapping(new, state.spec, state.conn, state.schemas, state.cfg, old=old,
+                                      events=_told())
+    assert refusal.startswith("it would take the visit key away from"), refusal
+    state.spec, state.actions = start, []  # the round is dropped
     # another form of the key is applied (the link checks count what it links); a key is written
     # without functions, so normalising it or turning an NA marker into no key is refused (NA markers
     # are staged as NULL by source.na_values)
@@ -1128,4 +1139,4 @@ def test_prompts_say_the_first_mapping_wins():
     key = next(f for f in emr.fields if f.target_field == "person_id")
     key.expression = "e.patient_no"  # no prefix: a key found in both registers is one person
     spec.table_mappings.append(emr)
-    assert any("loaded from the mapping that comes first in the spec" in i.message for i in validate_spec(spec))
+    assert any("loaded from the mapping that comes first in the spec" in i.message for i in validate_spec(spec, link_columns={}))

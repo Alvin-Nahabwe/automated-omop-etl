@@ -32,7 +32,7 @@ from omop_agent.quality.repair import (
 )
 from omop_agent.report.inspection import _etl_section, _release_basis, characterize_cdm
 from test_etl import S, count, fixed_ref, load_ref, set_field, step
-from test_quality import NOW, _profile, plain_config
+from test_quality import NOW, _profile, _told, plain_config
 
 OPEN_FROM = date(2099, 1, 1)
 DQD_OVERLAP = """SELECT COUNT(DISTINCT a.person_id) FROM {cdm}.observation_period a
@@ -636,7 +636,8 @@ def test_repair_may_not_open_or_close_episodes(staged):
     def edit(expression: str, kind: str = "expression") -> tuple[str | None, list[str]]:
         new = set_field(spec, "observation_period", "observation_period_end_date", kind=kind,
                         expression=expression).mapping_for("observation_period")
-        return validate_mapping(new, spec, conn, schemas, cfg, old=old), observation_period_end_issues(old, new)
+        return (validate_mapping(new, spec, conn, schemas, cfg, old=old, events=_told()),
+                observation_period_end_issues(old, new))
 
     guard, static = edit("CASE WHEN r.end_date::date >= r.start_date::date THEN r.end_date::date END")
     assert guard is not None and guard.startswith("it would turn ")
@@ -654,7 +655,7 @@ def test_repair_may_not_open_or_close_episodes(staged):
     assert edit("r.end_date::date") == (None, [])
     # through the agent's tool: refused, and the spec is unchanged
     state = RepairState(spec=spec, conn=conn, schemas=schemas, cfg=cfg, profile=_profile(), iteration=1, actions=[],
-                        trigger="etlObservationPeriodMerge.observation_period.observation_period_merge")
+                        trigger="etlObservationPeriodMerge.observation_period.observation_period_merge", link_columns={})
     update = {t.name: t for t in build_repair_tools(state)}["update_field_mapping"].invoke
     out = update({"target_table": "observation_period", "target_field": "observation_period_end_date",
                   "kind": "expression", "expression": "GREATEST(r.start_date::date, r.end_date::date)",
@@ -860,7 +861,7 @@ def test_normalise_plan_follows_the_planned_tables():
 
 def test_validator_observation_period_rules():
     def op_issues(spec) -> list[tuple[str, str | None, str]]:
-        return [(i.severity, i.target_field, i.message) for i in validate_spec(spec)
+        return [(i.severity, i.target_field, i.message) for i in validate_spec(spec, link_columns={})
                 if i.target_table == "observation_period"]
 
     assert op_issues(load_ref()) == []

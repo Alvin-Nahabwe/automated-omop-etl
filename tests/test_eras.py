@@ -155,11 +155,11 @@ def test_derive_eras_off_and_overrides():
     late.custom_sql = [CustomSQL(name="eras", target_table="metadata", sql="INSERT INTO cdm.drug_era SELECT 1")]
     assert labels(compile_spec(late, S))[-3:] == ["condition_era", "custom_eras", "cdm_source"]
     # the validator says that spec SQL replaces the era step (the README advised adding eras so)
-    warned = [i for i in validate_spec(early) if "era step" in i.message]
+    warned = [i for i in validate_spec(early, link_columns={}) if "era step" in i.message]
     assert [(i.severity, i.target_table) for i in warned] == [("warning", "drug_era")]
     assert "remove that mapping or custom SQL to let the build derive drug_era" in warned[0].message
-    assert not [i for i in validate_spec(early.model_copy(update={"derive_eras": False})) if "era step" in i.message]
-    assert not [i for i in validate_spec(spec) if "era step" in i.message]
+    assert not [i for i in validate_spec(early.model_copy(update={"derive_eras": False}), link_columns={}) if "era step" in i.message]
+    assert not [i for i in validate_spec(spec, link_columns={}) if "era step" in i.message]
     # the text in a string literal or a comment is not SQL that loads it
     quoted = spec.model_copy(deep=True)
     quoted.custom_sql = [CustomSQL(name="note", target_table="metadata",
@@ -239,7 +239,7 @@ def _era_mapping(table: str = "condition_era") -> TableMapping:
 def test_repair_rejects_era_targets(tmp_path):
     spec = load_ref()
     cfg = plain_config(tmp_path)
-    state = RepairState(spec=spec, conn=None, schemas=S, cfg=cfg)
+    state = RepairState(spec=spec, conn=None, schemas=S, cfg=cfg, link_columns={})
     tools = {t.name: t for t in build_repair_tools(state)}
     replace = tools["replace_table_mapping"]
     out = replace.invoke({"target_table": "condition_era", "mapping_index": 0, "rationale": "r",
@@ -264,7 +264,7 @@ def test_repair_rejects_era_targets(tmp_path):
     custom = spec.model_copy(deep=True)
     custom.custom_sql = [CustomSQL(name="eras", target_table="condition_era", sql="INSERT INTO {cdm}.condition_era "
                                    "SELECT 1")]
-    state = RepairState(spec=custom, conn=None, schemas=S, cfg=cfg)
+    state = RepairState(spec=custom, conn=None, schemas=S, cfg=cfg, link_columns={})
     out = {t.name: t for t in build_repair_tools(state)}["replace_table_mapping"].invoke(
         {"target_table": "condition_era", "mapping_index": 0, "rationale": "r",
          "mapping_yaml": yaml.safe_dump(_era_mapping().model_dump())})
@@ -862,7 +862,7 @@ def test_era_failure_is_not_blocking(staged):
     conn.commit()
     try:
         issues = validate_spec(spec, None, conn, schemas, cfg=cfg.model_copy(
-            update={"target": cfg.target.model_copy(update={"etl_role": None})}))
+            update={"target": cfg.target.model_copy(update={"etl_role": None})}), link_columns={})
         conn.rollback()
         era = [i for i in issues if i.target_table == "drug_era"]
         assert [(i.severity, i.message.split(":")[0]) for i in era] == [

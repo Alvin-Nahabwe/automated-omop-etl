@@ -275,9 +275,9 @@ def _read_audit(ws: Workspace, problems: list[str]) -> list[dict[str, Any]]:
         except ValueError:
             bad += 1
             continue
-        if isinstance(rec, dict):
+        if isinstance(rec, dict) and isinstance(rec.get("event", ""), str):
             events.append(rec)
-        else:
+        else:  # not a record, or an event that is not a name
             bad += 1
     if bad:
         problems.append(f"{ws.audit_log.name}: {bad} unreadable line(s) skipped")
@@ -392,7 +392,7 @@ def _timeline(stages: dict[str, dict[str, Any]], audit: list[dict[str, Any]], ro
         if info is None:
             rows.append({"stage": name, "status": "not run", "at": "", "details": ""})
             continue
-        rest = {k: v for k, v in info.items() if k not in ("status", "at")}
+        rest = {k: v for k, v in info.items() if k not in ("status", "at", "error_type", "model_error")}
         status = str(info.get("status", "unknown"))
         rows.append({"stage": name, "status": status, "at": fmt_dt(info.get("at")), "details": _kv(rest)})
     return {"stages": rows, "has_state": bool(stages)}
@@ -986,26 +986,72 @@ def _dq_section(
     }
 
 
-def _repair_events(audit: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Repair-agent runs from the audit log (including ones that changed nothing or failed)."""
+def _repair_events(audit: list[dict[str, Any]], shareable: bool = False) -> list[dict[str, Any]]:
+    """Repair-agent runs from the audit log (including ones that changed nothing or failed). The
+    shareable report leaves out the model's summary of each run, which is its own free text and can
+    repeat an edit that was not applied."""
     events = []
+    outcomes = {"repair": "done", "repair_skipped": "skipped", "repair_error": "failed", "repair_reverted": "undone",
+                "repair_guard_failed": "stopped", "repair_dry_run_failed": "stopped", "repair_stopped": "stopped",
+                "repair_check_timed_out": "stopped", "repair_edits_dropped": "undone",
+                "repair_stopped_after_error": "stopped"}
     for e in audit:
         kind = e.get("event")
+        outcome = outcomes.get(kind)
         if kind == "repair":
             detail = f"{e.get('actions', 0)} change(s)"
-            if e.get("summary"):
+            if e.get("dropped"):
+                detail += f", {e['dropped']} not applied"
+            if e.get("summary") and not shareable:
                 detail += f": {_short(e['summary'], 400)}"
         elif kind == "repair_skipped":
             detail = f"skipped: {_short(e.get('reason') or '', 400)}"
         elif kind == "repair_error":
             detail = f"error: {_short(e.get('error') or '', 400)}"
+        elif kind == "repair_guard_failed" and e.get("cause") == "count_failed":
+            detail = ("stopped: a dry run could not count the records an edit changes; the edits of that "
+                      "iteration were not kept, and the repair loop ended")
+        elif kind == "repair_guard_failed" and e.get("cause") == "plan_failed":
+            detail = ("stopped: the dry run after the agent run could not compile or plan a changed table; the edits "
+                      "of that iteration were not kept, and the repair loop ended")
+        elif kind == "repair_check_timed_out":  # the check and the error's type only
+            detail = (f"stopped: a check of the repair took too long ({_short(str(e.get('error') or ''), 80)}); "
+                      "the edits of that iteration were not kept, and the repair loop ended")
+        elif kind == "repair_stopped":  # a run stop during the agent run: the error's type only
+            kind_type = _short(str(e.get("error_type") or ""), 80)
+            detail = (f"stopped: the run was stopped{f' ({kind_type})' if kind_type else ''}; the edits of that "
+                      "iteration were not kept")
+        elif kind == "repair_stopped_after_error":  # the error's type only
+            detail = (f"stopped: the agent run failed after the repair stopped ({_short(str(e.get('error') or ''), 80)}); "
+                      "the edits of that iteration were not kept, and the repair loop ended")
+        elif kind == "repair_dry_run_failed":  # the error's type only, and what followed (``raised``)
+            error = _short(str(e.get("error") or ""), 80)
+            if e.get("raised") == "ToolStopped":
+                detail = f"stopped: the run was stopped ({error}); the edits of that iteration were not kept"
+            elif e.get("raised"):  # the error itself was raised: the quality stage failed
+                outcome = "failed"
+                detail = (f"failed: the dry run after the agent run failed ({error}); the edits of that iteration "
+                          "were not kept")
+            else:  # recorded before what followed was: the failure alone
+                detail = (f"stopped: the dry run after the agent run failed ({error}); the edits of that iteration "
+                          "were not kept")
+        elif kind == "repair_edits_dropped":  # tables and checks only: no count
+            tables = ", ".join(str(t) for t in e.get("tables") or []) or "a table"
+            detail = (f"not applied: the dry run after the agent run refused an edit of {tables}; every edit of "
+                      "that iteration was dropped and the spec stayed as it was")
+        elif kind == "repair_reverted":  # which tables and counts stay in the audit log
+            detail = ("undone: the build after it loaded fewer records into a CDM table than the build before; "
+                      "the spec before it was restored and rebuilt, and the repair loop ended"
+                      if e.get("cause") == "records_lost" else
+                      "undone: the build after it was worse than the build before; the spec before it was restored "
+                      "and rebuilt, and the repair loop ended")
         else:
             continue
         events.append(
             {
                 "at": fmt_dt(e.get("ts")),
                 "iteration": e.get("iteration", ""),
-                "outcome": {"repair": "done", "repair_skipped": "skipped", "repair_error": "failed"}[kind],
+                "outcome": outcome,
                 "trigger": _short(e.get("trigger") or "", 200),
                 "detail": detail,
             }
@@ -1013,22 +1059,28 @@ def _repair_events(audit: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return events
 
 
-def _repairs_section(actions: list[RepairAction] | None, events: list[dict[str, Any]]) -> dict[str, Any] | None:
+def _repairs_section(actions: list[RepairAction] | None, events: list[dict[str, Any]],
+                     shareable: bool = False) -> dict[str, Any] | None:
+    """The repair agent's edits and runs. An edit that was not applied (dropped after its agent run,
+    undone after its build, or not kept after a stop) is marked so; the shareable report leaves out
+    its expression and its rationale, which can repeat it."""
     if actions is None and not events:
         return None
     by_iter: dict[int, list[dict[str, str]]] = defaultdict(list)
     for a in actions or []:
+        withheld = shareable and a.reverted
+        change = "not applied" if withheld else (f"not applied: {a.change}" if a.reverted else a.change)
         by_iter[a.iteration].append(
             {
                 "target": f"{a.target_table}.{a.target_field}" if a.target_field else f"{a.target_table}.*",
-                "change": a.change,
-                "rationale": a.rationale,
+                "change": change,
+                "rationale": "" if withheld else a.rationale,
                 "trigger": a.trigger,
             }
         )
     return {
         "has_file": actions is not None,
-        "n_actions": len(actions or []),
+        "n_actions": sum(not a.reverted for a in actions or []),  # the changes applied
         "iterations": [{"iteration": i, "actions": by_iter[i]} for i in sorted(by_iter)],
         "events": events,
     }
@@ -1391,6 +1443,8 @@ def collect_report_data(
     repairs = _load(ws.repairs_json, _model_list(RepairAction), problems)
     stages = _read_state(ws, problems)
     audit = _read_audit(ws, problems)
+    if shareable:  # before any section reads them
+        stages, audit = _withhold_model_errors(stages, audit)
 
     cdm: dict[str, Any] | None = None
     cdm_note = "No database connection was given, so the loaded CDM was not characterised."
@@ -1450,7 +1504,7 @@ def collect_report_data(
         "mapping": mapping,
         "etl": etl,
         "dq": dq_data,
-        "repairs": _repairs_section(repairs, _repair_events(audit)),
+        "repairs": _repairs_section(repairs, _repair_events(audit, shareable=shareable), shareable=shareable),
         "cdm": cdm,
         "cdm_note": cdm_note,
         "llm": llm,
@@ -1458,6 +1512,66 @@ def collect_report_data(
         "problems": problems,
     }
     return _redact_errors(data) if shareable else data
+
+
+# In the shareable report a model error is shown by its type and these words: the model server's
+# message can quote the request it answered.
+MODEL_ERROR_WITHHELD = "its message is left out of this copy"
+# A failed stage recorded by an earlier version, which did not record whether a model error failed it.
+OLDER_ERROR_WITHHELD = "the message is left out of this copy (recorded by an earlier version)"
+
+
+# The audit events whose field holds a model error's message, and the type of that error.
+_MODEL_ERROR_EVENTS = {"repair_error": ("error", "LLMError"), "repair_skipped": ("reason", "LLMUnavailable")}
+# The audit events whose `error` holds an error's type only (`_repair_events` shows it as written).
+_TYPE_ONLY_ERROR_EVENTS = {"repair_check_timed_out", "repair_stopped_after_error", "repair_dry_run_failed"}
+
+
+# The fields of a stage's record that the shareable report shows; any other is left out of it.
+_SHAREABLE_STAGE_FIELDS = ("status", "at", "error", "error_type", "model_error", "note")
+_TYPE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}")
+
+
+def is_type_name(value: Any) -> bool:
+    """Whether ``value`` reads as the name of an error's type, which is how every writer fills an
+    ``error_type`` field; anything else there (a line edited by hand) is not shown outside the circle."""
+    return isinstance(value, str) and _TYPE_NAME.fullmatch(value) is not None
+
+
+def _model_error(error_type: Any) -> str:
+    """A model error as the shareable report shows it: its type, if that is a type's name, and words."""
+    name = error_type if is_type_name(error_type) else "model error"
+    return f"{name}: {MODEL_ERROR_WITHHELD}"
+
+
+def _withhold_model_errors(
+    stages: dict[str, dict[str, Any]], audit: list[dict[str, Any]]
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """For the shareable report: the stage states and audit events with every model error shown by
+    its type only. A stage's error is kept (for the database redaction) only when its record says a
+    model error did not fail it (``model_error: false``); an earlier version's record says neither."""
+    shown: dict[str, dict[str, Any]] = {}
+    for name, info in stages.items():
+        info = {k: info[k] for k in _SHAREABLE_STAGE_FIELDS if k in info}
+        if info.get("error") and info.get("model_error") is not False:
+            error = _model_error(info.get("error_type")) if info.get("model_error") is True else OLDER_ERROR_WITHHELD
+            info = {**info, "error": error}
+        shown[name] = info
+    events: list[dict[str, Any]] = []
+    for e in audit:
+        kind = e.get("event")
+        if kind in _MODEL_ERROR_EVENTS:
+            field, error_type = _MODEL_ERROR_EVENTS[kind]
+            if e.get(field):
+                e = {**e, field: _model_error(error_type)}
+        elif kind == "llm_call" and e.get("error"):
+            e = {**e, "error": _model_error(e.get("error_type"))}
+        if "error_type" in e and not is_type_name(e["error_type"]):
+            e = {**e, "error_type": "model error" if kind == "llm_call" else "error"}
+        if kind in _TYPE_ONLY_ERROR_EVENTS and e.get("error") and not is_type_name(e["error"]):
+            e = {**e, "error": "error"}
+        events.append(e)
+    return shown, events
 
 
 # Report fields that can carry database error text, which may quote record values.

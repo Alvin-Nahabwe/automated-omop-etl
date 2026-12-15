@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import csv
+import json
 import os
 import re
 import shutil
@@ -89,7 +90,7 @@ def site(tmp_path):
     users.add("olive", PASSWORDS["olive"], "operator", "Olive O.")
     users.add("rita", PASSWORDS["rita"], "reviewer")
     users.add("vera", PASSWORDS["vera"], "viewer")
-    app = create_app(projects, data, secret_key="x" * 40)
+    app = create_app(projects, data, secret_key="Zq7" + "abcdefghij" * 4)
     return TestClient(app), ws, users, data
 
 
@@ -352,6 +353,424 @@ def test_spec_page_shows_the_design_and_changes_since_approval(site):
     assert "changed since approval" in page and "Sex code 9 (edited)" in page and 'class="add"' in page
 
 
+@pytest.mark.parametrize("name", ["vera", "rita", "olive"])  # viewer, reviewer, operator
+def test_spec_page_shows_repair_agent_edits_that_were_not_applied(site, name):
+    """Each change the repair agent recorded says in words whether it was applied: one recorded as
+    reverted (dropped after its agent run, undone after its build, or not kept after a stop) reads
+    "not applied", at every role that can open the page."""
+    from omop_agent.models import RepairAction
+
+    client, ws, *_ = site
+    kept = RepairAction(iteration=1, target_table="person", target_field="gender_concept_id", change="kept change",
+                        rationale="r", trigger="t")
+    gone = RepairAction(iteration=2, target_table="visit_occurrence", target_field="visit_start_date",
+                        change="dropped change", rationale="r", trigger="t", reverted=True)
+    ws.save_json(ws.repairs_json, [kept, gone])
+    login(client, name)
+    page = client.get("/p/demo/spec").text
+    rows = re.findall(r"<tr><td class=\"n\">\d+</td>.*?</tr>", page, re.S)
+    assert any("kept change" in r and ">applied<" in r for r in rows), rows
+    assert any(">not applied<" in r and ("dropped change" in r) == (name != "vera") for r in rows), rows
+    assert "<th>Status</th>" in page
+
+
+@pytest.mark.parametrize("name, sees", [("vera", False), ("rita", True), ("olive", True)])
+def test_viewers_see_no_more_of_an_edit_that_was_not_applied_than_the_shareable_report(site, name, sees):
+    """The shareable report leaves out the expression and the rationale of an edit that was not
+    applied (``_repairs_section``, ``report/inspection.py``), and viewers get only that report; the
+    spec page shows them no more of it. An entry whose ``reverted`` is not a plain false, from a file
+    edited by hand, is shown to them as not applied too, and so is an entry that is not a valid edit,
+    with nothing of it. This file has such an entry, so the shareable report shows none of its edits
+    and viewers see no edit's text, round, place or trigger: only whether each was applied."""
+    client, ws, *_ = site
+    entries = [
+        {"iteration": 1, "target_table": "person", "target_field": "gender_concept_id", "change": "KEPT-EXPR",
+         "rationale": "KEPT-WHY", "trigger": "TRIG-1", "reverted": False},
+        {"iteration": 2, "target_table": "visit_occurrence", "target_field": "visit_start_date",
+         "change": "GONE-EXPR", "rationale": "GONE-WHY", "trigger": "TRIG-2", "reverted": True},
+        {"iteration": 3, "target_table": "death", "change": "ODD-EXPR", "rationale": "ODD-WHY", "trigger": "TRIG-3",
+         "reverted": "no"},
+        {"iteration": 4, "target_table": "death", "change": "MISSING-EXPR", "rationale": "MISSING-WHY",
+         "trigger": "TRIG-4"},
+        {"iteration": "five", "target_table": "death", "change": "BAD-EXPR", "rationale": "BAD-WHY",
+         "trigger": {"BAD-TRIG": 1}, "reverted": True},
+        "not an entry",
+    ]
+    ws.repairs_json.write_text(json.dumps(entries))
+    login(client, name)
+    page = client.get("/p/demo/spec").text
+    # the file has entries that are not valid edits: viewers see no edit's text, applied ones included
+    assert ("KEPT-EXPR" in page) == sees and ("KEPT-WHY" in page) == sees
+    assert all((f"TRIG-{i}" in page) == sees for i in range(1, 5))
+    for withheld in ("GONE-EXPR", "GONE-WHY", "ODD-EXPR", "ODD-WHY", "MISSING-EXPR", "MISSING-WHY",
+                     "BAD-EXPR", "BAD-WHY", "BAD-TRIG"):
+        assert (withheld in page) == sees, withheld
+    if not sees:
+        table = page.split("Changes made by the repair agent", 1)[1].split("</table>", 1)[0]
+        rows = re.findall(r"<tr><td class=\"n\">.*?</tr>", table, re.S)
+        assert len(rows) == 6, rows
+        assert sum(">not applied<" in r for r in rows) == 5 and sum(">applied<" in r for r in rows) == 1, rows
+        assert "None" not in table
+
+
+def test_viewers_see_no_edit_text_from_a_repairs_file_the_shareable_report_cannot_read(site):
+    """The shareable report shows no edit at all from a ``repairs.json`` with an entry that is not
+    a valid edit; viewers then see no edit's text on the spec page either, applied ones included."""
+    client, ws, *_ = site
+    ws.repairs_json.write_text(json.dumps([
+        {"iteration": 1, "target_table": "person", "change": "APPLIED-EXPR", "rationale": "APPLIED-WHY",
+         "trigger": "TRIG-1", "reverted": False},
+        "not an entry",
+    ]))
+    login(client, "vera")
+    page = client.get("/p/demo/spec").text
+    assert "APPLIED-EXPR" not in page and "APPLIED-WHY" not in page and "TRIG-1" not in page
+    login(client, "rita")
+    page = client.get("/p/demo/spec").text
+    assert "APPLIED-EXPR" in page and "APPLIED-WHY" in page
+
+
+def test_viewers_see_no_text_of_the_model_server_in_a_mapping(site):
+    """A term the model gave no usable answer for keeps the model server's words in its rationale
+    (``MappingAgent._call``, ``vocab/mapper.py``); the shareable report never shows a model error's
+    message, and viewers do not see it on the mappings page, wherever it stands in the rationale: the
+    page's own check of the mappings can put a note before it, and a decision written by an earlier
+    version holds the same words. Reviewers see it; viewers still see the model's ordinary reasoning."""
+    from omop_agent.llm import LLMError, LLMUnavailable
+    from omop_agent.models import SourceTerm
+    from omop_agent.vocab.mapper import _lexical, model_failure
+
+    client, ws, *_ = site
+    decisions = []
+    for code, error in (("Ibuprofen 400mg", LLMUnavailable("SRV-DOWN-1")), ("Amoxicillin", LLMError("SRV-BAD-2"))):
+        t = SourceTerm(source_vocabulary_id="SRC_DRUG", source_code=code, source_name=code, frequency=500,
+                       target_domain="Drug")
+        decisions.append(_lexical(t, [], model_failure(error)))
+    # a best match in a domain the field does not accept: reading the mappings puts a note first
+    decisions.append(MappingDecision(
+        source_vocabulary_id="SRC_DRUG", source_code="Metformin", source_name="Metformin", frequency=500,
+        target_domain="Drug", target_concept_id=77, target_concept_name="some condition", target_domain_id="Condition",
+        target_vocabulary_id="SNOMED", status="UNCHECKED", method="lexical", confidence=0.8,
+        rationale=f"No LLM review ({model_failure(LLMError('SRV-RECHECK-3'))}). Best lexical match, score 0.80; "
+                  "check it before approving."))
+    # as an earlier version wrote it, word for word
+    decisions.append(MappingDecision(
+        source_vocabulary_id="SRC_DRUG", source_code="Zinc", source_name="Zinc", frequency=500, target_domain="Drug",
+        status="UNCHECKED", method="lexical",
+        rationale="No LLM review (LLM unavailable: SRV-OLD-4) and no lexical match scored 0.5 or more; map it manually."))
+    export_review(ws, decisions + _decisions())
+    login(client, "vera")
+    page = client.get("/p/demo/mappings?filter=all").text
+    for code in ("Ibuprofen 400mg", "Amoxicillin", "Metformin", "Zinc"):
+        assert code in page, code
+    for server_text in ("SRV-DOWN-1", "SRV-BAD-2", "SRV-RECHECK-3", "SRV-OLD-4"):
+        assert server_text not in page, server_text
+    assert "Strength matches." in page  # an ordinary rationale of a frequent term is shown
+    login(client, "rita")
+    page = client.get("/p/demo/mappings?filter=all").text
+    for server_text in ("SRV-DOWN-1", "SRV-BAD-2", "SRV-RECHECK-3", "SRV-OLD-4"):
+        assert server_text in page, server_text
+    assert re.search(r"no longer accepts.{0,400}SRV-RECHECK-3", page, re.S)  # the note was put first
+
+
+def test_viewers_see_an_activitys_error_type_only_when_it_is_a_types_name(site):
+    """The activity log shows viewers an event's ``error_type``, which every writer fills with a
+    type's name; anything else in that field (a line edited by hand) is not shown to them."""
+    client, ws, *_ = site
+    ws.audit("llm_call", stage="design", error="SENT-ERR-6", error_type="LLMError SENT-TYPE-5")
+    ws.audit("llm_call", stage="design", error="SENT-ERR-7", error_type="LLMUnavailable")
+    login(client, "vera")
+    page = client.get("/p/demo/audit").text
+    assert "SENT-TYPE-5" not in page and "SENT-ERR-6" not in page and "SENT-ERR-7" not in page
+    assert "LLMUnavailable" in page
+    login(client, "rita")
+    assert "SENT-TYPE-5" in client.get("/p/demo/audit").text
+
+
+def test_the_activity_log_skips_lines_it_cannot_read_and_says_so(site):
+    """A line of ``audit.jsonl`` that is not a JSON object (a line edited by hand, or cut short) is
+    left out of the activity page, which shows the rest and how many lines it left out; a log that
+    cannot be read at all is said so, and the page still answers."""
+    client, ws, *_ = site
+    ws.audit("approved", stage="design")
+    with ws.audit_log.open("a", encoding="utf-8") as f:
+        f.write('{"event": "cut short\n["a list"]\n')
+    ws.audit("run_finished", status="passed")
+    login(client, "vera")
+    r = client.get("/p/demo/audit")
+    assert r.status_code == 200
+    assert "approved" in r.text and "run finished" in r.text
+    assert "2 lines of the activity log could not be read" in r.text
+    ws.audit_log.unlink()
+    ws.audit_log.mkdir()
+    r = client.get("/p/demo/audit")
+    assert r.status_code == 200 and "The activity log could not be read" in r.text
+
+
+@pytest.mark.parametrize("name", ["vera", "rita"])
+def test_the_spec_page_says_when_a_file_of_edits_or_checks_cannot_be_read(site, name, caplog):
+    """``repairs.json`` or ``design_issues.json`` that is not valid JSON, not a list, or not a file
+    is named on the spec page with what is wrong (never its contents, nor the error's text), and
+    the page still answers."""
+    client, ws, *_ = site
+    login(client, name)
+    ws.repairs_json.unlink(missing_ok=True)
+    (ws.root / "design_issues.json").unlink(missing_ok=True)
+    page = client.get("/p/demo/spec")  # files not written yet: no notice
+    assert page.status_code == 200 and "could not be read" not in page.text
+    assert "could not be read" not in caplog.text
+    ws.repairs_json.write_text('[{"iteration": 1, "change": "SENT-CUT')
+    page = client.get("/p/demo/spec")
+    assert page.status_code == 200
+    assert "repairs.json could not be read (not valid JSON)" in page.text and "SENT-CUT" not in page.text
+    ws.repairs_json.write_text('{"not": "a list"}')
+    assert "repairs.json could not be read (not a list)" in client.get("/p/demo/spec").text
+    assert "repairs.json could not be read: not a list" in caplog.text
+    ws.repairs_json.unlink()
+    ws.repairs_json.mkdir()
+    issues = ws.root / "design_issues.json"
+    issues.unlink(missing_ok=True)
+    issues.mkdir()
+    page = client.get("/p/demo/spec")
+    assert page.status_code == 200
+    assert ">repairs.json could not be read (not a readable file); it is not shown here.</div>" in page.text
+    assert ">design_issues.json could not be read (not a readable file); it is not shown here.</div>" in page.text
+
+
+def _deny_reading(monkeypatch, name: str) -> None:
+    """Reading a file called ``name`` raises PermissionError (the tests run as root, so a mode
+    cannot make it fail)."""
+    import pathlib
+
+    for method in ("read_text", "read_bytes"):
+        real = getattr(pathlib.Path, method)
+
+        def deny(self, *a, _real=real, **k):
+            if self.name == name:
+                raise PermissionError(13, "Permission denied", str(self))
+            return _real(self, *a, **k)
+
+        monkeypatch.setattr(pathlib.Path, method, deny)
+
+
+@pytest.mark.parametrize("name", ["vera", "rita"])
+def test_the_activity_log_leaves_out_records_it_cannot_show_and_says_so(site, name, monkeypatch, caplog):
+    """A line of ``audit.jsonl`` that is a JSON object but not an event the page can show (a time
+    or an event that is missing or not text, a record nested too deeply to read) or that is not UTF-8 is left
+    out and counted, like a line that is not JSON, the last line included; a lone surrogate in a
+    record is shown as U+FFFD; a byte-order mark is ignored; a dangling link or a permission error
+    in place of the log is said to be unreadable, and the cause is logged on the server. The page
+    answers 200 at each role."""
+    client, ws, *_ = site
+    ws.audit("approved", stage="design")
+    ws.audit_log.write_bytes(b"\xef\xbb\xbf" + ws.audit_log.read_bytes())
+    with ws.audit_log.open("ab") as f:
+        f.write(b'{"ts": 5, "event": "int time"}\n')
+    login(client, name)
+    r = client.get("/p/demo/audit")
+    assert r.status_code == 200
+    assert ">1 line of the activity log could not be read and is not shown.</div>" in r.text
+    with ws.audit_log.open("ab") as f:
+        f.write(b'{"event": "no time"}\n')
+        f.write(b'{"ts": null, "event": "null time"}\n')
+        f.write(b'{"ts": "2026-12-15T00:00:00+00:00", "event": 5}\n')
+        f.write(b'{"ts": "2026-12-15T00:00:00+00:00", "no": "event"}\n')
+        f.write(b'{"ts": "2026-12-15T00:00:00+00:00", "event": "bad bytes \xff"}\n')
+        f.write(b'{"event": "deep", "x": ' + b"[" * 5000 + b"]" * 5000 + b"}\n")
+        f.write(b'{"ts": "2026-12-15T00:00:00+00:00", "event": "half \\ud800 pair", "by": "x\\udc00"}\n')
+        f.write(b'{"ts": "2026-12-15T00:00:00+00:00", "event": "still being wri')
+    r = client.get("/p/demo/audit")
+    assert r.status_code == 200
+    assert ">8 lines of the activity log could not be read and are not shown.</div>" in r.text
+    assert "half � pair" in r.text and "approved" in r.text
+    ws.audit_log.unlink()
+    ws.audit_log.symlink_to(ws.root / "no-such-log.jsonl")
+    r = client.get("/p/demo/audit")
+    assert r.status_code == 200 and "The activity log could not be read" in r.text
+    assert "audit.jsonl could not be read: a link to nothing" in caplog.text
+    ws.audit_log.unlink()
+    ws.audit("approved", stage="design")
+    _deny_reading(monkeypatch, "audit.jsonl")
+    r = client.get("/p/demo/audit")
+    assert r.status_code == 200 and "The activity log could not be read" in r.text
+    assert "Permission denied" not in r.text and str(ws.root) not in r.text
+    assert "audit.jsonl could not be read: PermissionError" in caplog.text
+
+
+def test_an_activity_log_removed_while_it_is_read_is_shown_as_missing(site, monkeypatch, caplog):
+    """A log removed between the page's check and its read is shown as a missing log is, with no
+    events and no notice, and nothing is logged; a read that reports the log missing while it is
+    still there is said to be unreadable, and the cause is logged."""
+    import pathlib
+
+    client, ws, *_ = site
+    ws.audit("approved", stage="design")
+    real = pathlib.Path.read_bytes
+
+    def removed_while_read(self, *a, **k):
+        if self.name == "audit.jsonl":
+            self.unlink()
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(pathlib.Path, "read_bytes", removed_while_read)
+    login(client, "rita")
+    r = client.get("/p/demo/audit")
+    assert r.status_code == 200 and "No events yet." in r.text and not ws.audit_log.exists()
+    assert "could not be read" not in r.text and "could not be read" not in caplog.text
+    ws.audit("approved", stage="design")
+
+    def missing_but_there(self, *a, **k):
+        if self.name == "audit.jsonl":
+            raise FileNotFoundError(2, "No such file or directory", str(self))
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(pathlib.Path, "read_bytes", missing_but_there)
+    r = client.get("/p/demo/audit")
+    assert r.status_code == 200 and "The activity log could not be read" in r.text
+    assert "audit.jsonl could not be read: FileNotFoundError" in caplog.text
+    target = ws.root / "elsewhere.jsonl"
+    ws.audit_log.rename(target)
+    ws.audit_log.symlink_to(target)
+    caplog.clear()
+    r = client.get("/p/demo/audit")  # a link to a file that is there: not called a link to nothing
+    assert "The activity log could not be read" in r.text and "a link to nothing" not in caplog.text
+    assert "audit.jsonl could not be read: FileNotFoundError" in caplog.text
+
+    from omop_agent.web import app as web_app
+
+    class _Os:
+        path = web_app.os.path
+
+        def __getattr__(self, attr):
+            return getattr(web_app.os, attr)
+
+        @staticmethod
+        def lstat(path, *args, **kwargs):
+            if Path(path).name == "audit.jsonl":
+                raise PermissionError(13, "Permission denied", str(path))
+            return web_app.os.lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(web_app, "os", _Os())
+    r = client.get("/p/demo/audit")  # whether the log is still there cannot be told: said unreadable
+    assert r.status_code == 200 and "The activity log could not be read" in r.text
+    assert "audit.jsonl could not be read: PermissionError" in caplog.text
+
+
+@pytest.mark.parametrize("name", ["vera", "rita"])
+def test_the_spec_page_counts_entries_it_cannot_show(site, name, monkeypatch, caplog):
+    """An entry of ``repairs.json`` or ``design_issues.json`` that is not a valid edit or check (not
+    an object, a field of the wrong type) is counted on the page; reviewers see nothing of one that
+    is not an object and see an object's fields as written, as before; viewers see nothing of an
+    invalid check, and an invalid edit is a row marked not applied with no text; a file nested too
+    deeply to read is named; a lone surrogate is shown as U+FFFD; a file that is not UTF-8, a
+    dangling link or a permission error is named as unreadable. The page answers 200 at each role
+    and shows no error text or server path."""
+    from omop_agent.models import RepairAction
+
+    client, ws, *_ = site
+    login(client, name)
+    kept = RepairAction(iteration=1, target_table="person", change="kept change", rationale="r", trigger="t")
+    ws.repairs_json.write_text(json.dumps(
+        ["SENT-X", 7, None, {"iteration": "two", "change": "SENT-Y"}, kept.model_dump()]
+    ).replace("kept change", "kept \\ud800 change"))
+    issues = ws.root / "design_issues.json"
+    issues.write_text('["SENT-Z", {"severity": "SENT-SEV", "message": "m2"},'
+                      ' {"severity": "error", "target_table": "t\\ud800", "message": "m"}]')
+    page = client.get("/p/demo/spec")
+    assert page.status_code == 200
+    assert "4 entries of repairs.json are not valid" in page.text
+    assert "2 entries of design_issues.json are not valid" in page.text
+    assert ("SENT-SEV" in page.text) == (name == "rita")  # viewers see nothing of an invalid check
+    assert "SENT-X" not in page.text and "SENT-Z" not in page.text
+    assert ("SENT-Y" in page.text) == (name == "rita")
+    if name == "rita":
+        assert "kept � change" in page.text
+    ws.repairs_json.write_text("[" * 50000 + "]" * 50000)  # too deep for json.loads on every version
+    page = client.get("/p/demo/spec")
+    assert page.status_code == 200
+    assert ">repairs.json could not be read (not valid JSON); it is not shown here.</div>" in page.text
+    assert "repairs.json could not be read: not valid JSON" in caplog.text
+    ws.repairs_json.write_bytes(b'[{"change": "\xff"}]')
+    page = client.get("/p/demo/spec").text
+    assert ">repairs.json could not be read (not valid UTF-8); it is not shown here.</div>" in page
+    issues.unlink()
+    issues.symlink_to(ws.root / "no-such-issues.json")
+    assert "design_issues.json could not be read (not a readable file)" in client.get("/p/demo/spec").text
+    ws.repairs_json.write_text("[]")
+    import pathlib
+
+    real_read_text = pathlib.Path.read_text
+
+    def missing_but_there(self, *a, **k):
+        if self.name == "repairs.json":
+            raise FileNotFoundError(2, "No such file or directory", str(self))
+        return real_read_text(self, *a, **k)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", missing_but_there)
+    page = client.get("/p/demo/spec")  # reported missing while it is there: named, not hidden
+    assert page.status_code == 200 and "repairs.json could not be read (not a readable file)" in page.text
+    assert "repairs.json could not be read: FileNotFoundError" in caplog.text
+    monkeypatch.setattr(pathlib.Path, "read_text", real_read_text)
+    _deny_reading(monkeypatch, "repairs.json")
+    page = client.get("/p/demo/spec")
+    assert page.status_code == 200 and "repairs.json could not be read (not a readable file)" in page.text
+    assert "Permission denied" not in page.text and str(ws.root) not in page.text
+    assert "repairs.json could not be read: PermissionError" in caplog.text
+    assert "design_issues.json could not be read: a link to nothing" in caplog.text
+    assert "repairs.json could not be read: not valid UTF-8" in caplog.text
+
+
+@pytest.mark.parametrize("name", ["vera", "rita"])
+def test_the_spec_page_answers_when_an_entry_is_nested_too_deeply(site, name, monkeypatch):
+    """An entry of ``repairs.json`` nested too deeply for the page's surrogate check is counted as
+    not valid, and the page still answers 200. ``json.loads`` is replaced here for that file, so
+    the nesting reaches the page whatever depth this Python version's parser accepts."""
+    from omop_agent.models import RepairAction
+    from omop_agent.web import app as web_app
+
+    deep: list = []
+    for _ in range(5000):
+        deep = [deep]
+    kept = RepairAction(iteration=1, target_table="person", change="kept change", rationale="r", trigger="t")
+
+    class _Json:
+        def __getattr__(self, attr):
+            return getattr(json, attr)
+
+        @staticmethod
+        def loads(text, *args, **kwargs):
+            if "DEEP-SENTINEL" in text:
+                return [{"change": deep}, kept.model_dump()]
+            return json.loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(web_app, "json", _Json())
+    client, ws, *_ = site
+    ws.repairs_json.write_text('{"DEEP-SENTINEL": 1}')  # not a list unless the replacement is used
+    login(client, name)
+    page = client.get("/p/demo/spec")
+    assert page.status_code == 200
+    assert "1 entry of repairs.json is not valid" in page.text
+    assert ("kept change" in page.text) == (name == "rita")
+
+
+def test_an_entry_nested_too_deeply_to_go_through_is_counted_and_not_shown():
+    """An item of a work/ JSON list nested too deeply for the page's surrogate check (built here
+    in Python, so it does not depend on how deep ``json.loads`` goes on this version) becomes None,
+    which is counted as not valid and is not a row."""
+    from omop_agent.models import RepairAction
+    from omop_agent.web.app import _entries, _readable
+
+    deep: list = []
+    for _ in range(5000):
+        deep = [deep]
+    kept = RepairAction(iteration=1, target_table="person", change="c \ud800", rationale="r", trigger="t").model_dump()
+    items = [_readable(x) for x in ({"change": deep}, kept)]
+    assert items[0] is None and items[1]["change"] == "c \ufffd"
+    problems: list[str] = []
+    assert _entries(items, RepairAction, "repairs.json", problems) == [items[1]]
+    assert problems == ["1 entry of repairs.json is not valid (edited by hand?)."]
+
+
 def test_spec_page_shows_key_sources_and_dedup_order(site):
     from omop_agent.models import ETLSpec, FieldMapping, TableMapping
 
@@ -400,7 +819,7 @@ def test_spec_diff_leaves_out_the_new_fields_at_their_default(site):
     assert "route_by_domain: true" in ws.spec_yaml.read_text()
     page = client.get("/p/demo/spec").text
     assert "changed since approval" in page and "edited by repair" in page
-    diff = page.split('<pre class="diff">')[1].split("</pre>")[0]
+    diff = page.split('<pre class="diff"')[1].split(">", 1)[1].split("</pre>")[0]
     assert "edited by repair" in diff
     assert "route_by_domain" not in diff and "derive_eras" not in diff and "dedup_order: null" not in diff
 
@@ -544,7 +963,7 @@ def test_a_yaml_error_in_the_configuration_does_not_quote_its_lines(tmp_path):
     assert "pw-SECRET" not in str(exc.value) and "line 5" in str(exc.value), str(exc.value)
     assert exc.value.__cause__ is None and exc.value.__suppress_context__  # not printed in a traceback
     UserStore(tmp_path / "data").add("vera", PASSWORDS["vera"], "viewer")
-    client = TestClient(create_app(tmp_path / "projects", tmp_path / "data", secret_key="x" * 40))
+    client = TestClient(create_app(tmp_path / "projects", tmp_path / "data", secret_key="Zq7" + "abcdefghij" * 4))
     login(client, "vera")
     for path in ("/", "/p/demo"):
         r = client.get(path)
@@ -648,7 +1067,7 @@ def test_review_cycle_with_recorded_approvals(tmp_path):
 
         users = UserStore(data)
         users.add("rita", PASSWORDS["rita"], "reviewer")
-        client = TestClient(create_app(projects, data, secret_key="y" * 40))
+        client = TestClient(create_app(projects, data, secret_key="Yw3" + "klmnopqrst" * 4))
         login(client, "rita")
         # a concept the domain check rejects (a Unit concept for a lab code) is FLAGGED with the concept
         # the term had, never the rejected id under that concept's labels; approving it is refused
@@ -869,10 +1288,10 @@ def test_a_session_key_link_to_a_key_file_is_used(tmp_path):
     from omop_agent.web.security import load_secret_key
 
     (tmp_path / "mounted").mkdir()
-    (tmp_path / "mounted" / "key").write_text("m" * 40 + "\n")
+    (tmp_path / "mounted" / "key").write_text("Mq9" + "abcdefghij" * 4 + "\n")
     (tmp_path / "data").mkdir()
     (tmp_path / "data" / "secret_key").symlink_to(tmp_path / "mounted" / "key")
-    assert load_secret_key(tmp_path / "data") == "m" * 40
+    assert load_secret_key(tmp_path / "data") == "Mq9" + "abcdefghij" * 4
 
 
 def test_a_session_key_that_is_a_directory_or_a_pipe_is_refused_without_waiting(tmp_path):
@@ -929,8 +1348,8 @@ def test_a_session_key_that_cannot_be_created_is_refused_with_why(tmp_path):
 def test_a_session_key_file_of_32_characters_is_used(tmp_path):
     from omop_agent.web.security import load_secret_key
 
-    (tmp_path / "secret_key").write_text(" " + "k" * 32 + "\n")
-    assert load_secret_key(tmp_path) == "k" * 32
+    (tmp_path / "secret_key").write_text(" " + "abcdefgh" * 4 + "\n")
+    assert load_secret_key(tmp_path) == "abcdefgh" * 4
 
 
 def test_a_missing_session_key_file_is_generated_private(tmp_path):
@@ -947,7 +1366,7 @@ def test_the_session_key_from_the_environment_comes_before_the_file(tmp_path):
     from omop_agent.web.security import SecretKeyError, load_secret_key
 
     (tmp_path / "secret_key").write_text("short\n")
-    assert load_secret_key(tmp_path, "e" * 40) == "e" * 40
+    assert load_secret_key(tmp_path, "e" * 20 + "abcdefghij" * 2) == "e" * 20 + "abcdefghij" * 2
     with pytest.raises(SecretKeyError) as err:
         load_secret_key(tmp_path, "Zq7" + "e" * 20)
     assert "OMOP_AGENT_WEB_SECRET" in str(err.value) and "Zq7" not in str(err.value)
@@ -1274,3 +1693,149 @@ def test_viewers_without_a_shareable_report_are_told_who_can_open_the_full_one(s
     for path in ("/p/demo/report", "/p/demo/report?version=shareable"):
         r = client.get(path)
         assert r.status_code == 404 and CANARY not in r.text and "reviewer" in r.text, path
+
+
+def _scroll_selectors(css: str | None = None) -> list[tuple[str, str]]:
+    """(tag or '', class) of every selector in a stylesheet whose rule makes the element scroll (app.css
+    unless css is given). A selector it cannot read as `tag.class` stops the test: teach it here."""
+    if css is None:
+        css = (Path(__file__).parent.parent / "omop_agent" / "web" / "static" / "app.css").read_text()
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+    found = []
+    for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
+        if not re.search(r"overflow(-x|-y)?\s*:[^;}]*\b(auto|scroll)\b", body):
+            continue
+        for sel in selectors.split(","):
+            m = re.fullmatch(r"\s*([a-z0-9]*)\.([\w-]+)\s*", sel)
+            assert m, f"the stylesheet makes {sel.strip()!r} scroll: teach this test to find it"
+            found.append((m.group(1), m.group(2)))
+    return found
+
+
+def _scroll_containers(html: str) -> list[dict]:
+    from html.parser import HTMLParser
+
+    selectors = _scroll_selectors()
+    out: list[dict] = []
+
+    class Find(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            a = dict(attrs)
+            classes = (a.get("class") or "").split()
+            if any(c in classes and t in ("", tag) for t, c in selectors):
+                out.append({"tag": tag, **a})
+
+    Find().feed(html)
+    return out
+
+
+def test_every_scroll_container_has_an_accessible_name_and_takes_the_keyboard(site):
+    """A box that scrolls is a region with a name (`aria-label`) a screen reader can announce, and
+    can be focused (`tabindex=0`) so the keyboard can scroll it. The scroll containers are found
+    from app.css (every rule with overflow auto or scroll), on the pages that hold them."""
+    from datetime import datetime, timezone
+
+    from omop_agent.models import ColumnProfile, SourceProfile, TableProfile, ValueFreq
+    from omop_agent.workspace import utcnow
+
+    client, ws, *_ = site
+    assert ("", "tw") in _scroll_selectors() and ("pre", "log") in _scroll_selectors()
+    cfg_path = ws.root.parent / "omop_agent.yaml"
+    cfg_path.write_text(cfg_path.read_text().replace(
+        "llm: {provider: none}", "llm: {provider: openai_compatible, base_url: 'https://llm.example.org/v1', on_premises: false}"))
+    ws.save_json(ws.profile_json, SourceProfile(source_type="csv", generated_at=utcnow(), min_cell_count=5, tables=[
+        TableProfile(name="va", n_rows=100, columns=[
+            ColumnProfile(name="deceased_name", inferred_type="string", n_rows=100, n_null=0, n_distinct=80,
+                          unique=False, is_pii=True, pii_reason="the column name suggests a person's name"),
+            ColumnProfile(name="cause", inferred_type="string", n_rows=100, n_null=0, n_distinct=2, unique=False,
+                          top_values=[ValueFreq(value="Malaria", count=60)])])]))
+    job = Job(id="20261214T100000-abcdef", kind="continue", by="olive", config_path=str(cfg_path),
+              created_at=datetime(2026, 12, 14, 10, tzinfo=timezone.utc), status="failed", message="stopped")
+    store = JobStore(ws)
+    store.save(job)
+    store.log_path(job.id).write_text("build started\n")
+    ws.audit("stage_started", stage="build")
+    login(client, "rita")
+    record_approval(ws, "design", "rita")
+    ws.spec_yaml.write_text(ws.spec_yaml.read_text().replace("Sex code 9", "Sex code 9 (edited)"))  # a diff to show
+    pages = {"/": 1, "/p/demo": 1, "/p/demo/audit": 1, "/p/demo/spec": 3, "/p/demo/privacy": 2,
+             f"/p/demo/runs/{job.id}": 1}  # the least each page holds, so a page that loses them fails too
+    for path, least in pages.items():
+        found = _scroll_containers(client.get(path).text)
+        assert len(found) >= least, (path, found)
+        for el in found:
+            assert el.get("role") == "region", (path, el)
+            assert (el.get("aria-label") or "").strip(), (path, el)
+            assert el.get("tabindex") == "0", (path, el)
+    # the name says what the box holds: two boxes on one page are told apart
+    spec = _scroll_containers(client.get("/p/demo/spec").text)
+    labels = [e["aria-label"] for e in spec if e["tag"] == "pre"]
+    assert len(labels) == len(set(labels)), labels
+
+
+def test_the_privacy_page_marks_configuration_names_as_code(site):
+    client, ws, *_ = site
+    login(client, "rita")
+    assert "(<code>llm.provider: none</code>)" in client.get("/p/demo/privacy").text
+    cfg_path = ws.root.parent / "omop_agent.yaml"
+    cfg_path.write_text(cfg_path.read_text().replace(
+        "llm: {provider: none}", "llm: {provider: openai_compatible, base_url: 'http://llm:8080/v1', on_premises: true}"))
+    assert "declared on premises (<code>llm.on_premises: true</code>)" in client.get("/p/demo/privacy").text
+
+
+def test_every_scroll_container_in_every_template_is_named_whatever_branch_renders_it():
+    """The same rule as above, read from the template files, so a box in a branch no fixture renders
+    (a spec that cannot be read, custom SQL, a failed check of a derived table) is held to it too. The
+    report carries its own stylesheet: its scrolling classes count too. A scrolling class name built by a
+    template expression, an inline overflow style, and two boxes of one template with the same name, are refused."""
+    from html.parser import HTMLParser
+
+    root = Path(__file__).parent.parent / "omop_agent"
+    selectors = _scroll_selectors()
+    files = sorted((root / "web" / "templates").glob("*.j2")) + sorted((root / "report" / "templates").glob("*.j2"))
+    problems, seen = [], 0
+
+    class Find(HTMLParser):
+        def __init__(self, name, selectors):
+            super().__init__()
+            self.name, self.selectors, self.labels = name, selectors, {}
+
+        def handle_starttag(self, tag, attrs):
+            nonlocal seen
+            a = dict(attrs)
+            where = (self.name, self.getpos()[0], tag, a.get("class"))
+            for expr in re.findall(r"\{\{.*?\}\}|\{%.*?%\}", a.get("class") or ""):
+                if any(re.search(rf"\b{c}\b", expr) for _, c in self.selectors):
+                    problems.append(("a scrolling class built by an expression: this test cannot see it", *where))
+            if re.search(r"overflow", a.get("style") or ""):
+                problems.append(("inline overflow style", *where))
+            classes = (a.get("class") or "").split()
+            if any(c in classes and t in ("", tag) for t, c in self.selectors):
+                seen += 1
+                label = (a.get("aria-label") or "").strip()
+                if a.get("role") != "region" or a.get("tabindex") != "0" or not label:
+                    problems.append(("missing role, tabindex or aria-label", *where))
+                if label in self.labels:
+                    problems.append((f"same name as line {self.labels[label]}", *where))
+                self.labels[label] = self.getpos()[0]
+
+    for f in files:
+        text = f.read_text()
+        style = "".join(re.findall(r"<style[^>]*>(.*?)</style>", text, flags=re.S))
+        Find(f.name, selectors + (_scroll_selectors(style) if style else [])).feed(text)
+    assert len(files) >= 10 and seen >= 30, (len(files), seen)  # the directories moved: this looked at nothing
+    assert not problems, problems
+
+
+@pytest.mark.parametrize("css, found", [
+    (".a, .b { overflow-x: auto; }", [("", "a"), ("", "b")]),
+    ("pre.log, pre.diff { color: red; overflow: hidden auto; }", [("pre", "log"), ("pre", "diff")]),
+    (".c { overflow: hidden; } /* .d { overflow: auto } */", []),
+])
+def test_the_scroll_selector_reader_sees_lists_two_valued_overflow_and_ignores_the_rest(css, found):
+    assert _scroll_selectors(css) == found
+
+
+def test_the_scroll_selector_reader_stops_on_a_selector_it_cannot_read():
+    with pytest.raises(AssertionError, match="teach this test"):
+        _scroll_selectors(".card .box { overflow: auto; }")

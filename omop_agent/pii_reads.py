@@ -7,7 +7,9 @@ rolled back), and the view's dependencies (``pg_depend``) list each column it re
 was written. A read of a whole row (``to_jsonb(i)``, ``i::text``) is recorded there only for some
 queries, so whole-row references are taken from the stored query itself, and a canary checks on
 every call that they still can be. Whatever cannot be decided raises :class:`IdentifierCheckError`,
-and every caller refuses what it was checking.
+and every caller refuses what it was checking. A database that cannot run a check at all (a lost
+connection, a lock wait or statement timeout, the server's limits) raises its own error instead:
+that is not a fact about the SQL, and the caller's stage fails as for any other database error.
 """
 
 from __future__ import annotations
@@ -39,6 +41,60 @@ VOLATILE_ALLOWED = ("random", "random_normal", "gen_random_uuid", "clock_timesta
 
 class IdentifierCheckError(Exception):
     """The columns a mapping reads could not be determined."""
+
+
+# SQLSTATE classes of the errors the database raises about the SQL it is given: it does not compile
+# (42: syntax, unknown names, and permissions on what it names where ``about_the_sql`` counts them;
+# 22: a value no type accepts; 0A: a feature PostgreSQL does not have; 3F: an unknown schema; 21 and
+# 54: too many values or columns).
+# Any other error while a check runs (a lost connection, a lock wait or statement timeout, the
+# server's limits, a deadlock, a shutdown) says nothing about the SQL, and is raised as it is: the
+# caller's stage fails as it does for other database errors, and the SQL is not called a defect.
+_SQL_CLASSES = ("0A", "21", "22", "3F", "42", "54")
+
+
+class _Unreadable(Exception):
+    """The database refused to read the SQL itself (``error``, one of :data:`_SQL_CLASSES`)."""
+
+    def __init__(self, error: psycopg.Error) -> None:
+        super().__init__(short_error(error))
+        self.error = error
+
+
+INSUFFICIENT_PRIVILEGE = "42501"
+
+
+def about_the_sql(e: psycopg.Error, *, permission_is_sql: bool) -> bool:
+    """Whether the database refused the SQL a check reads (its SQLSTATE class is one of
+    :data:`_SQL_CLASSES`), not the work of checking it. An error without an SQLSTATE comes from the
+    client library (a lost or closed connection, ...), never from the database reading the SQL (a NUL
+    character in a prepared statement is a 42601).
+
+    A refused permission (42501) depends on the role the check runs as, which the caller states:
+
+    - ``permission_is_sql=True`` for the scope and identifier checks (:func:`mapping_scope` and
+      :func:`identifier_reads`), which run as ``target.etl_role`` when one is set. That role's
+      grants define what spec SQL may read, so a refused permission means the SQL names something
+      outside them: it is about the SQL. Without one they run as the connection's role, and a
+      refused permission still counts as about the SQL: the edit is refused, not the run stopped.
+    - ``permission_is_sql=False`` for a check that runs as the connection's role (the repair's
+      validity check, plan, dry-run counts and their setup). That role must be able to read
+      everything the scope allows, so a refused permission means its grants are wrong, which says
+      nothing about the SQL: the caller stops."""
+    if not e.sqlstate or e.sqlstate[:2] not in _SQL_CLASSES:
+        return False
+    return permission_is_sql or e.sqlstate != INSUFFICIENT_PRIVILEGE
+
+
+def _view_of(conn: psycopg.Connection, name: str, select: str) -> int:
+    """:func:`_create_view`, raising :class:`_Unreadable` when the SQL itself is refused and the
+    database's error when the database could not do the work."""
+    try:
+        return _create_view(conn, name, select)
+    except psycopg.Error as e:
+        if about_the_sql(e, permission_is_sql=True):  # read as target.etl_role (_check_scope, identifier_reads)
+            raise _Unreadable(e) from e
+        raise
 
 
 def _create_view(conn: psycopg.Connection, name: str, select: str) -> int:
@@ -304,7 +360,7 @@ def source_reads(
             apply_session(conn, cfg)  # the SQL is read as the build reads it
             _check_canary(conn, tag)
             _calls_canary(conn, tag)
-            view = _create_view(conn, f"omop_agent_reads_{tag}", select)
+            view = _view_of(conn, f"omop_agent_reads_{tag}", select)
             _refuse_what_cannot_be_followed(conn, schemas, view)
             with conn.cursor(row_factory=tuple_row) as cur:
                 cur.execute(
@@ -334,9 +390,29 @@ def source_reads(
                         raise IdentifierCheckError("it reads a whole row of a table outside the source, ETL and "
                                                    "vocabulary schemas")
                     reads |= {(n, t.lower(), col.lower()) for _, n, _, t, col in found if col}
-    except psycopg.Error as e:
-        raise IdentifierCheckError(short_error(e)) from e
+    except _Unreadable as e:  # any other database error is raised as it is (_SQL_CLASSES)
+        raise IdentifierCheckError(str(e)) from e.error
     return reads
+
+
+def relations_read(conn: psycopg.Connection, select: str) -> set[tuple[str, str]]:
+    """``(schema, table)`` of every relation ``select`` names, subqueries included, as the database
+    records it: the query is put in a temporary view (never executed) and its stored form read. A
+    table read inside a called function is not seen: refusing such functions is the scope check's
+    job (``mapping_scope``), which runs before. Run
+    it inside a transaction that is rolled back. Raises ``psycopg.Error`` when the query does not
+    compile."""
+    view = _create_view(conn, f"omop_agent_relations_{uuid.uuid4().hex[:12]}", select)
+    rels = sorted(r for r in _calls_and_reads(_stored_query(conn, view))[2] if r and r != view)
+    if not rels:
+        return set()
+    with conn.cursor(row_factory=tuple_row) as cur:
+        cur.execute("SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE c.oid = ANY(%s::oid[])", [rels])
+        found = {(n, t) for n, t in cur.fetchall()}
+    if len(found) < len(rels):  # a relation the catalog no longer has: report it as read, unnamed
+        found.add(("", ""))
+    return found
 
 
 # The id maps keep a copy of every source key, and a key may read an identifier (cdm/ddl.py).
@@ -377,8 +453,8 @@ SQL_UNREADABLE = "the database cannot read its SQL"
 
 class SQLScopeError(Exception):
     """The SQL of a mapping or key uses something outside its project (``refused``), or the
-    database could not read it (it does not compile, or the check could not run): either way it is
-    not planned or run. ``str()`` is the reason, with :data:`SCOPE_REFUSED` or :data:`SQL_UNREADABLE`
+    database could not read it (it does not compile): either way it is not planned or run. A
+    database that could not run the check raises its own error, not this one. ``str()`` is the reason, with :data:`SCOPE_REFUSED` or :data:`SQL_UNREADABLE`
     in front."""
 
     def __init__(self, detail: str, refused: bool = True) -> None:
@@ -420,9 +496,11 @@ def _check_scope(conn: psycopg.Connection, schemas: Schemas, sql: str, cfg: Proj
             apply_session(conn, cfg)  # the SQL is read as the build reads it
             tag = uuid.uuid4().hex[:12]
             _calls_canary(conn, tag)
-            view = _create_view(conn, f"omop_agent_scope_{tag}", schemas.render(sql))
+            view = _view_of(conn, f"omop_agent_scope_{tag}", schemas.render(sql))
             _refuse_what_cannot_be_followed(conn, schemas, view)
     except IdentifierCheckError as e:
         raise SQLScopeError(str(e)) from e
-    except psycopg.Error as e:  # read by the parser only: its errors quote the SQL, not the data
-        raise SQLScopeError(short_error(e), refused=False) from e
+    except _Unreadable as e:  # read by the parser only: its errors quote the SQL, not the data
+        raise SQLScopeError(str(e), refused=False) from e.error
+    # any other database error is raised as it is: the database could not run the check, which says
+    # nothing about the SQL (_SQL_CLASSES)

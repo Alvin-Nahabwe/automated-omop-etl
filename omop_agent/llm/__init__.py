@@ -2,18 +2,20 @@ from __future__ import annotations
 
 from ..config import LLMConfig
 from ..workspace import Workspace
-from .base import AgentResult, AgentTool, LLMClient, LLMError, LLMUnavailable, NullLLM
+from .base import AgentResult, AgentTool, LLMClient, LLMCredentialsRefused, LLMError, LLMUnavailable, NullLLM, ToolStopped
 from .replay import ReplayLLM, ReplayMissing
 
 __all__ = [
     "AgentResult",
     "AgentTool",
     "LLMClient",
+    "LLMCredentialsRefused",
     "LLMError",
     "LLMUnavailable",
     "NullLLM",
     "ReplayLLM",
     "ReplayMissing",
+    "ToolStopped",
     "make_llm",
 ]
 

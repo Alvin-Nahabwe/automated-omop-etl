@@ -909,3 +909,220 @@ def test_the_shareable_report_names_an_unreadable_artifact_without_its_contents(
     assert any(p.startswith("dq_results.json: ValidationError") for p in shared), shared
     assert "Zyxq" not in json.dumps(shared), shared
     assert "Zyxq" in json.dumps(collect_report_data(cfg, ws)["problems"])  # the full report keeps it
+
+
+def test_every_scrolling_table_of_the_report_is_a_named_region_with_its_own_name(full_ws):
+    """Rendered (loops included): a table that scrolls is a focusable region, and no two share a name."""
+    from html.parser import HTMLParser
+
+    cfg, ws = full_ws
+    for shareable in (False, True):
+        _, html_path = build_report(cfg, ws, shareable=shareable)
+        boxes: list[dict] = []
+
+        class P(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                a = dict(attrs)
+                if "tw" in (a.get("class") or "").split():
+                    boxes.append(a)
+
+        P().feed(html_path.read_text())
+        assert len(boxes) >= 10, len(boxes)
+        assert all(b.get("role") == "region" and b.get("tabindex") == "0" for b in boxes)
+        names = [(b.get("aria-label") or "").strip() for b in boxes]
+        assert all(names), names
+        assert len(names) == len(set(names)), sorted(n for n in names if names.count(n) > 1)
+
+
+def test_the_repair_log_shows_edits_that_were_not_applied(full_ws):
+    """An edit recorded as reverted (dropped after its agent run, undone, or not kept after a stop)
+    is shown as not applied and is not counted as a change; a dropped round is listed as a run that
+    applied nothing, in both report formats."""
+    from omop_agent.models import RepairAction
+    from omop_agent.report.inspection import build_report
+
+    cfg, ws = full_ws
+    kept = RepairAction(iteration=1, target_table="person", target_field="gender_concept_id", change="kept change",
+                        rationale="r", trigger="t")
+    gone = RepairAction(iteration=2, target_table="visit_occurrence", target_field="visit_start_date",
+                        change="dropped change", rationale="because of dropped change", trigger="t",
+                        reverted=True)
+    ws.save_json(ws.repairs_json, [kept, gone])
+    ws.audit("repair", iteration=1, actions=1, changes=["person.gender_concept_id: kept change"], trigger="t",
+             summary="the model's own words on its run")
+    ws.audit("repair_edits_dropped", iteration=2, edits=1, tables=["visit_occurrence"],
+             refused=[{"table": "visit_occurrence", "check": "dry run"}])
+    ws.audit("repair", iteration=2, actions=0, dropped=1, changes=[], trigger="t", summary="s: dropped change")
+    repairs = collect_report_data(cfg, ws)["repairs"]
+    assert repairs["n_actions"] == 1
+    changes = [a["change"] for it in repairs["iterations"] for a in it["actions"]]
+    assert changes == ["kept change", "not applied: dropped change"]
+    dropped = repairs["events"][-2:]  # the two events written above
+    assert [e["outcome"] for e in dropped] == ["undone", "done"]
+    assert "not applied" in dropped[0]["detail"] and "visit_occurrence" in dropped[0]["detail"]
+    assert "1 not applied" in dropped[1]["detail"]
+    assert any("own words" in e["detail"] for e in repairs["events"])  # the full copy keeps the summary
+    for path in build_report(cfg, ws):
+        assert "not applied: dropped change" in path.read_text(), path
+    # the shareable report lists the edit as not applied, without the expression the model wrote or
+    # the rationale, which can repeat it
+    shared = collect_report_data(cfg, ws, shareable=True)["repairs"]
+    assert [a["change"] for it in shared["iterations"] for a in it["actions"]] == ["kept change", "not applied"]
+    assert [a["rationale"] for it in shared["iterations"] for a in it["actions"]] == ["r", ""]
+    # nor the model's summary of any run, which is its own free text
+    runs = [e["detail"] for e in shared["events"] if e["outcome"] == "done"]
+    assert len(runs) >= 2 and all("change(s)" in d and ": " not in d for d in runs), runs
+    assert not any("own words" in e["detail"] for e in shared["events"]), shared["events"]
+    for path in build_report(cfg, ws, shareable=True):
+        text = path.read_text()
+        assert "dropped change" not in text and "kept change" in text, path
+        assert "own words" not in text, path
+
+
+def test_the_repair_log_shows_a_check_that_took_too_long(full_ws):
+    """A repair loop that ended because a check took too long is listed as a stop, with the error's
+    type only, in both report formats."""
+    cfg, ws = full_ws
+    ws.audit("repair_check_timed_out", iteration=1, check="count_records", error="QueryCanceled")
+    for shareable in (False, True):
+        (event,) = [e for e in collect_report_data(cfg, ws, shareable=shareable)["repairs"]["events"]
+                    if "took too long" in e["detail"]]
+        assert event["outcome"] == "stopped" and event["detail"].startswith("stopped:"), event
+        assert "not kept" in event["detail"] and "repair loop ended" in event["detail"], event
+
+
+def test_the_repair_log_tells_a_run_stop_from_a_failed_dry_run(full_ws):
+    """A run stopped during the agent run, a run stopped by the dry run after it, and a dry run that
+    failed otherwise are each listed by what followed, with the error's type only, in both report
+    formats."""
+    cfg, ws = full_ws
+    ws.audit("repair_stopped", iteration=91, error="the database could not run the check of this edit "
+             "(OperationalError); this is not a problem of the spec", error_type="OperationalError", trigger="t")
+    ws.audit("repair_dry_run_failed", iteration=92, error="InsufficientPrivilege", raised="ToolStopped")
+    ws.audit("repair_dry_run_failed", iteration=93, error="RuntimeError", raised="RuntimeError")
+    # records written before ``error_type`` and ``raised`` existed, and a failure after the repair stopped
+    ws.audit("repair_stopped", iteration=94, error="the database could not run the check of this edit "
+             "(OperationalError); this is not a problem of the spec", trigger="t")
+    ws.audit("repair_dry_run_failed", iteration=95, error="InsufficientPrivilege")
+    ws.audit("repair_stopped_after_error", iteration=96, error="OSError")
+    for shareable in (False, True):
+        events = {e["iteration"]: e for e in collect_report_data(cfg, ws, shareable=shareable)["repairs"]["events"]
+                  if e["iteration"] in (91, 92, 93, 94, 95, 96)}
+        assert events[94]["outcome"] == "stopped" and events[94]["detail"].startswith("stopped: the run was stopped;")
+        assert events[95]["outcome"] == "stopped", events
+        assert events[95]["detail"].startswith("stopped: the dry run after the agent run failed (InsufficientPrivilege);")
+        assert events[96]["outcome"] == "stopped", events
+        assert events[96]["detail"].startswith("stopped: the agent run failed after the repair stopped (OSError);")
+        assert "repair loop ended" in events[96]["detail"], events
+        assert events[91]["outcome"] == "stopped", events
+        assert events[91]["detail"].startswith("stopped: the run was stopped (OperationalError);"), events
+        assert events[92]["outcome"] == "stopped", events
+        assert events[92]["detail"].startswith("stopped: the run was stopped (InsufficientPrivilege);"), events
+        assert events[93]["outcome"] == "failed", events
+        assert events[93]["detail"].startswith("failed: the dry run after the agent run failed (RuntimeError);"), events
+        for i, e in events.items():
+            assert "not kept" in e["detail"], e
+            assert ("repair loop ended" in e["detail"]) == (i == 96), e
+
+
+def test_shareable_report_shows_model_errors_by_type_only(full_ws):
+    """A model server's error message can quote the request it rejected: in the shareable report
+    (both files, by the real builder) every field built from a model error shows the error's type
+    and a fixed sentence, for records written now and records of earlier versions (no type). The
+    full report keeps every message, so each seed is shown to reach its sink. A database error keeps
+    its redaction. Fails if any one of the guards in ``_withhold_model_errors`` is removed."""
+    from omop_agent.report.inspection import MODEL_ERROR_WITHHELD, OLDER_ERROR_WITHHELD
+
+    cfg, ws = full_ws
+    seeds = {
+        # state.json: a stage failed by a model error (here wrapped, as the design stage wraps one)
+        "stage": "SENTstagemodel1",
+        # state.json: a failed stage recorded by an earlier version (no error type)
+        "older stage": "SENTstageolder2",
+        # audit.jsonl: repair_error (an LLMError's text) and repair_skipped (an LLMUnavailable's)
+        "repair_error": "SENTrepairerror3",
+        "repair_skipped": "SENTrepairskip4",
+        # audit.jsonl: a model call that failed, with its type and as an earlier version wrote it
+        "llm_call": "SENTllmcall5",
+        "older llm_call": "SENTllmolder6",
+        # state.json: the quality stage, failed by a model error during the repair loop
+        "quality stage": "SENTquality8",
+        # audit.jsonl: the summary of a repair run the model failed part-way
+        "repair summary": "SENTsummary9",
+    }
+    ws.mark("design", "failed", error=f"Designing the ETL needs an LLM ({seeds['stage']} design/plan: the model "
+            "server answered HTTP 400)", error_type="LLMUnavailable", model_error=True)
+    ws.mark("vocab_map", "failed", error=f"vocab_map/batch:1: {seeds['older stage']} the model server answered "
+            "HTTP 400")
+    ws.audit("repair_error", iteration=3, error=f"repair/iteration:3: {seeds['repair_error']} the model server "
+             "answered HTTP 400")
+    ws.audit("repair_skipped", iteration=4, reason=f"repair/iteration:4: {seeds['repair_skipped']} could not "
+             "connect", trigger="etl:person")
+    ws.audit("llm_call", stage="design", key="death", seconds=1.0, usage={}, error_type="LLMError",
+             error=f"design/death: {seeds['llm_call']} the model server answered HTTP 400", provider="x", model="y")
+    ws.audit("llm_call", stage="design", key="visit", seconds=1.0, usage={},
+             error=f"design/visit: {seeds['older llm_call']} the model server answered HTTP 400", provider="x",
+             model="y")
+    ws.mark("quality", "failed", error=f"{seeds['quality stage']} the model server refused the credentials",
+            error_type="LLMCredentialsRefused", model_error=True)
+    ws.audit("repair", iteration=5, actions=0, trigger="etl:person",
+             summary=f"(the repair agent stopped with an error: {seeds['repair summary']} HTTP 400)")
+    # a database error recorded now keeps its redaction: the value goes, the message stays
+    ws.mark("build", "failed", error='invalid input syntax for type integer: "SENTdbvalue7"', error_type="DataError",
+            model_error=False)
+
+    full = [p.read_text() for p in build_report(cfg, ws)]
+    share = [p.read_text() for p in build_report(cfg, ws, shareable=True)]
+    not_reached = sorted({name for name, s in seeds.items() for t in full if s not in t})
+    leaked = sorted({name for name, s in seeds.items() for t in share if s in t})
+    assert not not_reached, not_reached
+    assert not leaked, leaked
+    for text in share:
+        assert f"LLMUnavailable: {MODEL_ERROR_WITHHELD}" in text  # the stage, in the timeline and the verdict
+        assert OLDER_ERROR_WITHHELD in text  # the stage an earlier version recorded
+        assert f"LLMCredentialsRefused: {MODEL_ERROR_WITHHELD}" in text  # the quality stage
+        assert f"error: LLMError: {MODEL_ERROR_WITHHELD}" in text  # repair_error
+        assert f"skipped: LLMUnavailable: {MODEL_ERROR_WITHHELD}" in text  # repair_skipped
+        assert f"LLMError: {MODEL_ERROR_WITHHELD}" in text  # the model call with its type
+        assert f"model error: {MODEL_ERROR_WITHHELD}" in text  # the model call an earlier version recorded
+        assert "invalid input syntax for type integer" in text and "SENTdbvalue7" not in text
+    for text in full:  # the full report is as it was: the new fields are not shown
+        assert "SENTdbvalue7" in text and "model_error" not in text and "error_type" not in text
+
+
+def test_shareable_report_keeps_to_the_known_fields_of_a_stage_and_a_type_name(full_ws):
+    """What a stage record holds besides its known fields, and an error type that is not a type's
+    name, stay out of the shareable report; an audit line whose event is not a name is skipped as
+    unreadable, in both reports, instead of stopping the report."""
+    cfg, ws = full_ws
+    ws.mark("design", "failed", error="Designing the ETL needs an LLM", error_type="LLMError SENTlabel1",
+            model_error=True)
+    ws.mark("build", "failed", error="a database error", error_type="DataError", model_error=False,
+            detail="SENTextra2")
+    with ws.audit_log.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"event": ["repair_error"], "error": "SENTlist3"}) + "\n")
+    full = [p.read_text() for p in build_report(cfg, ws)]
+    share = [p.read_text() for p in build_report(cfg, ws, shareable=True)]
+    for text in share:
+        assert "SENTlabel1" not in text and "SENTextra2" not in text and "SENTlist3" not in text
+        assert "model error: its message is left out of this copy" in text
+    assert all("SENTextra2" in text for text in full)  # the full report shows the record as before
+    assert all("unreadable line(s) skipped" in text for text in full + share)
+
+
+def test_shareable_data_keeps_an_events_error_type_only_when_it_is_a_types_name():
+    from omop_agent.report.inspection import _withhold_model_errors
+
+    _, events = _withhold_model_errors({}, [
+        {"event": "llm_call", "error": "SENT-1", "error_type": "LLMError SENT-2"},
+        {"event": "llm_call", "error": "SENT-3", "error_type": "LLMUnavailable"},
+        {"event": "repair_stopped", "iteration": 1, "error_type": "ToolStopped SENT-4"},
+        # events whose `error` holds a type only (`_repair_events`)
+        {"event": "repair_check_timed_out", "check": "c", "error": "QueryCanceled SENT-5"},
+        {"event": "repair_stopped_after_error", "iteration": 1, "error": "LLMError SENT-6"},
+        {"event": "repair_dry_run_failed", "iteration": 1, "error": "DataError SENT-7"},
+        {"event": "repair_dry_run_failed", "iteration": 2, "error": "DataError"},
+    ])
+    assert "SENT" not in json.dumps(events), events
+    assert events[1]["error_type"] == "LLMUnavailable" and events[2]["error_type"] == "error"
+    assert events[-1]["error"] == "DataError"

@@ -544,6 +544,8 @@ def test_cli_init(tmp_path, monkeypatch):
         assert sends_to_llm(load_config(tmp_path / "omop_agent.yaml")), url
         assert load_config(tmp_path / "omop_agent.yaml").llm.on_premises is None
     assert "# on_premises: true" in text
+    assert "# allow_http_key: true" in text  # offered, never set for the project
+    assert load_config(tmp_path / "omop_agent.yaml").llm.allow_http_key is False
     (tmp_path / "declared.yaml").write_text(text.replace("# on_premises: true", "on_premises: true"))
     assert not sends_to_llm(load_config(tmp_path / "declared.yaml"))
     # `status` says how to declare it, and doubts a declaration for a public host (warning only)
@@ -585,6 +587,362 @@ def test_harmful_repair_is_reverted(demo_project, tmp_path):
     spec = ETLSpec.model_validate(__import__("yaml").safe_load((cfg.workdir / "etl_spec.yaml").read_text()))
     end = next(f for f in spec.mapping_for("visit_occurrence").fields if f.target_field == "visit_end_date")
     assert "COALESCE" in end.expression
+
+
+@pytest.mark.postgres
+def test_repair_that_loses_records_is_undone_and_ends_the_loop(demo_project, tmp_path):
+    """An accepted repair after which a CDM table loads fewer rows than the build before it is undone
+    and the repair loop ends: the model gets no further prompt, and the run's records say why. Here
+    the repair makes one visit's start date NULL, fewer records than the dry run refuses."""
+    import shutil
+
+    from omop_agent.demo import FIXTURE_REPLAY
+
+    replay = tmp_path / "replay"
+    shutil.copytree(FIXTURE_REPLAY, replay)
+    it1 = replay / "repair" / "iteration_1.json"
+    data = json.loads(it1.read_text())
+    data["tool_calls"].append({"name": "update_field_mapping", "input": {
+        "target_table": "visit_occurrence", "target_field": "visit_start_date", "kind": "expression",
+        "expression": "CASE WHEN v.visit_id = 'V0000001' THEN NULL ELSE v.visit_date::date END",
+        "rationale": "a change that drops one visit",
+    }})
+    it1.write_text(json.dumps(data))
+    cfg = load_config(demo_project)
+    cfg.llm.replay_dir = replay
+    logs: list[str] = []
+    p = Pipeline(cfg, log=logs.append)
+    prompts: list[str] = []
+    run_agent = p.llm.run_agent
+
+    def counting(**kwargs):
+        prompts.append(kwargs["prompt"])
+        return run_agent(**kwargs)
+
+    p.llm.run_agent = counting  # type: ignore[method-assign]
+    p.run_all()
+    p.close()
+    assert len(prompts) == 1, "no prompt after the build that lost a record"
+    events = [json.loads(line) for line in (cfg.workdir / "audit.jsonl").read_text().splitlines()]
+    (undone,) = [e for e in events if e["event"] == "repair_reverted"]
+    assert undone["iteration"] == 1 and undone["cause"] == "records_lost"
+    actions = [RepairAction.model_validate(a) for a in json.loads((cfg.workdir / "repairs.json").read_text())]
+    assert any(a.target_field == "visit_start_date" for a in actions) and all(a.reverted for a in actions)
+    spec = ETLSpec.model_validate(__import__("yaml").safe_load((cfg.workdir / "etl_spec.yaml").read_text()))
+    start = next(f for f in spec.mapping_for("visit_occurrence").fields if f.target_field == "visit_start_date")
+    assert "V0000001" not in start.expression  # the spec before the repair, rebuilt
+    conn = connect(DB_URL, autocommit=True)  # type: ignore[arg-type]
+    try:
+        n = scalar(conn, f"SELECT COUNT(*) FROM {qi(cfg.target.cdm_schema)}.visit_occurrence vo "
+                         f"JOIN {qi(cfg.target.etl_schema)}.visit_map m USING (visit_occurrence_id) "
+                         "WHERE m.source_value = 'V0000001'")
+    finally:
+        conn.close()
+    assert n == 1, "the CDM is the build of the restored spec"
+    report = (cfg.workdir / "report.md").read_text()
+    assert "undone" in report and "fewer records" in report
+
+
+def _stopping_replay(tmp_path: Path) -> Path:
+    """The demo's recorded answers, with an edit whose dry-run count fails on one visit (and a call
+    after it) added to the first repair iteration, after an edit that is accepted."""
+    import shutil
+
+    from omop_agent.demo import FIXTURE_REPLAY
+
+    replay = tmp_path / "replay"
+    shutil.copytree(FIXTURE_REPLAY, replay)
+    it1 = replay / "repair" / "iteration_1.json"
+    data = json.loads(it1.read_text())
+    assert any(c["name"] == "update_field_mapping" for c in data["tool_calls"])  # an edit before the failing one
+    data["tool_calls"] += [
+        {"name": "update_field_mapping", "input": {
+            "target_table": "visit_occurrence", "target_field": "visit_start_date", "kind": "expression",
+            "expression": "v.visit_date::date + CASE WHEN v.visit_id = 'V0000001' "
+                          "THEN 1 / (length(v.visit_id) - length(v.visit_id)) ELSE 0 END",
+            "rationale": "a change whose count fails on one visit"}},
+        {"name": "get_table_mapping", "input": {"target_table": "person"}},
+    ]
+    it1.write_text(json.dumps(data))
+    return replay
+
+
+@pytest.mark.postgres
+def test_a_dry_run_count_that_fails_stops_the_repair_loop(demo_project, tmp_path):
+    """When a dry-run count fails while it runs (after the agent run), the round is refused and the
+    repair loop ends: every call of the run was answered, the model gets no further prompt, the edits
+    of that iteration are not kept (the build before it stands), and the run's records say that the
+    loop stopped because a dry run could not count, without values."""
+    cfg = load_config(demo_project)
+    cfg.llm.replay_dir = _stopping_replay(tmp_path)
+    logs: list[str] = []
+    p = Pipeline(cfg, log=logs.append)
+    prompts: list[str] = []
+    run_agent = p.llm.run_agent
+
+    def counting(**kwargs):
+        prompts.append(kwargs["prompt"])
+        return run_agent(**kwargs)
+
+    p.llm.run_agent = counting  # type: ignore[method-assign]
+    p.run_all()
+    p.close()
+    assert len(prompts) == 1, "no prompt after the failed count"
+    events = [json.loads(line) for line in (cfg.workdir / "audit.jsonl").read_text().splitlines()]
+    (failed,) = [e for e in events if e["event"] == "repair_guard_failed"]
+    assert (failed["iteration"], failed["cause"], failed["error"]) == (1, "count_failed", "DivisionByZero")
+    assert "V0000001" not in json.dumps(failed)
+    assert not [e for e in events if e["event"] == "repair" and e.get("iteration") == 1]
+    (record,) = [json.loads(f.read_text()) for f in (cfg.workdir / "llm_calls").glob("*.json")
+                 if json.loads(f.read_text())["stage"] == "repair"]
+    # the run went on after the edit whose count fails: the count runs only after the run
+    assert record["tool_calls"][-1]["input"] == {"target_table": "person"}
+    actions = [RepairAction.model_validate(a) for a in json.loads((cfg.workdir / "repairs.json").read_text())]
+    assert actions and all(a.reverted and a.iteration == 1 for a in actions)
+    assert (cfg.workdir / "etl_spec.yaml").read_text() == (cfg.workdir / "etl_spec.before_repair.yaml").read_text()
+    assert any("could not count" in line and "repair loop" in line for line in logs), logs
+    report = (cfg.workdir / "report.md").read_text()
+    assert "stopped" in report and "could not count" in report
+    # the edit is listed as not applied, with the expression the model wrote; nothing else names the visit
+    (row,) = [line for line in report.splitlines() if "V0000001" in line]
+    assert "not applied: " in row and "a change whose count fails on one visit" in row
+
+
+def _slow_replay(tmp_path: Path) -> Path:
+    """The demo's recorded answers, with an edit whose dry-run count is slow on every visit (and a call
+    after it) added to the first repair iteration, after an edit that is accepted."""
+    replay = _stopping_replay(tmp_path)
+    it1 = replay / "repair" / "iteration_1.json"
+    data = json.loads(it1.read_text())
+    slow = data["tool_calls"][-2]["input"]
+    slow["expression"] = ("CASE WHEN v.visit_id = 'V0000001' THEN NULL ELSE v.visit_date::date + "
+                          "(SELECT count(*) * 0 FROM generate_series(1, 500000 + length(v.visit_id)))::int END")
+    slow["rationale"] = "a change whose count is slow"
+    it1.write_text(json.dumps(data))
+    return replay
+
+
+@pytest.mark.postgres
+def test_a_dry_run_count_that_takes_too_long_ends_the_repair_loop_and_the_run_goes_on(demo_project, tmp_path,
+                                                                                    monkeypatch):
+    """When the database cancels a dry-run count at its statement timeout (after the agent run), the
+    repair loop ends as for a failed count: every call of the run was answered, the model gets no
+    further prompt, the edits of that iteration are not kept, the audit names the check and the
+    error's type, and the run goes on on the same connection: the final check runs, the quality stage
+    is not failed, and the report says that a check took too long."""
+    from omop_agent.quality import repair
+
+    monkeypatch.setattr(repair, "COUNT_TIMEOUT_MS", 300)
+    cfg = load_config(demo_project)
+    cfg.llm.replay_dir = _slow_replay(tmp_path)
+    logs: list[str] = []
+    p = Pipeline(cfg, log=logs.append)
+    prompts: list[str] = []
+    run_agent = p.llm.run_agent
+
+    def counting(**kwargs):
+        prompts.append(kwargs["prompt"])
+        return run_agent(**kwargs)
+
+    p.llm.run_agent = counting  # type: ignore[method-assign]
+    p.run_all()
+    p.close()
+    assert len(prompts) == 1, "no prompt after the count that took too long"
+    events = [json.loads(line) for line in (cfg.workdir / "audit.jsonl").read_text().splitlines()]
+    assert [(e["iteration"], e["check"], e["error"]) for e in events if e["event"] == "repair_check_timed_out"] == [
+        (1, "dry run", "QueryCanceled")]
+    assert not [e for e in events if e["event"] in ("stage_failed", "repair_dry_run_failed")]
+    actions = [RepairAction.model_validate(a) for a in json.loads((cfg.workdir / "repairs.json").read_text())]
+    assert actions and all(a.reverted and a.iteration == 1 for a in actions)
+    assert (cfg.workdir / "etl_spec.yaml").read_text() == (cfg.workdir / "etl_spec.before_repair.yaml").read_text()
+    assert any("took too long" in line and "repair loop" in line for line in logs), logs
+    assert p.ws.stage_status("quality") == "done"
+    report = (cfg.workdir / "report.md").read_text()
+    assert "took too long" in report
+
+
+def _unplannable_replay(tmp_path: Path) -> Path:
+    """The demo's recorded answers, with an edit whose table cannot be planned (a constant division by
+    zero, which only the planner folds) and a call after it added to the first repair iteration."""
+    import shutil
+
+    from omop_agent.demo import FIXTURE_REPLAY
+
+    replay = tmp_path / "replay"
+    shutil.copytree(FIXTURE_REPLAY, replay)
+    it1 = replay / "repair" / "iteration_1.json"
+    data = json.loads(it1.read_text())
+    data["tool_calls"] += [
+        {"name": "update_field_mapping", "input": {
+            "target_table": "visit_occurrence", "target_field": "visit_end_date", "kind": "expression",
+            "expression": "COALESCE(v.discharge_date::date, v.visit_date::date) + (1 / 0)",
+            "rationale": "a change whose table cannot be planned"}},
+        {"name": "get_table_mapping", "input": {"target_table": "person"}},
+    ]
+    it1.write_text(json.dumps(data))
+    return replay
+
+
+@pytest.mark.postgres
+def test_a_table_that_cannot_be_planned_after_the_run_stops_the_repair_loop(demo_project, tmp_path):
+    """A table the dry run cannot plan after the agent run ends the repair loop: the model gets no
+    further prompt, the edits of that iteration are recorded as reverted (the build before it stands),
+    and the run's records say that the loop stopped, with the error's type only."""
+    cfg = load_config(demo_project)
+    cfg.llm.replay_dir = _unplannable_replay(tmp_path)
+    logs: list[str] = []
+    p = Pipeline(cfg, log=logs.append)
+    prompts: list[str] = []
+    run_agent = p.llm.run_agent
+
+    def counting(**kwargs):
+        prompts.append(kwargs["prompt"])
+        return run_agent(**kwargs)
+
+    p.llm.run_agent = counting  # type: ignore[method-assign]
+    p.run_all()
+    p.close()
+    assert len(prompts) == 1, "no prompt after the plan was refused"
+    events = [json.loads(line) for line in (cfg.workdir / "audit.jsonl").read_text().splitlines()]
+    (failed,) = [e for e in events if e["event"] == "repair_guard_failed"]
+    assert (failed["iteration"], failed["guard"], failed["cause"], failed["error"]) == (
+        1, "plan", "plan_failed", "DivisionByZero")
+    assert not [e for e in events if e["event"] in ("repair", "repair_edits_dropped") and e.get("iteration") == 1]
+    actions = [RepairAction.model_validate(a) for a in json.loads((cfg.workdir / "repairs.json").read_text())]
+    assert actions and all(a.reverted and a.iteration == 1 for a in actions)
+    assert (cfg.workdir / "etl_spec.yaml").read_text() == (cfg.workdir / "etl_spec.before_repair.yaml").read_text()
+    assert any("could not compile or plan" in line and "repair loop" in line for line in logs), logs
+    report = (cfg.workdir / "report.md").read_text()
+    assert "stopped" in report and "could not compile or plan" in report
+
+
+def _dropping_replay(tmp_path: Path) -> Path:
+    """The demo's recorded answers, with an edit the dry run refuses after the run (every visit's
+    start date made NULL) added to the first repair iteration, after the edit that is accepted."""
+    import shutil
+
+    from omop_agent.demo import FIXTURE_REPLAY
+
+    replay = tmp_path / "replay"
+    shutil.copytree(FIXTURE_REPLAY, replay)
+    it1 = replay / "repair" / "iteration_1.json"
+    data = json.loads(it1.read_text())
+    data["tool_calls"].append({"name": "update_field_mapping", "input": {
+        "target_table": "visit_occurrence", "target_field": "visit_start_date", "kind": "expression",
+        "expression": "CASE WHEN v.visit_id IS NULL THEN v.visit_date::date END",
+        "rationale": "a change that drops every visit"}})
+    it1.write_text(json.dumps(data))
+    return replay
+
+
+@pytest.mark.postgres
+def test_a_dropped_round_is_followed_by_another_on_the_same_build(demo_project, tmp_path):
+    """A round whose counted edit the dry run refuses after the run is dropped as a whole: the spec
+    and the CDM stay as they were, the next round runs on the same build (no rebuild in between), and
+    its prompt says only that the previous round was dropped."""
+    from omop_agent.quality.repair import DROPPED_ROUND_NOTE
+
+    cfg = load_config(demo_project)
+    cfg.llm.replay_dir = _dropping_replay(tmp_path)
+    p = Pipeline(cfg, log=lambda line: None)
+    prompts: list[str] = []
+    builds: list[int] = []
+    run_agent, build = p.llm.run_agent, p.build
+
+    def counting(**kwargs):
+        prompts.append(kwargs["prompt"])
+        return run_agent(**kwargs)
+
+    def building(spec):
+        builds.append(len(prompts))
+        return build(spec)
+
+    p.llm.run_agent = counting  # type: ignore[method-assign]
+    p.build = building  # type: ignore[method-assign]
+    p.run_all()
+    p.close()
+    assert [DROPPED_ROUND_NOTE in x for x in prompts] == [False, True, False], len(prompts)
+    assert builds[:2] == [0, 2], builds  # no build between the dropped round and the next one
+    actions = [RepairAction.model_validate(a) for a in json.loads((cfg.workdir / "repairs.json").read_text())]
+    assert [(a.iteration, a.reverted) for a in actions if a.iteration == 1] == [(1, True), (1, True)]
+    assert any(a.iteration == 2 and not a.reverted for a in actions)
+    events = [json.loads(line) for line in (cfg.workdir / "audit.jsonl").read_text().splitlines()]
+    (dropped,) = [e for e in events if e["event"] == "repair_edits_dropped"]
+    assert dropped["iteration"] == 1 and dropped["tables"] == ["visit_occurrence"]
+    report = (cfg.workdir / "report.md").read_text()
+    assert "not applied" in report
+
+
+@pytest.mark.postgres
+def test_the_repair_loop_stops_cleanly_when_the_stopped_call_cannot_be_logged(demo_project, tmp_path, monkeypatch):
+    """A failure to log the model call that a dry-run stop ended (the llm_calls record cannot be
+    written) does not abort the run: the repair loop ends as after undo-and-stop, the edits of that
+    iteration are recorded as reverted, and the build before them stands."""
+    import errno
+
+    from omop_agent.llm.base import LLMClient
+
+    cfg = load_config(demo_project)
+    cfg.llm.replay_dir = _stopping_replay(tmp_path)
+    real = LLMClient._log_call
+
+    def log_call(self, **kwargs):
+        if kwargs.get("error") == "stopped by a tool":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(self, **kwargs)
+
+    monkeypatch.setattr(LLMClient, "_log_call", log_call)
+    logs: list[str] = []
+    p = Pipeline(cfg, log=logs.append)
+    p.run_all()
+    p.close()
+    actions = [RepairAction.model_validate(a) for a in json.loads((cfg.workdir / "repairs.json").read_text())]
+    assert actions and all(a.reverted and a.iteration == 1 for a in actions)
+    assert (cfg.workdir / "etl_spec.yaml").read_text() == (cfg.workdir / "etl_spec.before_repair.yaml").read_text()
+    assert any("could not count" in line and "repair loop" in line for line in logs), logs
+    assert (cfg.workdir / "report.md").exists()
+
+
+@pytest.mark.postgres
+def test_the_repair_loop_stops_cleanly_when_neither_the_record_nor_the_log_can_be_written(
+        demo_project, tmp_path, monkeypatch, caplog):
+    """When a dry-run stop's record of reverted edits cannot be written and the run's log fails on
+    that line too, the repair still stops: the model gets no further prompt, the run goes on as after
+    undo-and-stop with the spec from before the repair, and the failure is logged by its type."""
+    import errno
+
+    import omop_agent.quality.repair as repair
+
+    def save(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device AL 20/120 tabs")
+
+    monkeypatch.setattr(repair, "_save_repairs", save)
+    cfg = load_config(demo_project)
+    cfg.llm.replay_dir = _stopping_replay(tmp_path)
+    logs: list[str] = []
+
+    def log(line: str) -> None:
+        if "could not be recorded" in line:
+            raise OSError(errno.ENOSPC, "No space left on device (log)")
+        logs.append(line)
+
+    p = Pipeline(cfg, log=log)
+    prompts: list[str] = []
+    run_agent = p.llm.run_agent
+
+    def counting(**kwargs):
+        prompts.append(kwargs["prompt"])
+        return run_agent(**kwargs)
+
+    p.llm.run_agent = counting  # type: ignore[method-assign]
+    p.run_all()
+    p.close()
+    assert len(prompts) == 1, "no prompt after the stop"
+    assert (cfg.workdir / "etl_spec.yaml").read_text() == (cfg.workdir / "etl_spec.before_repair.yaml").read_text()
+    assert any("could not count" in line and "repair loop" in line for line in logs), logs
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("could not be recorded" in m and "OSError" in m for m in messages), messages
+    assert not any("20/120" in m for m in messages + logs)
 
 
 @pytest.mark.postgres
@@ -770,3 +1128,267 @@ def test_upgrade_notice_is_given_once(tmp_path, monkeypatch):
     assert runner.upgrade_notice(ws) == []
     p.build(spec)
     assert len([e for e in ws.read_audit() if e["event"] == "upgrade_notice"]) == 1
+
+
+@pytest.mark.parametrize("failing", [None, "mark", "audit"])
+@pytest.mark.parametrize("error", ["refused", "stopped", "error"])
+def test_a_refused_credential_or_a_stopped_tool_in_the_repair_marks_the_stage_failed(tmp_path, monkeypatch, error,
+                                                                                    failing, caplog):
+    """The repair runs outside the stage wrapper of build and check: a refused credential, a stopped
+    tool or any other error there still marks the quality stage failed and audits it. For the first
+    two the command line prints the message on one line and exits 1, without a traceback; any other
+    error is raised as it is."""
+    from types import SimpleNamespace
+
+    import typer
+
+    from omop_agent import cli
+    from omop_agent.config import ProjectConfig
+    from omop_agent.llm import LLMCredentialsRefused, ToolStopped
+    from omop_agent.quality import repair
+
+    exc = (LLMCredentialsRefused("the model server refused the credentials") if error == "refused"
+           else ToolStopped("the database could not run the check of this edit (OperationalError)")
+           if error == "stopped" else RuntimeError("the prepared statement could not be read back"))
+    cfg = ProjectConfig.model_validate({"name": "x", "workdir": str(tmp_path / "w"),
+                                        "source": {"type": "csv", "path": str(tmp_path)},
+                                        "target": {"url": "postgresql://unused"},
+                                        "llm": {"provider": "replay", "replay_dir": str(tmp_path)}})
+    p = Pipeline(cfg, log=lambda _m: None)
+    p._conn = SimpleNamespace(closed=False, close=lambda: None)  # no database: build and check are stubbed
+    monkeypatch.setattr(p, "validated_spec", lambda: SimpleNamespace(table_mappings=[]))
+    monkeypatch.setattr(p, "build", lambda spec: SimpleNamespace(ok=False))
+    monkeypatch.setattr(p, "_score", lambda *a, **k: (0,))
+    monkeypatch.setattr(p, "_privacy_gate", lambda: None)
+    monkeypatch.setattr(p, "load_profile", lambda: None)  # the repair is stubbed: no source profile needed
+    monkeypatch.setattr(p, "link_columns", lambda: {})
+    monkeypatch.setattr("omop_agent.pipeline._BuildHistory", lambda: SimpleNamespace(add=lambda *a: None))
+
+    def raises(*a, **k):
+        raise exc
+
+    monkeypatch.setattr(repair, "repair_spec", raises)
+    printed: list[str] = []
+    monkeypatch.setattr(cli.console, "print", lambda m, **k: printed.append(str(m)))
+    monkeypatch.setattr(p, "close", lambda: None)
+    if failing:  # recording the failure fails: the stop is still what the command reports
+        real = getattr(p.ws, failing)
+
+        def fails(*a, **k):
+            if failing == "mark" or a[0] == "stage_failed":
+                raise PermissionError(failing)
+            return real(*a, **k)
+
+        monkeypatch.setattr(p.ws, failing, fails)
+    if error == "error":
+        with pytest.raises(RuntimeError):
+            with cli._exclusive(p):
+                p.build_check_repair()
+    else:
+        with pytest.raises(typer.Exit) as e:
+            with cli._exclusive(p):
+                p.build_check_repair()
+        assert e.value.exit_code == 1
+        assert len(printed) == 1 and str(exc) in printed[0]
+    if failing:
+        assert any("could not be recorded (PermissionError)" in r.getMessage() for r in caplog.records)
+        if failing == "mark":  # the audit is written apart from the stage mark
+            assert [x for x in p.ws.read_audit() if x["event"] == "stage_failed"]
+        return
+    assert p.ws.stage_status("quality") == "failed"
+    [event] = [x for x in p.ws.read_audit() if x["event"] == "stage_failed"]
+    assert event["stage"] == "quality" and str(exc) in event["error"]
+    info = p.ws.state()["stages"]["quality"]  # whether a model error failed it, and its type
+    assert info["model_error"] is (error == "refused") and info["error_type"] == type(exc).__name__
+
+
+def test_a_repair_check_that_takes_too_long_ends_the_repair_loop_and_the_run_goes_on(tmp_path, monkeypatch):
+    """A repair check that the database cancels at its statement timeout ends the repair loop as a
+    failed count does: the quality stage is not marked failed, nothing is raised, and the run's log
+    says that the loop ended."""
+    from types import SimpleNamespace
+
+    from omop_agent.config import ProjectConfig
+    from omop_agent.quality import repair
+
+    cfg = ProjectConfig.model_validate({"name": "x", "workdir": str(tmp_path / "w"),
+                                        "source": {"type": "csv", "path": str(tmp_path)},
+                                        "target": {"url": "postgresql://unused"},
+                                        "llm": {"provider": "replay", "replay_dir": str(tmp_path)}})
+    logs: list[str] = []
+    p = Pipeline(cfg, log=logs.append)
+    p._conn = SimpleNamespace(closed=False, close=lambda: None)  # no database: build and check are stubbed
+    monkeypatch.setattr(p, "validated_spec", lambda: SimpleNamespace(table_mappings=[]))
+    monkeypatch.setattr(p, "build", lambda spec: SimpleNamespace(ok=False))
+    monkeypatch.setattr(p, "_score", lambda *a, **k: (0,))
+    monkeypatch.setattr(p, "_privacy_gate", lambda: None)
+    monkeypatch.setattr(p, "load_profile", lambda: None)
+    monkeypatch.setattr(p, "link_columns", lambda: {})
+    monkeypatch.setattr("omop_agent.pipeline._BuildHistory", lambda: SimpleNamespace(add=lambda *a: None))
+    calls: list[int] = []
+
+    def times_out(*a, **k):
+        calls.append(k["iteration"])
+        raise repair.CheckTimedOut("QueryCanceled")
+
+    monkeypatch.setattr(repair, "repair_spec", times_out)
+    checked = SimpleNamespace(passed=False)
+    monkeypatch.setattr(p, "check", lambda spec, etl: checked)  # the final check of the build that stands
+    monkeypatch.setattr(p, "_refresh_vocab_evaluation", lambda spec: None)
+    assert p.build_check_repair() is checked
+    assert calls == [1]
+    assert p.ws.stage_status("quality") != "failed"
+    assert not [x for x in p.ws.read_audit() if x["event"] == "stage_failed"]
+    assert any("took too long" in line and "repair loop" in line for line in logs), logs
+
+
+def test_a_repair_stop_whose_log_line_cannot_be_written_still_lets_the_run_go_on(tmp_path, monkeypatch, caplog):
+    """When the repair loop ends (RepairStopped) and the run's log cannot take the line that says so,
+    the run still goes on: nothing is raised, the quality stage is not marked failed, and the module
+    logger names the log's error."""
+    from types import SimpleNamespace
+
+    from omop_agent.config import ProjectConfig
+    from omop_agent.quality import repair
+
+    cfg = ProjectConfig.model_validate({"name": "x", "workdir": str(tmp_path / "w"),
+                                        "source": {"type": "csv", "path": str(tmp_path)},
+                                        "target": {"url": "postgresql://unused"},
+                                        "llm": {"provider": "replay", "replay_dir": str(tmp_path)}})
+
+    def log(line: str) -> None:
+        if "repair loop ends" in line:
+            raise OSError("the run log could not be written")
+
+    p = Pipeline(cfg, log=log)
+    p._conn = SimpleNamespace(closed=False, close=lambda: None)  # no database: build and check are stubbed
+    monkeypatch.setattr(p, "validated_spec", lambda: SimpleNamespace(table_mappings=[]))
+    monkeypatch.setattr(p, "build", lambda spec: SimpleNamespace(ok=False))
+    monkeypatch.setattr(p, "_score", lambda *a, **k: (0,))
+    monkeypatch.setattr(p, "_privacy_gate", lambda: None)
+    monkeypatch.setattr(p, "load_profile", lambda: None)
+    monkeypatch.setattr(p, "link_columns", lambda: {})
+    monkeypatch.setattr("omop_agent.pipeline._BuildHistory", lambda: SimpleNamespace(add=lambda *a: None))
+
+    def stops(*a, **k):
+        raise repair.RepairStopped()
+
+    monkeypatch.setattr(repair, "repair_spec", stops)
+    checked = SimpleNamespace(passed=False)
+    monkeypatch.setattr(p, "check", lambda spec, etl: checked)
+    monkeypatch.setattr(p, "_refresh_vocab_evaluation", lambda spec: None)
+    with caplog.at_level("ERROR"):
+        assert p.build_check_repair() is checked
+    assert p.ws.stage_status("quality") != "failed"
+    assert not [x for x in p.ws.read_audit() if x["event"] == "stage_failed"]
+    assert any("repair loop ends" in r.getMessage() and "OSError" in r.getMessage() for r in caplog.records), (
+        [r.getMessage() for r in caplog.records])
+
+
+def test_a_failed_stage_records_whether_a_model_error_failed_it(tmp_path):
+    """A stage's failure says whether a model error failed it, found through the errors that caused
+    the one raised (the design stage raises its own error from the model's), and that error's type;
+    the shareable report shows a model error by that type only."""
+    from omop_agent.config import ProjectConfig
+    from omop_agent.design.designer import _need_llm
+    from omop_agent.llm import LLMUnavailable
+    from omop_agent.llm.replay import ReplayMissing
+
+    cfg = ProjectConfig.model_validate({"name": "x", "workdir": str(tmp_path / "w"),
+                                        "source": {"type": "csv", "path": str(tmp_path)},
+                                        "target": {"url": "postgresql://unused"},
+                                        "llm": {"provider": "replay", "replay_dir": str(tmp_path)}})
+    p = Pipeline(cfg, log=lambda _m: None)
+
+    def raises(error: BaseException):
+        def fn():
+            try:
+                raise error
+            except LLMUnavailable as e:
+                raise _need_llm(e) from e
+        return fn
+
+    for stage, error, model, kind in (("design", LLMUnavailable("server down"), True, "LLMUnavailable"),
+                                      ("annotate", ReplayMissing("no recording"), True, "ReplayMissing"),
+                                      ("build", RuntimeError("a database error"), False, "RuntimeError")):
+        with pytest.raises(RuntimeError):
+            p._run_stage(stage, raises(error))
+        info = p.ws.state()["stages"][stage]
+        assert info["status"] == "failed" and info["error"]
+        assert info["model_error"] is model and info["error_type"] == kind, info
+
+
+def test_a_model_error_anywhere_among_the_causes_counts_and_an_unreadable_chain_fails_closed():
+    """Whether a model error failed a stage is decided from every error behind the one raised: its
+    cause and its context, each followed to the end, and the errors a group holds. When part of the
+    chain cannot be read and no model error is found in the rest, the error counts as a model error,
+    so the shareable report shows it by type only."""
+    from omop_agent.llm import LLMError
+    from omop_agent.pipeline import _error_kind
+
+    def raised_from_another_while_handling_a_model_error() -> BaseException:
+        try:
+            raise LLMError("the model server answered HTTP 400")
+        except LLMError:
+            try:
+                raise RuntimeError("wrapped") from ValueError("another")
+            except RuntimeError as e:
+                return e
+
+    class Group(Exception):  # the shape of an ExceptionGroup, on every supported Python
+        def __init__(self, errors):
+            super().__init__("several")
+            self.exceptions = tuple(errors)
+
+    a, b = RuntimeError("a"), RuntimeError("b")
+    a.__context__, b.__context__ = b, a
+
+    class Unreadable(Exception):
+        @property
+        def __cause__(self):
+            raise AttributeError("no cause")
+
+    cases = [
+        (raised_from_another_while_handling_a_model_error(), {"error_type": "LLMError", "model_error": True}),
+        (Group([ValueError("v"), LLMError("m")]), {"error_type": "LLMError", "model_error": True}),
+        (a, {"error_type": "RuntimeError", "model_error": False}),
+        (RuntimeError("a database error"), {"error_type": "RuntimeError", "model_error": False}),
+    ]
+    for error, expected in cases:
+        assert _error_kind(error) == expected, (error, _error_kind(error))
+    assert _error_kind(Unreadable("x"))["model_error"] is True
+
+    class BadGroup(Exception):  # its list of errors cannot be read
+        @property
+        def exceptions(self):
+            raise RuntimeError("unreadable")
+
+    class TypoGroup(Exception):
+        @property
+        def exceptions(self):
+            return self.excepions  # an AttributeError from inside the property
+
+    behind = BadGroup("x")
+    behind.__cause__ = LLMError("m")
+    assert _error_kind(behind) == {"error_type": "LLMError", "model_error": True}  # found past the bad node
+    assert _error_kind(BadGroup("x")) == {"error_type": "BadGroup", "model_error": True}
+    assert _error_kind(TypoGroup("x")) == {"error_type": "TypoGroup", "model_error": True}
+    held = Group([])
+    held.exceptions = {LLMError("m")}  # a set, not a tuple
+    assert _error_kind(held) == {"error_type": "LLMError", "model_error": True}
+
+    class Raising(list):
+        def __iter__(self):
+            raise RuntimeError("unreadable members")
+
+    class NoClass(Exception):
+        @property
+        def __class__(self):
+            raise RuntimeError("unreadable type")
+
+    odd = Group([])
+    odd.exceptions = Raising()  # the walk itself fails
+    other = Group([])
+    other.exceptions = {"k": LLMError("m")}  # held in a container the walk does not read
+    for error in (odd, NoClass("x"), other):
+        assert _error_kind(error)["model_error"] is True, error

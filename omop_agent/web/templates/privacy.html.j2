@@ -9,7 +9,9 @@
 <div class="card"><p class="small">This project uses a model server whose location has not been declared (<code>llm.on_premises</code> is not set), so this review applies. If the model itself runs on infrastructure you control, not behind a tunnel, a gateway or an Ollama cloud model, set <code>on_premises: true</code> under <code>llm:</code> in the project's <code>omop_agent.yaml</code> and no review is needed.</p></div>
 {% endif %}
 {% if not sends %}
-<div class="card"><p>Not needed: {{ not_needed }}.</p></div>
+{# not_needed reads "reason (setting: value)": the setting is a configuration name, shown as code #}
+{% set reason = not_needed.partition(' (') %}
+<div class="card"><p>Not needed: {{ reason[0] }}{% if reason[1] %} (<code>{{ reason[2][:-1] }}</code>){% endif %}.</p></div>
 {% elif problem %}
 <div class="card"><div class="callout">{{ problem }}</div></div>
 {% elif review is none %}
@@ -33,7 +35,7 @@
   <h2>Withheld columns ({{ review.withheld|length }})</h2>
   <p class="small">The model sees only the counts of these columns, never their values, and they can never be loaded into the CDM.</p>
   {% if review.withheld %}
-  <div class="tw"><table>
+  <div class="tw" role="region" tabindex="0" aria-label="Withheld columns"><table>
     <thead><tr><th>Table</th><th>Column</th><th>Why</th></tr></thead>
     <tbody>{% for w in review.withheld %}<tr><td>{{ w.table }}</td><td><code>{{ w.column }}</code></td><td class="small">{{ w.reason }}</td></tr>{% endfor %}</tbody>
   </table></div>
@@ -45,7 +47,7 @@
 <section class="card">
   <h2>The profile exactly as the model will see it</h2>
   <p class="small">{{ review.tables|length }} tables. Look for names, phone numbers, addresses, local ID numbers or free text among the listed values.</p>
-  <pre class="log">{{ review.profile_text }}</pre>
+  <pre class="log" role="region" tabindex="0" aria-label="Source profile as the model will see it">{{ review.profile_text }}</pre>
 </section>
 {% endif %}
 {% endblock %}

@@ -277,10 +277,15 @@ Health data is sensitive, so these rules are enforced in code rather than left t
   own person (checked after the load by `fkVisitPerson`). The repair agent may not filter out
   records, add inner joins or blank fields, nor change who exists in the CDM (person keys, the
   visit key, new person, visit or death mappings, their filters): those are left to a person. An
-  edit is dry-run first, and refused when it would make a required value whose NULL drops the row
-  (a start date, birth year, death date) or a record's visit key NULL for rows where it was not,
-  or change which observation-period episodes are open. A repair that
-  makes results worse, or loads fewer records, is rolled back; and DQ verdicts come from SQL.
+  edit is dry-run after the agent's run, and refused when it would make a required value whose NULL
+  drops the row (a start date, birth year, death date) or a record's visit key NULL for at least
+  `privacy.min_cell_count` rows where it was not, or change which observation-period episodes are
+  open for that many; one refused edit drops every edit of that round. While the agent runs, no
+  answer to an edit depends on a record, and `count_records` answers with counts (on patient data,
+  totals and groups below `privacy.min_cell_count` withheld), a refusal or an error decided from the
+  catalog and its input, or one fixed error text when its count's SQL fails. A repair after which any CDM table loads fewer rows than the build before it
+  is undone and ends the repair loop, with no further prompt to the model; a repair that makes
+  results worse is rolled back too; and DQ verdicts come from SQL.
 * **A PASS means the data is there.** The gate passes only when no blocking build step failed, no
   check of a blocking severity (`quality.blocking_severities`, default `fatal`) failed, and no
   check listed in `quality.blocking_checks` failed (by default: persons without an observation
@@ -301,7 +306,10 @@ Health data is sensitive, so these rules are enforced in code rather than left t
   `source.encoding` for Latin-1 or cp1252 exports. Rows with the wrong number of fields stop
   the run with their line numbers, unless you set `source.skip_ragged_rows`.
 * **Everything is auditable.** `audit.jsonl` holds the full trail. `llm_calls/` holds every
-  prompt, every tool result and the agent's intermediate messages, verbatim. `repairs.json`
+  prompt, every tool result and the agent's intermediate messages, verbatim, and a model call whose
+  record cannot be written keeps nothing from its round: if a stop ended the call, the round's edits
+  are recorded as reverted and the stop takes its course; any other such failure is raised, after the
+  round's edits are recorded as reverted, and fails its stage. `repairs.json`
   records every automatic change with its rationale.
 * **Reports are marked confidential.** The inspection report lists source terms, rare ones
   included, because reviewers need them. Every report is written with a shareable copy
@@ -388,6 +396,234 @@ measures the build on synthetic sources of a million people and a full Athena vo
 
 ## Upgrading
 
+**The shareable report shows a model error by its type only.** A failed model call, a repair run
+the model failed or skipped, and a stage a model error failed are shown with the error's type and a
+fixed sentence; a failed stage now records `error_type` and `model_error` in `work/state.json`, a
+failed model call `error_type` in `audit.jsonl`, and the shareable report leaves out the message of
+a failed stage recorded by an earlier version. The full report is unchanged. A shareable report
+written before the upgrade is not rewritten: the web app's Report tab serves it until the next run,
+or `omop-agent report`, writes it again. The web app's mappings page no longer shows viewers a
+rationale that holds the reason the model did not review a term when calling it failed, and its
+activity log shows them an error's type only when it is a type's name. Not run: an upgrade of an
+existing install; checked with the test suite.
+
+**The repair agent's edits are counted once, after its run, and a round is kept or dropped as a
+whole.** While the repair agent runs, no answer to an edit depends on a record: the edit tools
+answer from the spec, the database catalog and what the model wrote, and `count_records` answers
+with counts (on patient data, totals and groups below `privacy.min_cell_count` withheld), a refusal
+or an error decided from the catalog and its input, or one fixed error text when its count's SQL fails. An edit is accepted
+when it passes the checks that read no record and its table's SQL is valid (the SQL is prepared, not planned; run-time
+errors show at the next build). The counts of the dry run (a required value or a visit key made
+NULL, an observation-period end opened or closed) and the plan of each changed table run once,
+after the agent run, on every way the run ends that keeps edits (it returns, reaches its iteration
+limit, or the model fails part-way). A changed table that does not compile or cannot be planned
+then, or a count that fails on what it computes, ends the repair loop: no edit of the round is kept,
+the edits are listed in `repairs.json` with `reverted: true`, the audit log names the error's type
+only (`repair_guard_failed` with cause `plan_failed` or `count_failed`), and the model gets no
+further prompt. Any other error of that dry run is recorded the same way (`repair_dry_run_failed`)
+and raised, and the quality stage is marked failed. A check that the database cancels at its
+statement timeout (each check runs under one), during the run or after it, ends the repair loop the same way: the call gets no answer, the model no further prompt, the
+round's edits are listed as reverted, the audit log has `repair_check_timed_out` (the check and the
+error's type), and the run goes on. A database that cannot run a check otherwise, during the run or
+after it, stops the run (the quality stage fails): a lost connection, a lock that cannot be taken,
+or a permission the connection's role lacks. If the dry run's checks refuse an edit (a counted edit that changes at
+least `privacy.min_cell_count` records, or a check that reads no record, rerun over the round),
+every edit of that round is dropped:
+the spec stays as it was, the edits are listed in `repairs.json` with `reverted: true`, the report
+and the web app's spec page show them as not applied, the audit log has `repair_edits_dropped` (the
+tables and which check refused, no values), and the next round's prompt says only that the previous
+round was dropped. A dropped round is followed by another on the same build, within
+`quality.max_repair_iterations`. A count that fails while it runs now does so after the agent run:
+the repair loop ends, as before, but the model's run is no longer cut short at that edit. Edits
+accepted before the model becomes unavailable are listed as reverted too. An accepted edit's answer
+says whether it is counted, so a model can make a counted edit in a round of its own.
+`count_records` answers an error of its count's SQL (a filter value its column cannot read) with one
+fixed text (`repair_count_failed` in the audit log, the error's type only). In its `like` filter,
+`%` and `_` are the only wildcards: every other character, a backslash included, matches itself. The shareable report lists an edit that was not applied without
+its expression or rationale, and a repair run without the model's summary; the web app's spec page
+shows viewers such an edit the same way. Nothing under `work/`
+changes shape; `reverted` keeps its type and now
+also covers dropped edits, which an earlier version would read as rolled back. Not run: an upgrade
+of an existing install; checked with the test suite and the offline demo.
+
+**The web app and `omop-agent users` refuse a `data/users.json` this program did not write.** Every
+version has written each account with six fields: `role`, `password`, `full_name` and `created_at`
+(text), `active` (true or false) and `epoch` (a whole number), under a name `omop-agent users add`
+accepts. A file that lacks one of them, gives one another type, holds another field or name, or is
+empty, is now refused instead of having the gap filled with a default: `omop-agent serve` and the
+`users` commands stop and name the account and the field, and a running app answers every page with
+"Sign-in unavailable" (`docs/deploy.md`, "Troubleshooting"). A file the program wrote is read as
+before. If a script writes the file, correct it, or move the file aside and create the accounts again
+with `omop-agent users add`.
+
+**The web app narrows the modes of its data files at start, and refuses a weak session key.** At
+start the app checks `data/secret_key`, `data/users.json` and `data/access.jsonl` (`omop-agent
+users` checks `users.json`): a file that gives any group or other account permission is narrowed to
+0600 and a warning names the file (its path, never its contents). A link is checked but not changed:
+if its target is accessible to others the warning says so and what to run. If the mode cannot be narrowed (the file belongs to another account, as after a restore
+made as root, or the filesystem ignores modes), the warning says so, names the owner and the running
+user, and gives the command to run (`chown UID PATH && chmod 600 PATH` for a file of another
+account: a bare `chmod` as root would leave the app unable to read it), and the app starts anyway.
+The warnings are written to stderr with a `WARNING:` prefix. A `users.json` that is a link to
+nothing (an unmounted volume), a link loop, not a regular file or unreadable stops `serve` and
+the `omop-agent users` commands that change accounts (and `users list`) with a one-line error naming it, instead of reading as no accounts; a link to a
+real file is refused by `serve` and those commands too (every sign-out writes the file, and the app
+will not replace a link; `users list` reads through it), so
+keep the accounts file in the data directory itself. The target of a linked data file
+is never narrowed: its warning says what to run. The sign-in log `access.jsonl` gains the events
+`login_busy` (a refusal that is not a lockout) and `login_error` (a sign-in that failed with an
+error; the error type only) and `logout_partial` (a sign-out whose other sessions could not be ended). A sign-in outcome no longer depends on the log being writable, except
+that a correct password is refused (503) when its record cannot be written, so no session exists
+without one; every record that cannot be written is reported on stderr. A session key, from `OMOP_AGENT_WEB_SECRET` or
+`data/secret_key`, with fewer than 8 different characters (such as one letter repeated) now stops the
+app at start with a message that does not print the key. A key the app generated is never refused.
+To go on: delete `data/secret_key` and a new key is generated at the next start, or set a new
+`OMOP_AGENT_WEB_SECRET` (for example `openssl rand -hex 32`); either signs everyone out. The file is
+never replaced by the app. Concurrent sign-in attempts are now counted as they start, so a burst of
+wrong passwords cannot get more checks than the limit allows (docs/deferred.md rows 57 and 62). Not
+run: an upgrade of an existing install; checked with the test suite.
+
+**The bundle's model server needs a key, and the containers are locked down.** In `deploy/`, the
+`llm` service (the `llm` profile) refuses to start unless `OMOP_AGENT_LLM_API_KEY` in `.env` is
+set (at least 16 letters and digits; `deploy/.env.example` says how to make one); before, it answered
+anyone on the compose network. The app sends the same key, and omop-agent sends a key only over
+https or over http to this machine's own loopback address, so each project on the `llm` service
+needs `allow_http_key: true` under `llm:` in its `omop_agent.yaml` once the key is set (`init` writes
+it commented out; it is not set for you). Without
+the profile nothing changes: `docker compose up` needs no key. The app and model containers now
+run with a read-only root file system, all capabilities dropped and `no-new-privileges`, the
+database with `no-new-privileges`, and the database image is pinned by digest (`POSTGRES_IMAGE`
+overrides it). The model files in `models/` must be readable by everyone on the server. After
+`git pull`, run `docker compose --profile llm up -d --wait` to recreate the containers, all of them
+(`up -d llm` would leave the app without the key), and read `docker compose logs llm` if the
+model server does not become healthy: `up -d` says "Started" even when it refuses to start. The key
+must be at least 16 letters and digits. The model server's health check now also fails when a
+request without a key is not refused (it asks `/props`, which every llama.cpp release from b6000 to
+b13043 protects), and `llm-check` sends one request without the key too. A replacement `LLAMA_CPP_IMAGE`
+must contain `/bin/sh`, `curl` and `/app/llama-server`, and its server must read its key from
+`LLAMA_API_KEY`. Checked: the `docker` and `docker-r`
+steps of CI, run by hand against these settings (the app and R images, the demo, the web pages, the
+data-quality checks), `docker compose config` with and without the profile and the key, and the
+model server's start-up check, run in a container with a stand-in program, and the model server
+(llama.cpp b13043 built from source, in an image made to the project's recipe) under the read-only root file
+system and dropped capabilities with the key check and the health check as shipped. Not run: the
+pinned llama.cpp image itself (its download host was refused in that session).
+
+**A join links only on columns the privacy review flags.** A link (a join condition `a.col = b.col`
+between direct-identifier columns of two staged source tables, the one comparison of an identifier a
+mapping may make) is judged by the identifiers the privacy review lists as withheld: the profiler's
+flags, with `privacy.pii_columns` and `privacy.not_pii_columns` applied (`link_columns` in
+`omop_agent/privacy.py`). The design validator, the design gate, the validation that starts a build
+and the repair agent all judge links this way. A spec whose join compares any other column with an
+identifier is refused at validation with "selects its rows by direct identifier column(s)"; the
+message names the column a join may not link on and lists the columns of the mapping's tables that
+may link. If that column really is a record number to join on, add it to `privacy.pii_columns`.
+Where the privacy review applies, that changes the review, which then needs a fresh approval before
+the next run sends anything to the model. The source profile the designer and the repair agent read
+marks each identifier column a join may not link on; the privacy review's own text is unchanged, so
+an approved review stays approved. Not run: an upgrade of an existing install; checked with the test
+suite.
+
+**`omop-agent build` refuses a source that has not been profiled.** Without `work/profile.json` the
+build used to validate the spec without knowing which columns identify people; it now stops with
+"the source has not been profiled" and asks for `omop-agent profile` first, as the design gate
+already did. `run` and the web app profile the source before they build, so only a project whose
+`work/profile.json` was deleted is affected. Not run: an upgrade of an existing install; checked
+with `tests/test_design_gate.py::test_the_build_refuses_a_source_never_profiled`.
+
+**The repair agent's dry run refuses an edit only when it affects at least `privacy.min_cell_count`
+records.** An edit that would make a required value (a start date, birth year, death date) or a
+record's visit key NULL for fewer records, or open or close fewer observation-period episodes, was
+refused before and is now applied: the dry run answers as the record counts do, which show fewer
+than `privacy.min_cell_count` as `<k`. **A repair after which any CDM table loads fewer rows than the
+build before it is undone, and the repair loop ends** (before, only a loss of more than 5% of a
+table was rolled back, and the loop then also ended): the spec before the repair is restored and
+rebuilt, the model gets no further prompt, and the report's repair section and the audit log say the
+repair was undone because records were lost. This also undoes a repair whose fix legitimately loads
+fewer rows (fewer duplicates, or a code mapped to fewer concepts); a person makes such a change.
+Two refusals are new: an edit that gives such a required
+value a fallback that reads a table (a subquery), or that cannot be evaluated on a row whose source
+columns are all NULL, is refused, where it was applied before; and a placeholder exit date that
+may become NULL must be shared by at least `privacy.min_cell_count` of the episodes an edit opens.
+**A dry-run count that fails on what it computes now refuses the edit and ends the repair loop**, as
+undo-and-stop does: the model gets no answer for that call and no further turn, the edits made
+before it in that iteration are recorded as reverted in `repairs.json` and not applied, and the
+build before them stands. The run's log, the audit log (`repair_guard_failed`, cause
+`count_failed`) and the report say so, with the error's type only. A count that cannot be built
+refuses the edit with one fixed text. A dry-run count or setup that the database cancels at its
+statement timeout ends the repair loop, and one it cannot run otherwise (a lost connection, a
+permission the connection's role lacks) stops the run, as above; an error of its setup about the
+SQL refuses the edit. When a
+current mapping never loaded a record (it does not compile, or names a table, column, function or
+schema that is not there), an edit of it is not counted, and a changed key of it is not refused as
+an identity change; either is now logged and audited (`repair_guard_skipped`).
+An edit of a required value (or a visit key) whose current expression reads an alias the new
+mapping renames or removes is now refused too, with its own fixed text: the dry run cannot pair
+the records of the two mappings. Keep the aliases in the edit, or leave it to a person.
+An edit whose value is slow to evaluate on large tables can be refused for that reason, and is left
+to a person. A repair tool that raises tells the model the error's type only (`repair_tool_failed`
+in the audit log). Nothing under `work/` changes. Not run: an upgrade of an existing install; checked with the test suite.
+
+**A project's mapping-memory entries stop being shared as soon as its privacy settings change.**
+Each entry now records a fingerprint of the settings that decide whether the project's descriptions
+may go into other projects' prompts: the `privacy` settings `min_cell_count`, `send_values_to_llm`,
+`max_values_per_column`, `pii_columns`, `not_pii_columns` and `pii_name_patterns`, and `llm.provider`,
+`llm.on_premises` and `llm.model`. Whenever any command loads the project's config (every `omop-agent` command that
+takes `-c`, a run started from the web app, and the web app's pages) and the fingerprint differs,
+that project's entries are withheld from other projects' prompts until it records again (its
+mapping stage, `apply-mappings` or `mapping-memory`); their concepts are still offered. Before, a
+change took effect only at the project's next record. The first command after the upgrade adds a
+column to the memory file; entries written before it carry no fingerprint, so their descriptions
+are withheld until their project records again. The project's workspace now keeps where it last
+recorded (`work/mapping_memory.json`: the memory path and the project's key), and
+the entries written there are withheld when that location changes. Each withhold at a config load is printed on
+stderr as a `WARNING:` line and recorded in the project's `audit.jsonl` (`mapping_memory_withheld`),
+and a config load waits at most two seconds for another process's write to the memory. If a warning
+says the mapping memory could not be updated, run `omop-agent mapping-memory` once it can be
+written; that command now exits 1 when its record fails. If a warning says the workspace's
+`mapping_memory.json` could not be read, check that file, then remove it: records write nothing
+while it stands, and the next record writes it again. A recording that fails now withholds the project's earlier entries
+first, and its log line and the audit event (`mapping_memory_failed`, `withheld`) say whether that
+held, there and at an earlier `mapping.memory_path`. Each recording that succeeds now also names,
+in `audit.jsonl`, the memory file it wrote (its resolved path, device and inode) and the project's
+key, and every later recording first withholds the project's entries in each file so named that it
+finds again, wherever a path to it still leads (`mapping_memory_withhold_failed` when one cannot be
+withheld). A recording made before this release names no file, so for a project that recorded
+before the upgrade a failed recording says its entries may still be offered (`withheld: false`)
+from then on, whatever later recordings do; its entries are withheld wherever the recorded path
+still leads. A memory file that is an empty database is read as empty and reported; an SQLite file without
+the memory's table but with other tables (`mapping.memory_path` naming the wrong file) is an error.
+
+**A model server that refuses the credentials stops the run.** On an HTTP 401 or 403 the run stops
+at that request with an error that names where the key was read from (`llm.api_key_env` and the
+variable, or the credentials written in `llm.base_url`), never the key, or says that no key was sent
+when none of those variables is set; later requests of the run are not sent. Before, each mapping
+batch was sent and refused in turn and the terms were left unmapped, and the source annotation fell
+back to its heuristics without a word. The annotation still uses its heuristics when no model is
+configured or recorded, and now logs a warning when it does. A 401 or 403 on the
+model list (`GET /models`, asked before a resumed design) stops the run the same way. The error,
+like every other error from the model server, shows the status line and at most the server's own
+short error message or code (without one, only that its body is withheld, and its size), never the rest of
+the answer or its headers, with the credentials masked in the forms a server is known to echo them. A 403 whose
+reason is not about the key (a model the key may not use, a policy) no longer says to check the
+key. On the command line the error is one line and the command exits 1; a refusal during the repair
+loop marks the quality stage failed. `omop-agent llm-check` shows the refusal as a failed check. A missing or unreadable `llm.ca_file` now fails with the setting's name
+and what is wrong with the path.
+
+**A database that cannot run the scope check stops the stage instead of refusing the spec.** A lost
+connection, a lock wait or statement timeout or one of the server's limits while the database checks
+what a mapping's SQL reads used to be reported as "the database cannot read its SQL", a spec error
+the repair agent was asked to fix. The build now stops with the database's error before it empties
+any table, the design check reports that the database could not be used, the mapping stage stops,
+and the repair agent's run stops without being told (on the command line: one line, exit 1, and the
+quality stage marked failed); the edits made before the stop in that iteration are not kept, and
+`repairs.json` records them as reverted. In the repair, a statement timeout ends the repair loop
+instead, and the run goes on. SQL that does not compile is still a spec
+error. The vocabulary re-measure after a build records the mappings it left out (by table and why)
+in `vocab_evaluation.json` and the audit log, and a re-measure the database could not run keeps the
+last measure saved with one note saying so. Not run: an upgrade of an existing install; checked with the
+test suite.
+
 **A suggested concept approved in the web app stays approved in a vocabulary whose fields expect
 different domains.** In such a vocabulary no concept is approved automatically. Before, a suggestion
 a reviewer approved in the web app was also turned back to UNCHECKED the next time the mappings were
@@ -420,15 +656,16 @@ and an operator on the offline demo.
 
 **The web app stops on a session key it cannot use.** `omop-agent serve` stops with an error that
 names the key file (`secret_key` in the data directory; `/srv/data/secret_key` in the bundle) when
-the file holds fewer than 32 characters (spaces and line ends around them aside), holds a character
-other than printable ASCII, is not a regular file (a directory, or a link to nothing), or cannot be
-read. The file is left as it is. A key the app generated is 64 printable characters, so this
+the file holds fewer than 32 characters (spaces and line ends around them aside) or fewer than 8
+different ones, holds a character other than printable ASCII, is not a regular file (a directory,
+or a link to nothing), or cannot be read. The file is left as it is. A key the app generated is 64 printable characters, so this
 concerns only a file that was edited, cut short or damaged. In the bundle the `app` container then
 keeps restarting, and its log says why (`docker compose logs app`). To go on, delete the file, and a
 new key is generated at the next start (this signs everyone out), or write a key into it that only
 the app's account can read, for example, as that account in the data directory,
 `(umask 077; openssl rand -hex 32 > secret_key)`. `OMOP_AGENT_WEB_SECRET`, when set, is still used
-instead of the file, and now has to hold at least 32 characters besides spaces.
+instead of the file, and now has to hold at least 32 characters besides spaces, at least 8 of them
+different.
 
 **A person or visit key may be written only from columns, text literals, `||`, COALESCE and casts to
 text.** This covers the spec's `person_key` and `visit_key` and every mapping field of kind
@@ -570,8 +807,8 @@ project's prompts only if the project that recorded it lets its values reach a m
 (`privacy.send_values_to_llm`, and a `provider` other than `none`) under a privacy review that was
 approved for what it sends now (or is not needed), and the term was seen at least as often as the
 receiving project's `privacy.min_cell_count`. The setting is the one in force when the project last
-recorded: after turning `send_values_to_llm` off, run `omop-agent mapping-memory` for the project
-to withdraw its descriptions at once. Descriptions already sent in other projects' prompts stay in
+recorded; a later change to the project's privacy settings withholds its descriptions the next time
+any command loads its config (see the entry above). Descriptions already sent in other projects' prompts stay in
 those projects' `work/llm_calls/`. Entries written by an earlier version carry neither setting, so
 their descriptions stay out of prompts until their project records its mappings again
 (`omop-agent mapping-memory`, or its next mapping stage); their concepts are still offered.

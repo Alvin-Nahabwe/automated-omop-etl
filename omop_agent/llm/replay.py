@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from ..workspace import Workspace
-from .base import AgentResult, AgentTool, LLMClient, LLMUnavailable, T, safe_key
+from .base import STOPPED_RESULT, AgentResult, AgentStopped, AgentTool, LLMClient, LLMUnavailable, T, ToolStopped, safe_key
 
 
 def recording_path(root: Path, stage: str, key: str) -> Path:
@@ -85,6 +85,15 @@ class ReplayLLM(LLMClient):
             else:
                 try:
                     result = tool.invoke(call.get("input", {}))
+                except AgentStopped as stop:  # as in a live run (ToolStopped too): the calls after it are not made
+                    calls.append({"name": call["name"], "input": call.get("input", {}), "result": STOPPED_RESULT})
+                    # logged as the live client logs it: a ToolStopped by its message (the error's type
+                    # only); a log that cannot be written never takes the stop's place
+                    self._log_ended_call(stop, stage=stage, key=key, kind="agent", system=system, prompt=prompt,
+                                         response="", started=started, tool_calls=calls,
+                                         error=str(stop) if isinstance(stop, ToolStopped) else "stopped by a tool",
+                                         error_type=type(stop).__name__)
+                    raise
                 except Exception as e:  # as in a live run: errors go back to the model as text
                     result = f"ERROR: {type(e).__name__}: {e}"
             calls.append({"name": call["name"], "input": call.get("input", {}), "result": result})

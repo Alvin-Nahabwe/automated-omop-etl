@@ -31,6 +31,7 @@ from omop_agent.models import (
     TablePlan,
     TableProfile,
 )
+from omop_agent.privacy import link_columns
 from omop_agent.workspace import Workspace
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -111,7 +112,7 @@ def has(issues: list[SpecIssue], table: str | None, field: str | None, text: str
 
 def test_reference_spec_is_statically_valid():
     for profile in (None, demo_profile()):
-        issues = validate_spec(load_ref(), profile)
+        issues = validate_spec(load_ref(), profile, link_columns={})
         assert errors(issues) == []
         # the verbal-autopsy cause mapping has no target domain: the only warning
         assert [(i.target_table, i.target_field) for i in issues] == [("death", "cause_concept_id")]
@@ -138,7 +139,7 @@ def test_reference_spec_is_statically_valid():
     ],
 )
 def test_static_errors(make, table, field, text):
-    issues = validate_spec(make(load_ref()))
+    issues = validate_spec(make(load_ref()), link_columns={})
     assert has(issues, table, field, text), issues
 
 
@@ -147,28 +148,28 @@ def test_static_spec_level_errors():
     spec.table_mappings = [tm for tm in spec.table_mappings if tm.target_table not in ("observation_period", "person")]
     spec.mapping_for("death").fields.append(spec.mapping_for("death").fields[0].model_copy())
     spec.table_mappings[0].target_table = "visits"
-    issues = validate_spec(spec)
+    issues = validate_spec(spec, link_columns={})
     assert has(issues, "person", None, "no table mapping loads person")
     assert has(issues, "observation_period", None, "no mapping loads observation_period")
     assert has(issues, "death", "person_id", "mapped 2 times")
     assert has(issues, "visits", None, "not an OMOP CDM v5.4 table")
 
     spec = load_ref().model_copy(update={"visit_key": None})
-    assert has(validate_spec(spec), "visit_occurrence", "visit_occurrence_id", "needs a visit_key")
+    assert has(validate_spec(spec, link_columns={}), "visit_occurrence", "visit_occurrence_id", "needs a visit_key")
 
 
 def test_duplicate_aliases_and_function_qualifiers():
     spec = set_field(load_ref(), "person", "birth_datetime", expression="public.to_timestamp(i.dob, 'DD/MM/YYYY')")
-    assert errors(validate_spec(spec)) == []  # a schema-qualified function call is not an alias
+    assert errors(validate_spec(spec, link_columns={})) == []  # a schema-qualified function call is not an alias
     spec = spec.model_copy(deep=True)
     spec.mapping_for("person").joins.append(JoinSpec(table="individuals", alias="i", on="TRUE"))
-    assert has(validate_spec(spec), "person", None, "alias 'i' is declared twice")
+    assert has(validate_spec(spec, link_columns={}), "person", None, "alias 'i' is declared twice")
     # system catalogs are refused by the SQL guard
     spec = set_field(load_ref(), "person", "birth_datetime", expression="pg_catalog.to_timestamp(i.dob, 'DD/MM/YYYY')")
-    assert has(validate_spec(spec), "person", "birth_datetime", "not allowed in ETL SQL: pg_catalog")
+    assert has(validate_spec(spec, link_columns={}), "person", "birth_datetime", "not allowed in ETL SQL: pg_catalog")
     # ... and public.<table> is not a silent read of another schema
     spec = set_field(load_ref(), "person", "gender_source_value", expression="public.secrets.x")
-    assert has(validate_spec(spec), "person", "gender_source_value", "alias 'public' is not declared")
+    assert has(validate_spec(spec, link_columns={}), "person", "gender_source_value", "alias 'public' is not declared")
 
 
 # --------------------------------------------------------------------------------------
@@ -195,7 +196,7 @@ def test_duplicate_aliases_and_function_qualifiers():
     ],
 )
 def test_person_and_visit_ids_come_from_the_id_maps(make, table, field, text):
-    assert has(validate_spec(make(load_ref())), table, field, text)
+    assert has(validate_spec(make(load_ref()), link_columns={}), table, field, text)
 
 
 def test_visit_links_without_a_visit_key():
@@ -203,12 +204,12 @@ def test_visit_links_without_a_visit_key():
     for tm in spec.table_mappings:
         tm.fields = [f for f in tm.fields if f.kind != "visit_id"]
     spec = set_field(spec, "visit_occurrence", "visit_occurrence_id", kind="expression", expression="substr(v.visit_id, 2)::int")
-    assert errors(validate_spec(spec)) == []  # without a visit map any expression will do ...
+    assert errors(validate_spec(spec, link_columns={})) == []  # without a visit map any expression will do ...
     spec = set_field(spec, "visit_occurrence", "visit_occurrence_id", kind="auto_id", expression=None)
-    assert has(validate_spec(spec), "visit_occurrence", "visit_occurrence_id", "auto_id is not allowed here")  # ... but not auto_id
+    assert has(validate_spec(spec, link_columns={}), "visit_occurrence", "visit_occurrence_id", "auto_id is not allowed here")  # ... but not auto_id
     # an event's visit link that bypasses the visit map is suspicious
     spec = set_field(load_ref(), "measurement", "visit_occurrence_id", kind="expression", expression="r.visit_id::int")
-    issues = validate_spec(spec)
+    issues = validate_spec(spec, link_columns={})
     assert errors(issues) == []
     assert any(i.severity == "warning" and i.target_field == "visit_occurrence_id" and "visit_id" in i.message for i in issues)
 
@@ -242,7 +243,7 @@ def test_visit_links_without_a_visit_key():
 )
 def test_unsafe_sql_is_rejected(make, table, field, text):
     spec = load_ref().model_copy(deep=True)
-    assert has(validate_spec(make(spec)), table, field, text)
+    assert has(validate_spec(make(spec), link_columns={}), table, field, text)
 
 
 def _replace(spec: ETLSpec, table: str, **update) -> ETLSpec:
@@ -255,11 +256,11 @@ def _replace(spec: ETLSpec, table: str, **update) -> ETLSpec:
 def test_placeholders_and_keys():
     spec = _replace(load_ref(), "death", source={"table": "{src}.deaths", "alias": "x"},
                     joins=[JoinSpec(table="{vocab}.concept", alias="vc", on="vc.concept_code = x.va_cause")])
-    assert errors(validate_spec(spec, demo_profile())) == []
+    assert errors(validate_spec(spec, demo_profile(), link_columns={})) == []
     spec = load_ref().model_copy(deep=True)
     spec.person_key.expression = "individual_id || current_setting('x')"
     spec.visit_key.table = "{cdm}.visit_occurrence"
-    issues = errors(validate_spec(spec, demo_profile()))
+    issues = errors(validate_spec(spec, demo_profile(), link_columns={}))
     assert any(i.message.startswith("person_key: unsafe SQL in the key expression") for i in issues)
     assert any(i.message.startswith("visit_key: table '{cdm}.visit_occurrence' may not be read") for i in issues)
     assert sql_safety_issues(spec.person_key) and sql_safety_issues(spec.visit_key)
@@ -274,14 +275,14 @@ def test_custom_sql_is_reviewed_and_guarded():
             "WHERE drug_exposure_end_date < drug_exposure_start_date;\n"
             "DELETE FROM {cdm}.drug_exposure WHERE drug_concept_id IS NULL;")),
     ]
-    issues = validate_spec(spec)
+    issues = validate_spec(spec, link_columns={})
     assert errors(issues) == []  # several statements and DML are what custom SQL is for
     assert any(i.severity == "warning" and "executed as written; review it" in i.message for i in issues)
     spec.custom_sql.append(CustomSQL(name="evil", target_table="death",
                                      sql="INSERT INTO {cdm}.death SELECT * FROM {src}.deaths; DROP TABLE {cdm}.person"))
     spec.custom_sql.append(CustomSQL(name="files", target_table="note", sql="SELECT pg_read_file('/etc/passwd')"))
-    assert has(validate_spec(spec), "death", None, "custom SQL 'evil': unsafe custom SQL")
-    assert has(validate_spec(spec), "note", None, "pg_read_file()")
+    assert has(validate_spec(spec, link_columns={}), "death", None, "custom SQL 'evil': unsafe custom SQL")
+    assert has(validate_spec(spec, link_columns={}), "note", None, "pg_read_file()")
     assert sql_safety_issues(spec.custom_sql[0]) == [] and "DROP" in sql_safety_issues(spec.custom_sql[1])[0]
     # statements that could leave the ETL role or the step's transaction
     for sql in ("RESET ROLE; DELETE FROM {cdm}.death", "SET ROLE NONE", "COMMIT; INSERT INTO {cdm}.death SELECT 1",
@@ -326,7 +327,7 @@ def test_sqlguard_denies_internal_counters():
         assert fragment_issues(sql) == [], sql
     spec = set_field(load_ref(), "visit_occurrence", "visit_end_date",
                      expression="COALESCE(v.discharge_date::date, {etl}.omop_derived_date('visit_end_date', v.visit_date::date))")
-    assert has(validate_spec(spec), "visit_occurrence", "visit_end_date", "may not call: omop_derived_date()")
+    assert has(validate_spec(spec, link_columns={}), "visit_occurrence", "visit_end_date", "may not call: omop_derived_date()")
     spec = load_ref().model_copy(deep=True)
     spec.custom_sql = [CustomSQL(name="x", target_table="death", sql="SELECT {etl}.omop_drop(ARRAY['a'], ARRAY[true])")]
     assert "omop_drop()" in sql_safety_issues(spec.custom_sql[0])[0]
@@ -348,7 +349,7 @@ def dated_profile(**formats: str) -> SourceProfile:
 
 def _issues(spec: ETLSpec, severity: str, table: str | None = None, field: str | None = None,
             profile: SourceProfile | None = None) -> list[str]:
-    return [i.message for i in validate_spec(spec, profile or dated_profile())
+    return [i.message for i in validate_spec(spec, profile or dated_profile(), link_columns={})
             if i.severity == severity and (table is None or i.target_table == table)
             and (field is None or i.target_field == field)]
 
@@ -374,7 +375,7 @@ def test_timestamps_with_offsets_need_the_site_time_zone():
                       rare: int = 0) -> list[SpecIssue]:
         profile = _with_column(dated_profile(), "clinic_visits", "visit_date", n_rare_offsets=rare,
                                tz_offsets=[ValueFreq(value=o, count=50) for o in offsets])
-        return [i for i in validate_spec(spec, profile, cfg=config) if "etl.timezone" in i.message]
+        return [i for i in validate_spec(spec, profile, cfg=config, link_columns={}) if "etl.timezone" in i.message]
 
     (issue,) = offset_errors(["+03:00", "Z"])
     assert issue.severity == "error" and issue.target_table == "visit_occurrence"
@@ -401,7 +402,7 @@ def test_timestamps_with_offsets_need_the_site_time_zone():
     assert offset_errors(["Z"], spec=unread) == []
     # nor is the per-mapping validation (the designer's and repair agent's loops) told: they cannot fix it
     profile = _with_column(dated_profile(), "clinic_visits", "visit_date", tz_offsets=[ValueFreq(value="Z", count=50)])
-    assert not [i for i in validate_table_mapping(ref.mapping_for("visit_occurrence"), ref, profile)
+    assert not [i for i in validate_table_mapping(ref.mapping_for("visit_occurrence"), ref, profile, link_columns={})
                 if "etl.timezone" in i.message]
 
 
@@ -430,7 +431,7 @@ def test_new_profiled_formats_in_the_validator():
 
 def test_conversion_issues():
     ref = load_ref()
-    assert errors(validate_spec(ref, dated_profile())) == []
+    assert errors(validate_spec(ref, dated_profile(), link_columns={})) == []
     # an ISO cast of a day-first column reads none of its values: an error naming the template
     spec = set_field(ref, "person", "birth_datetime", expression="i.dob::timestamp")
     (msg,) = _issues(spec, "error", "person", "birth_datetime")
@@ -545,25 +546,25 @@ def test_design_prompt_date_rules(tmp_path):
 def test_direct_identifiers_are_not_loaded():
     profile = demo_profile()
     spec = set_field(load_ref(), "person", "person_source_value", expression="i.first_name || ' ' || i.last_name")
-    issues = validate_spec(spec, profile)
+    issues = validate_spec(spec, profile, link_columns={})
     assert has(issues, "person", None, "loads direct identifier column(s) individuals.first_name, individuals.last_name")
     # a filter may not read one either: it decides which records the CDM gets
     spec = _replace(load_ref(), "death", joins=[JoinSpec(table="individuals", alias="q", on="q.individual_id = x.individual_id")],
                     where="q.phone IS NOT NULL")
-    assert has(validate_spec(spec, profile), "death", None, "selects its rows by direct identifier column(s) individuals.phone")
+    assert has(validate_spec(spec, profile, link_columns={}), "death", None, "selects its rows by direct identifier column(s) individuals.phone")
     # an id-map key may (its value goes to the id map, the CDM gets the integer id)
     spec = set_field(load_ref(), "death", "person_id", expression="x.individual_id || q.phone")
     spec = _replace(spec, "death", joins=[JoinSpec(table="individuals", alias="q", on="q.individual_id = x.individual_id")])
-    assert errors(validate_spec(spec, profile)) == []
+    assert errors(validate_spec(spec, profile, link_columns={})) == []
     # privacy.pii_columns applies without a profile too
     spec = set_field(load_ref(), "person", "gender_source_value", expression="i.village")
-    assert errors(validate_spec(spec)) == []
-    assert has(validate_spec(spec, None, privacy=PrivacyConfig(pii_columns=["individuals.village"])),
+    assert errors(validate_spec(spec, link_columns={})) == []
+    assert has(validate_spec(spec, None, privacy=PrivacyConfig(pii_columns=["individuals.village"]), link_columns={}),
                "person", None, "individuals.village")
     # ... and through a correlated subquery
     spec = set_field(load_ref(), "death", "cause_source_value",
                      expression="(SELECT MIN(q.phone) FROM {src}.individuals q WHERE q.individual_id = x.individual_id)")
-    assert has(validate_spec(spec, profile), "death", "cause_source_value", "direct identifier column 'individuals.phone'")
+    assert has(validate_spec(spec, profile, link_columns={}), "death", "cause_source_value", "direct identifier column 'individuals.phone'")
 
 
 @pytest.mark.parametrize("expression", [
@@ -598,9 +599,9 @@ def test_a_key_field_never_tests_a_value(expression):
     text, ||, COALESCE and casts to text, whatever it reads."""
     spec = set_field(load_ref(), "death", "person_id", expression=expression)
     spec = _replace(spec, "death", joins=[JoinSpec(table="individuals", alias="q", on="q.individual_id = x.individual_id")])
-    assert has(validate_spec(spec, demo_profile()), "death", "person_id", KEY_GRAMMAR), expression
+    assert has(validate_spec(spec, demo_profile(), link_columns={}), "death", "person_id", KEY_GRAMMAR), expression
     spec = set_field(load_ref(), "drug_exposure", "visit_occurrence_id", expression=expression.replace("x.", "p."))
-    assert has(validate_spec(spec), "drug_exposure", "visit_occurrence_id", KEY_GRAMMAR), expression
+    assert has(validate_spec(spec, link_columns={}), "drug_exposure", "visit_occurrence_id", KEY_GRAMMAR), expression
 
 
 @pytest.mark.parametrize("expression", [
@@ -617,16 +618,16 @@ def test_a_key_field_never_tests_a_value(expression):
 def test_a_key_field_may_be_built_from_columns_and_text(expression):
     spec = set_field(load_ref(), "death", "person_id", expression=expression)
     spec = _replace(spec, "death", joins=[JoinSpec(table="individuals", alias="q", on="q.individual_id = x.individual_id")])
-    assert not any(KEY_GRAMMAR in i.message for i in validate_spec(spec, demo_profile())), expression
+    assert not any(KEY_GRAMMAR in i.message for i in validate_spec(spec, demo_profile(), link_columns={})), expression
 
 
 def test_the_spec_keys_never_test_a_value():
     spec = load_ref().model_copy(deep=True)
     spec.person_key = KeySpec(table="individuals", expression="CASE WHEN phone LIKE '07%' THEN individual_id END")
-    assert any(KEY_GRAMMAR in i.message and i.message.startswith("person_key") for i in validate_spec(spec))
+    assert any(KEY_GRAMMAR in i.message and i.message.startswith("person_key") for i in validate_spec(spec, link_columns={}))
     spec = load_ref().model_copy(deep=True)
     spec.visit_key = KeySpec(table="clinic_visits", expression="NULLIF(visit_id, '')")
-    assert any(KEY_GRAMMAR in i.message and i.message.startswith("visit_key") for i in validate_spec(spec))
+    assert any(KEY_GRAMMAR in i.message and i.message.startswith("visit_key") for i in validate_spec(spec, link_columns={}))
 
 
 @pytest.mark.parametrize("expression, why", [
@@ -655,7 +656,7 @@ def test_the_spec_keys_never_test_a_value():
 def test_a_key_names_columns_never_a_row_or_a_constant(expression, why):
     spec = set_field(load_ref(), "death", "person_id", expression=expression)
     spec = _replace(spec, "death", joins=[JoinSpec(table="individuals", alias="q", on="q.individual_id = x.individual_id")])
-    assert has(validate_spec(spec, demo_profile()), "death", "person_id", KEY_GRAMMAR), (why, expression)
+    assert has(validate_spec(spec, demo_profile(), link_columns={}), "death", "person_id", KEY_GRAMMAR), (why, expression)
 
 
 @pytest.mark.parametrize("key, table, expression", [
@@ -669,25 +670,25 @@ def test_the_spec_keys_read_a_source_table_only(key, table, expression):
     spec = load_ref().model_copy(deep=True)
     setattr(spec, key, KeySpec(table=table, expression=expression))
     assert any(i.message.startswith(key) and "is not a source table" in i.message
-               for i in validate_spec(spec, demo_profile())), (key, table, expression)
+               for i in validate_spec(spec, demo_profile(), link_columns={})), (key, table, expression)
 
 
 def test_a_key_name_that_is_not_a_column_is_refused():
     """``x.row_to_json`` is PostgreSQL's attribute notation for ``row_to_json(x)``: the whole row."""
     spec = set_field(load_ref(), "death", "person_id", expression="x.row_to_json")
-    assert has(validate_spec(spec, demo_profile()), "death", "person_id", "does not exist")
+    assert has(validate_spec(spec, demo_profile(), link_columns={}), "death", "person_id", "does not exist")
     for expression in ("individuals.row_to_json", "row_to_json", "individuals", "x.individual_id"):
         spec = load_ref().model_copy(deep=True)
         spec.person_key = KeySpec(table="individuals", expression=expression)
         assert any(i.message.startswith("person_key") and i.severity == "error"
-                   for i in validate_spec(spec, demo_profile())), expression
+                   for i in validate_spec(spec, demo_profile(), link_columns={})), expression
     # the visit id map reads the key table under an alias, so a column of it is written bare
     for key, attr in [(KeySpec(table="individuals", expression="individuals.individual_id"), "person_key"),
                       (KeySpec(table="clinic_visits", expression="clinic_visits.visit_id"), "visit_key")]:
         spec = load_ref().model_copy(deep=True)
         setattr(spec, attr, key)
         assert any(i.message.startswith(attr) and KEY_GRAMMAR in i.message
-                   for i in validate_spec(spec, demo_profile())), attr
+                   for i in validate_spec(spec, demo_profile(), link_columns={})), attr
 
 
 @pytest.mark.parametrize("expression", ['x."row_to_json"', '"x".row_to_json', "x . row_to_json", 'x."to_jsonb"'])
@@ -695,7 +696,7 @@ def test_a_key_column_written_any_way_must_be_a_column_of_its_table(expression):
     """However the name is written (quoted, spaced), a key field reads a column of its alias's
     table, never a function over the whole row in attribute notation."""
     spec = set_field(load_ref(), "death", "person_id", expression=expression)
-    assert has(validate_spec(spec, demo_profile()), "death", "person_id", "is not a column of"), expression
+    assert has(validate_spec(spec, demo_profile(), link_columns={}), "death", "person_id", "is not a column of"), expression
 
 
 @pytest.mark.parametrize("name", ["demo_etl_spec.yaml", "hdss_etl_spec.yaml"])
@@ -704,7 +705,7 @@ def test_every_shipped_key_is_built_from_columns_and_text(name):
     keys = [spec.person_key.expression] + ([spec.visit_key.expression] if spec.visit_key else [])
     keys += [f.expression for tm in spec.table_mappings for f in tm.fields if f.kind in ("person_id", "visit_id")]
     assert len(keys) >= 13
-    assert not any(KEY_GRAMMAR in i.message for i in validate_spec(spec))
+    assert not any(KEY_GRAMMAR in i.message for i in validate_spec(spec, link_columns={}))
 
 
 @pytest.mark.postgres
@@ -729,7 +730,7 @@ def test_rows_are_not_selected_by_direct_identifiers(update):
     """A filter or the dedup order decides which source records reach the CDM: one that reads a
     direct identifier tests its values, and the counts and checks of the build tell the result."""
     spec = _replace(load_ref(), "person", **update)
-    assert has(validate_spec(spec, demo_profile()), "person", None, "selects its rows by direct identifier column(s)"), update
+    assert has(validate_spec(spec, demo_profile(), link_columns={}), "person", None, "selects its rows by direct identifier column(s)"), update
 
 
 # record numbers flagged as identifiers in two different tables, as a clinic's patient number is
@@ -761,7 +762,7 @@ def test_a_join_condition_may_read_a_direct_identifier_only_to_link_on_it(on, re
     joins = [JoinSpec(table="individuals", alias="q2", on="q2.individual_id = x.individual_id"),
              JoinSpec(table="individuals", alias="q", on=on)]
     spec = _replace(load_ref(), "death", joins=joins)
-    issues = validate_spec(spec, demo_profile(), privacy=_LINKED)
+    issues = validate_spec(spec, demo_profile(), privacy=_LINKED, link_columns=link_columns(demo_profile(), _LINKED))
     assert has(issues, "death", None, "selects its rows by direct identifier column(s)") is refused, (on, issues)
 
 
@@ -777,8 +778,8 @@ def test_a_join_condition_may_read_a_direct_identifier_only_to_link_on_it(on, re
 def test_no_link_is_read_where_the_text_could_mislead(joins):
     spec = _replace(load_ref(), "death", joins=joins)
     privacy = PrivacyConfig(pii_columns=[*_LINKED.pii_columns, "individuals.phone"])
-    assert has(validate_spec(spec, demo_profile(), privacy=privacy), "death", None,
-               "selects its rows by direct identifier column(s)")
+    assert has(validate_spec(spec, demo_profile(), privacy=privacy, link_columns=link_columns(demo_profile(), privacy)),
+               "death", None, "selects its rows by direct identifier column(s)")
 
 
 def test_aliases_that_differ_only_in_case_link_nothing():
@@ -801,7 +802,7 @@ def test_only_staged_source_tables_are_linked():
     for table, on in [("{vocab}.concept", "c.concept_name = x.individual_id AND c.concept_id = 8507"),
                       ("{etl}.person_map", "c.source_value = x.individual_id")]:
         spec = _replace(load_ref(), "death", joins=[JoinSpec(table=table, alias="c", on=on)])
-        issues = validate_spec(spec, demo_profile(), privacy=privacy)
+        issues = validate_spec(spec, demo_profile(), privacy=privacy, link_columns=link_columns(demo_profile(), privacy))
         assert has(issues, "death", None, "selects its rows by direct identifier column(s)"), (table, issues)
 
 
@@ -812,26 +813,26 @@ def test_correlated_subquery_aliases():
         "WHERE r.individual_id = x.individual_id))"
     )
     spec = set_field(load_ref(), "death", "death_date", expression=last_residence)
-    assert errors(validate_spec(spec)) == [] and errors(validate_spec(spec, profile)) == []
+    assert errors(validate_spec(spec, link_columns={})) == [] and errors(validate_spec(spec, profile, link_columns={})) == []
     joined = (
         "(SELECT MIN(v.visit_date::date) FROM {src}.clinic_visits AS v JOIN {src}.diagnoses dd "
         "ON dd.visit_id = v.visit_id WHERE v.individual_id = x.individual_id AND dd.icd10 = 'B54')"
     )
     spec = set_field(load_ref(), "death", "death_datetime", kind="expression", expression=joined)
-    assert errors(validate_spec(spec, profile)) == []
+    assert errors(validate_spec(spec, profile, link_columns={})) == []
     # columns of subquery aliases are still checked
     spec = set_field(load_ref(), "death", "death_date", expression=last_residence.replace("r.end_date", "r.end_dt"))
-    assert has(validate_spec(spec, profile), "death", "death_date",
+    assert has(validate_spec(spec, profile, link_columns={}), "death", "death_date",
                "column 'r.end_dt' does not exist in source table 'residency_episodes'")
     # a bare source table inside an expression would be looked up in the search_path, not {src}
     spec = set_field(load_ref(), "death", "death_date", expression=last_residence.replace("{src}.", ""))
-    assert has(validate_spec(spec, profile), "death", "death_date", "write the source table as {src}.residency_episodes")
+    assert has(validate_spec(spec, profile, link_columns={}), "death", "death_date", "write the source table as {src}.residency_episodes")
     # an alias used outside any declaration is still reported; EXTRACT(... FROM <column>) declares nothing
     spec = set_field(load_ref(), "person", "year_of_birth",
                      expression="EXTRACT(YEAR FROM to_date(i.dob, 'DD/MM/YYYY'))::int + 0 * EXTRACT(YEAR FROM z.dob::date)")
-    assert has(validate_spec(spec, profile), "person", "year_of_birth", "alias 'z' is not declared")
+    assert has(validate_spec(spec, profile, link_columns={}), "person", "year_of_birth", "alias 'z' is not declared")
     spec = set_field(load_ref(), "person", "year_of_birth", expression="EXTRACT(YEAR FROM i.dob::date AT TIME ZONE 'UTC')::int")
-    assert errors(validate_spec(spec, profile)) == []
+    assert errors(validate_spec(spec, profile, link_columns={})) == []
 
 
 # --------------------------------------------------------------------------------------
@@ -845,8 +846,8 @@ def test_reference_spec_is_valid_against_db(staged):
     profile = profile_from_db(conn, schemas)
     # neither deliberate bug is detectable before running: the dot bug is semantic and the
     # visit_end_date NULLs only exist in the data
-    assert errors(validate_spec(load_ref(), profile, conn, schemas)) == []
-    assert errors(validate_spec(load_ref(), None, conn, schemas)) == []  # columns from the staging schema
+    assert errors(validate_spec(load_ref(), profile, conn, schemas, link_columns={})) == []
+    assert errors(validate_spec(load_ref(), None, conn, schemas, link_columns={})) == []  # columns from the staging schema
 
 
 
@@ -884,10 +885,10 @@ def test_source_reads_find_every_spelling(staged, expression, read):
 def test_identifier_reads_are_found_by_the_database(staged, expression, read):
     conn, schemas, _ = staged
     spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
-    issues = validate_spec(spec, demo_profile(), conn, schemas)
+    issues = validate_spec(spec, demo_profile(), conn, schemas, link_columns={})
     assert has(issues, "person", None, f"loads direct identifier column(s) {', '.join(read)} into the CDM"), issues
     tm = spec.mapping_for("person")
-    assert has(validate_table_mapping(tm, spec, demo_profile(), conn, schemas), "person", None, read[0]), read
+    assert has(validate_table_mapping(tm, spec, demo_profile(), conn, schemas, link_columns={}), "person", None, read[0]), read
 
 
 
@@ -907,10 +908,10 @@ def test_rows_selected_by_identifiers_are_found_by_the_database(staged, update):
     conn, schemas, _ = staged
     spec = _replace(load_ref(), "person", **update)
     message = "selects its rows by direct identifier column(s)"
-    issues = validate_spec(spec, demo_profile(), conn, schemas)
+    issues = validate_spec(spec, demo_profile(), conn, schemas, link_columns={})
     assert has(issues, "person", None, message), issues
     tm = spec.mapping_for("person")
-    assert has(validate_table_mapping(tm, spec, demo_profile(), conn, schemas), "person", None, message)
+    assert has(validate_table_mapping(tm, spec, demo_profile(), conn, schemas, link_columns={}), "person", None, message)
 
 
 @pytest.mark.postgres
@@ -919,14 +920,17 @@ def test_a_link_on_identifiers_and_a_key_that_reads_one_pass_the_database(staged
     spec = set_field(load_ref(), "death", "person_id", expression="x.individual_id || q.phone")
     spec = _replace(spec, "death", joins=[JoinSpec(table="individuals", alias="q", on="q.individual_id = x.individual_id")])
     # (person loads individual_id as person_source_value, which _LINKED flags: only death is judged here)
-    assert [i for i in errors(validate_spec(spec, demo_profile(), conn, schemas, privacy=_LINKED))
+    links = link_columns(demo_profile(), _LINKED)
+    assert [i for i in errors(validate_spec(spec, demo_profile(), conn, schemas, privacy=_LINKED, link_columns=links))
             if i.target_table == "death"] == []
     tm = spec.mapping_for("death")
-    assert errors(validate_table_mapping(tm, spec, demo_profile(), conn, schemas, privacy=_LINKED)) == []
+    assert errors(validate_table_mapping(tm, spec, demo_profile(), conn, schemas, privacy=_LINKED,
+                                         link_columns=links)) == []
     # every join condition goes to the database, a quoted name alone included
     spec = _replace(spec, "death", joins=[JoinSpec(table="individuals", alias="q",
                                                    on='q.individual_id = x.individual_id AND "phone" > \'07\'')])
-    assert has(validate_spec(spec, demo_profile(), conn, schemas, privacy=_LINKED), "death", None, "selects its rows")
+    assert has(validate_spec(spec, demo_profile(), conn, schemas, privacy=_LINKED, link_columns=links), "death", None,
+               "selects its rows")
 
 
 @pytest.mark.postgres
@@ -941,10 +945,10 @@ def test_a_mapping_refused_for_identifiers_is_not_planned(staged, monkeypatch):
     monkeypatch.setattr(validate, "_explain_all", lambda spec, tables, *a, **k: (
         planned.extend(tm.target_table for tm in tables), explain(spec, tables, *a, **k))[1])
     spec = _replace(load_ref(), "person", where='i."phone" IS NOT NULL')
-    assert has(validate_spec(spec, demo_profile(), conn, schemas), "person", None, "selects its rows")
+    assert has(validate_spec(spec, demo_profile(), conn, schemas, link_columns={}), "person", None, "selects its rows")
     assert "person" not in planned and "death" in planned, planned
     planned.clear()
-    validate_table_mapping(spec.mapping_for("person"), spec, demo_profile(), conn, schemas)
+    validate_table_mapping(spec.mapping_for("person"), spec, demo_profile(), conn, schemas, link_columns={})
     assert planned == [], planned
 
 
@@ -959,7 +963,7 @@ def test_copies_of_source_keys_are_identifier_reads(staged, expression):
     not read those copies."""
     conn, schemas, _ = staged
     spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
-    issues = validate_spec(spec, demo_profile(), conn, schemas)
+    issues = validate_spec(spec, demo_profile(), conn, schemas, link_columns={})
     assert has(issues, "person", None, "loads direct identifier column(s)"), issues
     assert has(issues, "person", None, "_map"), issues
 
@@ -987,13 +991,13 @@ def test_reads_the_check_cannot_follow_are_refused(staged):
                            f"{function}(i.individual_id)",
                            "(SELECT MIN(c.tel) FROM {src}.contacts c)"]:  # a view renames what it reads
             spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
-            issues = validate_spec(spec, demo_profile(), conn, schemas)
+            issues = validate_spec(spec, demo_profile(), conn, schemas, link_columns={})
             assert has(issues, "person", None, "whose reads the check cannot follow"), (expression, issues)
         # the build's own helper functions, and the vocabulary, may be used
         for expression in ["{etl}.try_date(i.dob)::text",
                            "(SELECT MIN(c.concept_name) FROM {vocab}.concept c WHERE c.concept_id = 8507)"]:
             spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
-            assert errors(validate_spec(spec, demo_profile(), conn, schemas)) == [], expression
+            assert errors(validate_spec(spec, demo_profile(), conn, schemas, link_columns={})) == [], expression
     finally:
         execute(conn, f'DROP SCHEMA "{other}" CASCADE; DROP TABLE public.{table}; DROP FUNCTION public.{function}(text);'
                       f"DROP VIEW {schemas.src}.contacts")
@@ -1041,11 +1045,11 @@ def test_only_the_builds_helpers_and_pg_trgm_may_be_called(staged):
                            f"(SELECT MIN(v) FROM {ext}.crosstab('SELECT individual_id, ''k'', phone FROM "
                            f"{schemas.src}.individuals') AS ct(k text, v text))"]:
             spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
-            issues = validate_spec(spec, demo_profile(), conn, schemas)
+            issues = validate_spec(spec, demo_profile(), conn, schemas, link_columns={})
             assert has(issues, "person", None, "whose reads the check cannot follow"), (expression, issues)
         for expression in ["{etl}.try_date(i.dob)::text", "similarity(i.individual_id, 'x')::text"]:
             spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
-            assert errors(validate_spec(spec, demo_profile(), conn, schemas)) == [], expression
+            assert errors(validate_spec(spec, demo_profile(), conn, schemas, link_columns={})) == [], expression
     finally:
         execute(conn, f"DROP FUNCTION pg_catalog.{catalog}(text);"
                       f"DROP FUNCTION {schemas.src}.lookup(text); DROP FUNCTION {schemas.etl}.lookup(text);"
@@ -1064,7 +1068,7 @@ def test_reads_of_a_staging_table_the_profile_does_not_describe_are_refused(stag
     try:
         for expression in ["(SELECT MIN(x.phone) FROM {src}.extra x)", "(SELECT MIN(individual_id) FROM {src}.extra)"]:
             spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
-            issues = validate_spec(spec, demo_profile(), conn, schemas)
+            issues = validate_spec(spec, demo_profile(), conn, schemas, link_columns={})
             assert has(issues, "person", None, "could not check which source columns"), (expression, issues)
             assert has(issues, "person", None, "`omop-agent profile`"), issues
     finally:
@@ -1087,10 +1091,10 @@ def test_the_identifier_check_runs_when_no_column_is_flagged(staged):
     try:
         spec = set_field(load_ref(), "person", "person_source_value", kind="expression",
                          expression="{src}.lookup(i.individual_id)")
-        assert has(validate_spec(spec, profile, conn, schemas), "person", None, "whose reads the check cannot follow")
+        assert has(validate_spec(spec, profile, conn, schemas, link_columns={}), "person", None, "whose reads the check cannot follow")
         spec = set_field(load_ref(), "person", "person_source_value", kind="expression",
                          expression="(SELECT MIN(m.source_value) FROM {etl}.person_map m)")
-        assert has(validate_spec(spec, profile, conn, schemas), "person", None, "person_map.source_value")
+        assert has(validate_spec(spec, profile, conn, schemas, link_columns={}), "person", None, "person_map.source_value")
     finally:
         execute(conn, f"DROP FUNCTION {schemas.src}.lookup(text)")
         conn.commit()
@@ -1114,7 +1118,7 @@ def test_the_identifier_check_uses_the_current_helpers(staged):
     try:
         spec = set_field(load_ref(), "person", "person_source_value", kind="expression",
                          expression="{etl}.try_date(i.dob)::text")
-        assert errors(validate_spec(spec, demo_profile(), conn, schemas)) == []
+        assert errors(validate_spec(spec, demo_profile(), conn, schemas, link_columns={})) == []
     finally:
         execute(conn, f"DROP FUNCTION IF EXISTS {etl}.try_date(text, text)")
         install_etl_functions(conn, schemas)
@@ -1155,7 +1159,7 @@ def test_identifier_check_reads_sql_as_the_build_does(staged):
     execute(conn, "SET standard_conforming_strings = off")
     conn.commit()
     try:
-        issues = validate_spec(spec, demo_profile(), conn, schemas)
+        issues = validate_spec(spec, demo_profile(), conn, schemas, link_columns={})
     finally:
         execute(conn, "SET standard_conforming_strings = on")
         conn.commit()
@@ -1172,7 +1176,7 @@ def test_identifier_check_reads_sql_as_the_build_does(staged):
 def test_reads_of_other_columns_pass_the_database_check(staged, expression):
     conn, schemas, _ = staged
     spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression=expression)
-    assert errors(validate_spec(spec, demo_profile(), conn, schemas)) == []
+    assert errors(validate_spec(spec, demo_profile(), conn, schemas, link_columns={})) == []
 
 
 @pytest.mark.postgres
@@ -1181,11 +1185,11 @@ def test_a_key_may_read_an_identifier_but_a_filter_may_not(staged):
     or a join condition that tests one decides which records load, so it may not."""
     conn, schemas, _ = staged
     spec = set_field(load_ref(), "person", "person_id", expression="COALESCE(i.individual_id, i.phone)")
-    assert errors(validate_spec(spec, demo_profile(), conn, schemas)) == []
+    assert errors(validate_spec(spec, demo_profile(), conn, schemas, link_columns={})) == []
     spec = _replace(spec, "death", joins=[JoinSpec(table="individuals", alias="q", on="q.phone IS NOT NULL "
                                                    "AND q.individual_id = x.individual_id")],
                     where="q.first_name IS NOT NULL")
-    assert has(validate_spec(spec, demo_profile(), conn, schemas), "death", None,
+    assert has(validate_spec(spec, demo_profile(), conn, schemas, link_columns={}), "death", None,
                "selects its rows by direct identifier column(s) individuals.first_name, individuals.phone")
 
 
@@ -1199,11 +1203,11 @@ def test_identifier_check_fails_closed(staged, monkeypatch):
 
     conn, schemas, _ = staged
     monkeypatch.setattr(pii_reads, "_WHOLE_ROW", re.compile(r"(?!x)x"))
-    issues = validate_spec(load_ref(), demo_profile(), conn, schemas)
+    issues = validate_spec(load_ref(), demo_profile(), conn, schemas, link_columns={})
     assert has(issues, "person", None, "could not check which source columns"), issues
     # with no column flagged the check still runs (the id maps' key copies are identifiers), so it
     # still refuses when it cannot run
-    issues = validate_spec(load_ref(), profile_from_db(conn, schemas), conn, schemas)
+    issues = validate_spec(load_ref(), profile_from_db(conn, schemas), conn, schemas, link_columns={})
     assert has(issues, "person", None, "could not check which source columns"), issues
 
 @pytest.mark.postgres
@@ -1228,7 +1232,7 @@ def test_identifier_check_fails_closed(staged, monkeypatch):
 def test_db_errors(staged, use_profile, make, table, field, text):
     conn, schemas, cfg = staged
     profile = profile_from_db(conn, schemas) if use_profile else None
-    issues = validate_spec(make(load_ref()), profile, conn, schemas)
+    issues = validate_spec(make(load_ref()), profile, conn, schemas, link_columns={})
     assert has(issues, table, field, text), issues
 
 
@@ -1237,7 +1241,7 @@ def test_explain_and_source_table_errors(staged):
     conn, schemas, cfg = staged
     profile = profile_from_db(conn, schemas)
     spec = set_field(load_ref(), "person", "year_of_birth", expression="no_such_function(i.dob)")
-    issues = validate_spec(spec, profile, conn, schemas)
+    issues = validate_spec(spec, profile, conn, schemas, link_columns={})
     # read by the database before anything is planned: what does not compile is never EXPLAINed
     assert any(i.target_table == "person" and "cannot read its SQL" in i.message and "no_such_function" in i.message
                for i in issues)
@@ -1247,16 +1251,16 @@ def test_explain_and_source_table_errors(staged):
     spec = load_ref().model_copy(deep=True)
     spec.mapping_for("death").source.table = "mortality"
     spec.person_key.table = "people"
-    issues = validate_spec(spec, profile, conn, schemas)
+    issues = validate_spec(spec, profile, conn, schemas, link_columns={})
     assert has(issues, "death", None, "source table 'mortality' does not exist")
     assert any(i.severity == "error" and "person_key table 'people'" in i.message for i in issues)
 
     spec = load_ref().model_copy(deep=True)
     spec.person_key.expression = "no_such_column"
-    issues = validate_spec(spec, None, conn, schemas)
+    issues = validate_spec(spec, None, conn, schemas, link_columns={})
     assert any("person_key column 'no_such_column'" in i.message for i in errors(issues))
 
-    tm_issues = validate_table_mapping(load_ref().mapping_for("measurement"), load_ref(), profile, conn, schemas)
+    tm_issues = validate_table_mapping(load_ref().mapping_for("measurement"), load_ref(), profile, conn, schemas, link_columns={})
     assert errors(tm_issues) == []
     assert conn.execute("SELECT 1").fetchone()
 
@@ -1269,11 +1273,11 @@ def test_explain_runs_under_the_build_session_settings(staged):
     server_style = scalar(conn, "SELECT current_setting('DateStyle')")
     assert scalar(conn, "SELECT '03/04/2020'::date IS NOT NULL") is True  # the server's DateStyle reads it
     spec = set_field(load_ref(), "death", "death_date", kind="expression", expression="'03/04/2020'::date")
-    issues = validate_table_mapping(spec.mapping_for("death"), spec, None, conn, schemas, cfg=cfg)
+    issues = validate_table_mapping(spec.mapping_for("death"), spec, None, conn, schemas, cfg=cfg, link_columns={})
     assert any("cannot read its SQL" in i.message and "out of range" in i.message for i in errors(issues)), issues
-    assert has(validate_spec(spec, None, conn, schemas, cfg=cfg), "death", None, "cannot read its SQL")
+    assert has(validate_spec(spec, None, conn, schemas, cfg=cfg, link_columns={}), "death", None, "cannot read its SQL")
     spec = set_field(load_ref(), "death", "death_date", kind="expression", expression="'2020/03/04'::date")
-    assert errors(validate_table_mapping(spec.mapping_for("death"), spec, None, conn, schemas, cfg=cfg)) == []
+    assert errors(validate_table_mapping(spec.mapping_for("death"), spec, None, conn, schemas, cfg=cfg, link_columns={})) == []
     assert scalar(conn, "SELECT current_setting('DateStyle')") == server_style  # rolled back
 
 
@@ -1283,13 +1287,13 @@ def test_correlated_subquery_against_db(staged):
     spec = set_field(load_ref(), "death", "death_date", expression=(
         "COALESCE(x.dod::date, (SELECT MAX(r.end_date::date) FROM {src}.residency_episodes r "
         "WHERE r.individual_id = x.individual_id))"))
-    assert errors(validate_spec(spec, None, conn, schemas)) == []
+    assert errors(validate_spec(spec, None, conn, schemas, link_columns={})) == []
     spec = set_field(spec, "death", "death_datetime", kind="expression",
                      expression="(SELECT MAX(r.end_date::timestamp) FROM residency_episodes r)")
-    issues = validate_spec(spec, None, conn, schemas)  # a bare name inside an expression is not the staged table
+    issues = validate_spec(spec, None, conn, schemas, link_columns={})  # a bare name inside an expression is not the staged table
     assert has(issues, "death", "death_datetime", "write the source table as {src}.residency_episodes")
     spec = set_field(spec, "death", "death_datetime", expression="(SELECT MAX(r.x::timestamp) FROM elsewhere r)")
-    issues = validate_spec(spec, None, conn, schemas)  # unknown to the catalog: the database reports it
+    issues = validate_spec(spec, None, conn, schemas, link_columns={})  # unknown to the catalog: the database reports it
     assert any(i.target_table == "death" and "cannot read its SQL" in i.message and "elsewhere" in i.message
                for i in errors(issues))
 
@@ -1356,7 +1360,7 @@ def test_design_reproduces_reference_spec(staged, tmp_path):
     ws = Workspace(tmp_path / "work")
     llm = ReplayLLM(replay, ws)
 
-    spec = design_etl(profile_from_db(conn, schemas), None, cfg, llm, conn, schemas, ws)
+    spec = design_etl(profile_from_db(conn, schemas), None, cfg, llm, conn, schemas, ws, link_columns={})
     assert spec.model_dump() == ref.model_dump()
 
     text = ws.spec_yaml.read_text()
@@ -1400,7 +1404,7 @@ def test_design_drafts_in_load_order(staged, tmp_path):
     record_reference(replay, reordered)
     ws = Workspace(tmp_path / "work")
 
-    spec = design_etl(profile_from_db(conn, schemas), None, cfg, ReplayLLM(replay, ws), conn, schemas, ws)
+    spec = design_etl(profile_from_db(conn, schemas), None, cfg, ReplayLLM(replay, ws), conn, schemas, ws, link_columns={})
     assert spec.model_dump() == reordered.model_dump()
     calls = [json.loads(c.read_text()) for c in sorted((ws.root / "llm_calls").glob("*.json"))]
     assert [c["key"] for c in calls] == [
@@ -1422,7 +1426,7 @@ def test_design_prompts_carry_the_notes(staged, tmp_path):
     ws = Workspace(tmp_path / "work")
     notes = ["individuals.sex code 9 means unknown.", "12 lab results belong to people missing from the registry."]
     annotations = SourceAnnotations(tables=[], columns=[], notes=notes)
-    design_etl(profile_from_db(conn, schemas), annotations, cfg, ReplayLLM(replay, ws), conn, schemas, ws)
+    design_etl(profile_from_db(conn, schemas), annotations, cfg, ReplayLLM(replay, ws), conn, schemas, ws, link_columns={})
     calls = [json.loads(c.read_text()) for c in (ws.root / "llm_calls").glob("*.json")]
     assert len(calls) == 1 + len(ref.table_mappings)
     for call in calls:  # the plan and every table see the notes
@@ -1444,7 +1448,7 @@ def test_design_revises_invalid_mapping(staged, tmp_path):
                    {"kind": "structured", "output": ref.mapping_for("person").model_dump(mode="json")})
     ws = Workspace(tmp_path / "work")
 
-    spec = design_etl(profile_from_db(conn, schemas), None, cfg, ReplayLLM(replay, ws), conn, schemas, ws)
+    spec = design_etl(profile_from_db(conn, schemas), None, cfg, ReplayLLM(replay, ws), conn, schemas, ws, link_columns={})
     assert spec.model_dump() == ref.model_dump()
     rev = [e for e in ws.read_audit() if e["event"] == "design_revision"]
     assert [e["key"] for e in rev] == ["table:person:revision1"]
@@ -1465,7 +1469,7 @@ def test_design_keeps_remaining_issues(staged, tmp_path):
                    {"kind": "structured", "output": broken.mapping_for("death").model_dump(mode="json")})
     ws = Workspace(tmp_path / "work")
 
-    spec = design_etl(profile_from_db(conn, schemas), None, cfg, ReplayLLM(replay, ws), conn, schemas, ws)
+    spec = design_etl(profile_from_db(conn, schemas), None, cfg, ReplayLLM(replay, ws), conn, schemas, ws, link_columns={})
     assert spec.mapping_for("death").model_dump() == broken.mapping_for("death").model_dump()
     issues = json.loads((ws.root / "design_issues.json").read_text())
     assert any(i["severity"] == "error" and i["target_field"] == "death_date" for i in issues)
@@ -1506,19 +1510,19 @@ def test_a_design_that_failed_part_way_resumes(staged, tmp_path):
 
     first = _FlakyModel(replay, ws, fail_on={"table:measurement"})
     with pytest.raises(LLMError, match="Server disconnected"):
-        design_etl(profile, None, cfg, first, conn, schemas, ws)
+        design_etl(profile, None, cfg, first, conn, schemas, ws, link_columns={})
     assert first.asked == order[:6] and not ws.spec_yaml.exists()
     assert len(list((ws.llm_answers_dir / "design").glob("*.json"))) == 5
 
     again = _FlakyModel(replay, ws)
-    spec = design_etl(profile, None, cfg, again, conn, schemas, ws)
+    spec = design_etl(profile, None, cfg, again, conn, schemas, ws, link_columns={})
     assert again.asked == order[5:]  # nothing asked again for the plan and the four tables already drafted
     assert spec.model_dump() == ref.model_dump()
     assert [e["key"] for e in ws.read_audit() if e["event"] == "llm_answer_reused"] == order[:5]
     # a finished design leaves nothing behind, so the next one is a new draft
     assert list((ws.llm_answers_dir / "design").glob("*.json")) == []
     third = _FlakyModel(replay, ws)
-    design_etl(profile, None, cfg, third, conn, schemas, ws)
+    design_etl(profile, None, cfg, third, conn, schemas, ws, link_columns={})
     assert third.asked == order
 
 
@@ -1530,10 +1534,10 @@ def test_a_design_asked_to_start_over_does_not_resume(staged, tmp_path):
     ws = Workspace(tmp_path / "work")
     profile = profile_from_db(conn, schemas)
     with pytest.raises(LLMError):
-        design_etl(profile, None, cfg, _FlakyModel(replay, ws, fail_on={"table:death"}), conn, schemas, ws)
+        design_etl(profile, None, cfg, _FlakyModel(replay, ws, fail_on={"table:death"}), conn, schemas, ws, link_columns={})
     assert list((ws.llm_answers_dir / "design").glob("*.json"))
     again = _FlakyModel(replay, ws)
-    design_etl(profile, None, cfg, again, conn, schemas, ws, resume=False)
+    design_etl(profile, None, cfg, again, conn, schemas, ws, resume=False, link_columns={})
     assert again.asked[0] == "plan" and len(again.asked) == 8
     assert [e for e in ws.read_audit() if e["event"] == "llm_answer_reused"] == []
 
@@ -1547,10 +1551,10 @@ def test_a_changed_prompt_is_not_answered_from_the_journal(staged, tmp_path):
     ws = Workspace(tmp_path / "work")
     profile = profile_from_db(conn, schemas)
     with pytest.raises(LLMError):
-        design_etl(profile, None, cfg, _FlakyModel(replay, ws, fail_on={"table:death"}), conn, schemas, ws)
+        design_etl(profile, None, cfg, _FlakyModel(replay, ws, fail_on={"table:death"}), conn, schemas, ws, link_columns={})
     annotations = SourceAnnotations(tables=[], columns=[], notes=["individuals.sex code 9 means unknown."])
     again = _FlakyModel(replay, ws)
-    design_etl(profile, annotations, cfg, again, conn, schemas, ws)
+    design_etl(profile, annotations, cfg, again, conn, schemas, ws, link_columns={})
     assert len(again.asked) == 8
 
 
@@ -1579,10 +1583,10 @@ def test_a_server_that_goes_away_during_a_revision_stops_the_design(staged, tmp_
             return super().structured(stage=stage, key=key, system=system, prompt=prompt, output=output)
 
     with pytest.raises(LLMUnavailable, match="cannot reach"):
-        design_etl(profile, None, cfg, Down(replay, ws, fail_on={"down"}), conn, schemas, ws)
+        design_etl(profile, None, cfg, Down(replay, ws, fail_on={"down"}), conn, schemas, ws, link_columns={})
     assert not ws.spec_yaml.exists()
     again = Down(replay, ws)
-    spec = design_etl(profile, None, cfg, again, conn, schemas, ws)
+    spec = design_etl(profile, None, cfg, again, conn, schemas, ws, link_columns={})
     assert again.asked == ["table:person:revision1"]  # the drafts were kept; only the revision is asked
     assert spec.model_dump() == ref.model_dump()
 
@@ -1598,7 +1602,7 @@ def test_a_new_draft_whose_old_answers_cannot_be_removed_does_not_start(tmp_path
     monkeypatch.setattr(AnswerJournal, "clear", lambda self: False)
     with pytest.raises(RuntimeError, match="cannot be removed"):
         design_etl(profile, None, cfg, NullLLM(), None, Schemas("cdm", "cdm", "src", "etl", "results"),
-                   Workspace(tmp_path / "w"), resume=False)
+                   Workspace(tmp_path / "w"), resume=False, link_columns={})
 
 
 @pytest.mark.postgres
@@ -1612,7 +1616,7 @@ def test_a_saved_design_whose_answers_cannot_be_removed_says_so(staged, tmp_path
     ws = Workspace(tmp_path / "work")
     monkeypatch.setattr(AnswerJournal, "clear", lambda self: False)
     with pytest.raises(RuntimeError, match="cannot be removed"):
-        design_etl(profile_from_db(conn, schemas), None, cfg, _FlakyModel(replay, ws), conn, schemas, ws)
+        design_etl(profile_from_db(conn, schemas), None, cfg, _FlakyModel(replay, ws), conn, schemas, ws, link_columns={})
     assert ws.spec_yaml.exists()
 
 
@@ -1622,7 +1626,7 @@ def test_design_needs_an_llm(tmp_path):
         {"name": "t", "source": {"type": "csv", "path": str(tmp_path)}, "target": {"url": "postgresql://unused"}}
     )
     with pytest.raises(RuntimeError, match="needs an LLM"):
-        design_etl(profile, None, cfg, NullLLM(), None, Schemas("cdm", "cdm", "src", "etl", "results"))
+        design_etl(profile, None, cfg, NullLLM(), None, Schemas("cdm", "cdm", "src", "etl", "results"), link_columns={})
 
 
 # --------------------------------------------------------------------------------------
@@ -1827,7 +1831,7 @@ def test_every_fragment_postgresql_leaves_open_is_refused(pg):
 def test_a_comment_opened_in_one_field_and_closed_in_another_is_refused():
     spec = set_field(load_ref(), "person", "person_source_value", kind="expression", expression="i.sex /* ")
     spec = set_field(spec, "person", "gender_source_value", kind="expression", expression="*/ i.sex")
-    assert has(validate_spec(spec, None), "person", "person_source_value", "not complete on its own")
+    assert has(validate_spec(spec, None, link_columns={}), "person", "person_source_value", "not complete on its own")
 
 
 def test_a_column_named_like_a_catalog_relation_is_fine():
@@ -1919,15 +1923,15 @@ def test_spec_sql_may_read_only_the_projects_own_schemas(staged, other_project, 
     check leaves them out; they may still read only the project's source, ETL and vocabulary schemas."""
     conn, schemas, _ = staged
     other = other_project.split(".")[0].strip('"')
-    assert errors(validate_spec(load_ref(), demo_profile(), conn, schemas)) == []
+    assert errors(validate_spec(load_ref(), demo_profile(), conn, schemas, link_columns={})) == []
     for what, spec in _out_of_scope_specs(other_project).items():
-        issues = validate_spec(spec, demo_profile(), conn, schemas)
+        issues = validate_spec(spec, demo_profile(), conn, schemas, link_columns={})
         assert _refuses(issues, other, target_table="person"), (what, issues)
         tm = spec.mapping_for("person")
-        assert _refuses(validate_table_mapping(tm, spec, demo_profile(), conn, schemas), other), what
+        assert _refuses(validate_table_mapping(tm, spec, demo_profile(), conn, schemas, link_columns={}), other), what
     spec = load_ref().model_copy(deep=True)
     spec.person_key.expression = f"(SELECT MIN(o.individual_id) FROM {other_project} o)"
-    issues = validate_spec(spec, demo_profile(), conn, schemas)
+    issues = validate_spec(spec, demo_profile(), conn, schemas, link_columns={})
     assert any(i.message.startswith("key individuals.") and other in i.message for i in errors(issues)), issues
 
 
@@ -2323,8 +2327,8 @@ def test_the_check_runs_before_anything_plans_the_sql(staged, secret_elsewhere, 
     explain = v._explain
     monkeypatch.setattr(v, "_explain", lambda c, sql: (planned.append(sql), explain(c, sql))[1])
     spec = _person(where=_leaky(secret_elsewhere))
-    for issues in (validate_spec(spec, demo_profile(), conn, schemas),
-                   validate_table_mapping(spec.mapping_for("person"), spec, demo_profile(), conn, schemas)):
+    for issues in (validate_spec(spec, demo_profile(), conn, schemas, link_columns={}),
+                   validate_table_mapping(spec.mapping_for("person"), spec, demo_profile(), conn, schemas, link_columns={})):
         assert has(issues, "person", None, "may use only the project's"), issues
         assert _SENTINEL not in repr(issues)
     assert planned and not [sql for sql in planned if "table_to_xml" in sql]
@@ -2339,7 +2343,7 @@ def test_a_refused_mapping_does_not_hide_another_mapping_into_the_same_table(sta
     sibling = load_ref().mapping_for("person").model_copy(deep=True)
     sibling.where = "1 / 0 = 1"  # a constant: planning folds it and fails
     spec.table_mappings.append(sibling)
-    messages = [i.message for i in errors(validate_spec(spec, demo_profile(), conn, schemas))]
+    messages = [i.message for i in errors(validate_spec(spec, demo_profile(), conn, schemas, link_columns={}))]
     assert any("may use only the project's" in m for m in messages), messages
     assert any("division by zero" in m for m in messages), messages
 
@@ -2415,7 +2419,7 @@ def test_a_key_reads_columns_of_the_source_tables_only(table):
     the profile, and a name there could be a function over the whole row (``c.to_json``)."""
     spec = set_field(load_ref(), "death", "person_id", expression="c.to_json")
     spec = _replace(spec, "death", joins=[JoinSpec(table=table, alias="c", on="c.concept_id = 0")])
-    assert has(validate_spec(spec, demo_profile()), "death", "person_id", "source table"), table
+    assert has(validate_spec(spec, demo_profile(), link_columns={}), "death", "person_id", "source table"), table
 
 
 def test_the_columns_of_a_key_outside_the_grammar_are_never_an_empty_list():
@@ -2424,3 +2428,420 @@ def test_the_columns_of_a_key_outside_the_grammar_are_never_an_empty_list():
     assert key_column_refs("x.individual_id || 'a'") == [("x", "individual_id")]
     with pytest.raises(ValueError):
         key_column_refs("CASE WHEN x.a = '1' THEN x.b END")
+
+
+def test_every_caller_of_the_link_rule_gives_the_reviewed_link_columns():
+    """Read from disk: each call in the package of an entry point that judges links passes
+    ``link_columns``. The keyword is required, so a call that leaves it out raises TypeError when
+    it runs; this also covers calls no test runs, and the private entry points that take it by
+    position."""
+    import ast
+
+    import omop_agent
+
+    entry_points = {"validate_spec", "validate_table_mapping", "design_etl", "repair_spec", "RepairState",
+                    "_pii_loaded_db", "_static_mapping", "_pii_selecting"}
+    root = Path(omop_agent.__file__).parent
+    calls: list[str] = []
+    missing: list[str] = []
+    for path in sorted(root.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if not isinstance(node, ast.Call):
+                continue
+            name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", None)
+            if name not in entry_points:
+                continue
+            where = f"{path.relative_to(root)}:{node.lineno} {name}"
+            calls.append(where)
+            positional = name in ("_pii_loaded_db", "_static_mapping", "_pii_selecting") and len(node.args) >= {
+                "_pii_loaded_db": 7, "_static_mapping": 5, "_pii_selecting": 4}[name]
+            if not positional and not any(k.arg == "link_columns" for k in node.keywords):
+                missing.append(where)
+    assert len(calls) >= 12, calls
+    assert missing == [], missing
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("reviewed, labelled, refused", [
+    (["individuals.individual_id"], ["deaths.individual_id"], True),
+    (["individuals.individual_id", "deaths.individual_id"], ["deaths.individual_id"], False),
+], ids=["reviewed-to-labelled", "both-reviewed"])
+def test_the_database_check_links_only_on_the_reviewed_flags(staged, reviewed, labelled, refused):
+    """The database check on its own (the text check runs first in validate_spec and would hide
+    it): its reads are judged by the labelled profile, its links by ``link_columns`` only."""
+    from omop_agent.design.validate import _pii_loaded_db
+    from omop_agent.models import ColumnAnnotation, SourceAnnotations
+    from omop_agent.privacy import apply_overrides
+
+    conn, schemas, _ = staged
+    privacy = PrivacyConfig(pii_columns=reviewed)
+    labels = SourceAnnotations(tables=[], columns=[
+        ColumnAnnotation(table=k.split(".")[0], column=k.split(".")[1], semantic_type="pii",
+                         description="An identifier.", origin="llm") for k in labelled])
+    tm = _replace(load_ref(), "death", joins=[
+        JoinSpec(table="individuals", alias="q", on="q.individual_id = x.individual_id")]).mapping_for("death")
+    issues, refused_tables = _pii_loaded_db([tm], apply_overrides(demo_profile(), privacy, labels), privacy, conn,
+                                            schemas, None, link_columns(demo_profile(), privacy))
+    assert any("selects its rows by direct identifier column(s)" in i.message for i in issues) is refused, issues
+    assert (refused_tables == [tm]) is refused
+
+
+def _labelled(profile: SourceProfile, privacy: PrivacyConfig, labelled: list[str]) -> SourceProfile:
+    """``profile`` with the model's identifier labels on ``labelled`` applied, as the pipeline loads it."""
+    from omop_agent.models import ColumnAnnotation, SourceAnnotations
+    from omop_agent.privacy import apply_overrides
+
+    return apply_overrides(profile, privacy, SourceAnnotations(tables=[], columns=[
+        ColumnAnnotation(table=k.split(".")[0], column=k.split(".")[1], semantic_type="pii",
+                         description="An identifier.", origin="llm") for k in labelled]))
+
+
+@pytest.mark.parametrize("pii, not_pii, flagged, labelled, refused", [
+    # a reviewed identifier compared with a column only the model labelled
+    (["individuals.individual_id"], [], [], ["deaths.individual_id"], True),
+    (["individuals.individual_id", "deaths.individual_id"], [], [], ["deaths.individual_id"], False),
+    # a profiler flag the operator cleared with privacy.not_pii_columns links nothing
+    (["individuals.individual_id"], ["deaths.individual_id"], ["deaths.individual_id"], [], True),
+    (["individuals.individual_id"], [], ["deaths.individual_id"], [], False),
+], ids=["reviewed-to-labelled", "both-reviewed-one-labelled", "profiler-flag-cleared", "profiler-flag"])
+def test_the_text_check_links_only_on_the_reviewed_flags(pii, not_pii, flagged, labelled, refused):
+    """The validator without a connection (the text check alone): reads are judged by the
+    profile with the model's labels applied, links by ``privacy.link_columns`` of the profile as
+    staged, with privacy.pii_columns and privacy.not_pii_columns applied."""
+    privacy = PrivacyConfig(pii_columns=pii, not_pii_columns=not_pii)
+    staged = demo_profile()
+    for key in flagged:
+        _with_column(staged, *key.split("."), is_pii=True, pii_reason="the column name suggests an id")
+    spec = _replace(load_ref(), "death", joins=[
+        JoinSpec(table="individuals", alias="q", on="q.individual_id = x.individual_id")])
+    issues = validate_spec(spec, _labelled(staged, privacy, labelled), privacy=privacy,
+                           link_columns=link_columns(staged, privacy))
+    assert has(issues, "death", None, "selects its rows by direct identifier column(s)") is refused, issues
+
+
+def _deaths_split() -> tuple[PrivacyConfig, SourceProfile, SourceProfile]:
+    """individuals.individual_id reviewed (privacy.pii_columns), deaths.individual_id labelled by
+    the model only: (privacy, profile as staged, profile with the labels applied)."""
+    privacy = PrivacyConfig(pii_columns=["individuals.individual_id"])
+    staged = demo_profile()
+    return privacy, staged, _labelled(staged, privacy, ["deaths.individual_id"])
+
+
+def _column_line(text: str, table: str, column: str) -> str:
+    section = text.split(f"SOURCE TABLE {table} ", 1)[1].split("SOURCE TABLE ", 1)[0]
+    return next(line for line in section.splitlines() if line.startswith(f"  - {column}:"))
+
+
+def test_the_model_is_told_which_identifiers_a_join_may_not_link_on():
+    """The profile the designer and the repair agent read marks an identifier column a join may
+    not link on (column names and rule text only); a column the review flags is never marked, so
+    the privacy review's profile text, which has no model labels, does not change."""
+    from omop_agent.privacy import profile_prompt_text
+
+    privacy, staged, labelled = _deaths_split()
+    links = link_columns(staged, privacy)
+    text = profile_prompt_text(labelled, privacy, link_columns=links)
+    assert "a join may not link on it" in _column_line(text, "deaths", "individual_id")
+    assert "a join may not link on it" not in _column_line(text, "individuals", "individual_id")
+    assert text.replace("; a join may not link on it", "") == profile_prompt_text(labelled, privacy)
+    reviewed = _labelled(staged, privacy, [])
+    assert profile_prompt_text(reviewed, privacy, link_columns=links) == profile_prompt_text(reviewed, privacy)
+    # and both prompts state the rule
+    from omop_agent.quality.repair import repair_system
+
+    from omop_agent.design.designer import design_system
+
+    assert "a join may not link on it" in design_system("REF", "ICD10", None)
+    assert "a join may not link on it" in repair_system()
+
+
+def test_the_table_prompt_marks_the_columns_a_join_may_not_link_on():
+    from omop_agent.design.designer import _table_prompt
+    from omop_agent.models import PlannedTable
+
+    privacy, staged, labelled = _deaths_split()
+    cfg = ProjectConfig.model_validate({"name": "t", "source": {"type": "csv", "path": "."},
+                                        "target": {"url": "postgresql://x/y"}, "privacy": privacy.model_dump()})
+    plan = TablePlan(person_key=load_ref().person_key, visit_key=load_ref().visit_key, observation_period="from_events",
+                     tables=[PlannedTable(target_table="death", source_tables=["deaths", "individuals"],
+                                          rationale="r")])
+    prompt = _table_prompt(plan.tables[0], plan, labelled, None, cfg, [], link_columns=link_columns(staged, privacy))
+    assert "a join may not link on it" in _column_line(prompt, "deaths", "individual_id")
+
+
+def test_the_plan_prompt_marks_the_columns_a_join_may_not_link_on():
+    """The designer's first call, the plan, reads the same marked profile as each table prompt."""
+    privacy, staged, labelled = _deaths_split()
+    cfg = ProjectConfig.model_validate({"name": "t", "source": {"type": "csv", "path": "."},
+                                        "target": {"url": "postgresql://x/y"}, "privacy": privacy.model_dump()})
+
+    class _Plan(Exception):
+        pass
+
+    class _PlanLLM:
+        def structured(self, *, stage, key, system, prompt, output):
+            assert (stage, key) == ("design", "plan")
+            raise _Plan(prompt)
+
+    with pytest.raises(_Plan) as caught:
+        design_etl(labelled, None, cfg, _PlanLLM(), None, Schemas("cdm", "cdm", "src", "etl", "results"),
+                   link_columns=link_columns(staged, privacy))
+    prompt = str(caught.value)
+    assert "a join may not link on it" in _column_line(prompt, "deaths", "individual_id")
+    assert "a join may not link on it" not in _column_line(prompt, "individuals", "individual_id")
+
+
+@pytest.mark.parametrize("provider, review", [("none", False), ("openai_compatible", True)])
+def test_a_refused_link_names_the_side_and_the_columns_that_may_link(provider, review):
+    """The refusal says which side of the condition may not link and why, lists the columns of the
+    mapping's tables a join may link on, and gives the remedy; it speaks of a privacy review only
+    in a project that has one."""
+    # two privacy.pii_columns entries name no profiled column, and the second condition tests a
+    # column the profile does not hold (a name the model guessed): the message echoes neither
+    _, staged, _ = _deaths_split()
+    privacy = PrivacyConfig(pii_columns=["individuals.individual_id", "deaths.secret_nid_cfg",
+                                         "individuals.secret_cfg2"])
+    labelled = _labelled(staged, privacy, ["deaths.individual_id"])
+    cfg = ProjectConfig.model_validate({"name": "t", "source": {"type": "csv", "path": "."},
+                                        "target": {"url": "postgresql://x/y"}, "privacy": privacy.model_dump(),
+                                        "llm": {"provider": provider, "base_url": "http://127.0.0.1:1/v1"}})
+    spec = _replace(load_ref(), "death", joins=[JoinSpec(
+        table="individuals", alias="q", on="q.individual_id = x.individual_id AND q.individual_id = x.guessed_col")])
+    issues = validate_spec(spec, labelled, privacy=privacy, cfg=cfg, link_columns=link_columns(staged, privacy))
+    message = next(i.message for i in issues if i.target_table == "death" and "selects its rows" in i.message)
+    assert "deaths.individual_id is treated as a direct identifier when read" in message, message
+    linkable = message.split("Columns of this mapping's tables a join may link on: ")[1].split(". ")[0].split(", ")
+    assert "individuals.individual_id" in linkable and "deaths.individual_id" not in linkable, message
+    assert "a person adds it to privacy.pii_columns" in message, message
+    assert ("privacy review" in message) is review, message
+    for name in ("secret_nid_cfg", "secret_cfg2", "guessed_col"):
+        assert name not in message, (name, message)
+
+
+def test_the_link_rule_is_a_required_keyword_everywhere():
+    """No caller can leave the link columns out: the entry points that judge links have no default."""
+    import inspect
+
+    from omop_agent.quality.repair import RepairState, repair_spec
+
+    for fn in (validate_spec, validate_table_mapping, design_etl, repair_spec, RepairState):
+        p = inspect.signature(fn).parameters["link_columns"]
+        assert p.kind is inspect.Parameter.KEYWORD_ONLY and p.default is inspect.Parameter.empty, fn
+    # so the validator has no set of its own to fall back on: a call without them does not run
+    spec = load_ref()
+    with pytest.raises(TypeError, match="link_columns"):
+        validate_spec(spec, None)
+    with pytest.raises(TypeError, match="link_columns"):
+        validate_table_mapping(spec.table_mappings[0], spec, None)
+
+
+def test_every_link_predicate_is_the_link_test():
+    """Read from disk: every selecting_view / selecting_expressions call in the package takes a
+    direct ``link_test(link_columns)`` or ``link_test(<x>.link_columns)`` call as its predicate,
+    except the one inside ``selecting_expressions``, which forwards its own; and no call passes
+    ``link_columns=None``. Names only: what a local ``link_columns`` holds is left to the
+    behaviour tests."""
+    import ast
+
+    import omop_agent
+
+    def is_link_set(arg: ast.expr) -> bool:  # link_columns, or <x>.link_columns
+        return (isinstance(arg, ast.Name) and arg.id == "link_columns") or (
+            isinstance(arg, ast.Attribute) and arg.attr == "link_columns")
+
+    root = Path(omop_agent.__file__).parent
+    calls, exempt, bad = [], [], []
+    for path in sorted(root.rglob("*.py")):
+        tree = ast.parse(path.read_text())
+        enclosing: dict[ast.AST, str] = {}
+        for fn in ast.walk(tree):
+            if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for inner in ast.walk(fn):
+                    enclosing[inner] = fn.name  # ast.walk is breadth-first: the innermost function wins
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", None)
+            where = f"{path.relative_to(root)}:{node.lineno} {name}"
+            if any(k.arg == "link_columns" and isinstance(k.value, ast.Constant) and k.value.value is None
+                   for k in node.keywords):
+                bad.append(where + " link_columns=None")
+            if name in ("selecting_view", "selecting_expressions"):
+                pred = node.args[1] if len(node.args) > 1 else None
+                if path.name == "validate.py" and enclosing.get(node) == "selecting_expressions":
+                    exempt.append(where)  # hands its own predicate, unchanged, on to selecting_view
+                    if not (isinstance(pred, ast.Name) and pred.id == "is_link_column"):
+                        bad.append(where + " forwards something else")
+                    continue
+                calls.append(where)
+                if not (isinstance(pred, ast.Call) and getattr(pred.func, "id", None) == "link_test"
+                        and len(pred.args) == 1 and not pred.keywords and is_link_set(pred.args[0])):
+                    bad.append(where)
+    assert len(exempt) == 1, exempt
+    assert len(calls) == 4, calls
+    assert bad == [], bad
+
+
+# --------------------------------------------------------------------------------------
+# a database that cannot run the scope check is not a defect of the spec (row 57)
+# --------------------------------------------------------------------------------------
+
+
+class _Unavailable:
+    """A connection (``.conn``) on which the database cannot run the check: ``conn`` with a
+    lock_timeout while another session holds a lock on a staging table the mapping reads, or a
+    connection of its own whose server process was terminated (a lost connection)."""
+
+    def __init__(self, conn, schemas, how: str):
+        from conftest import DB_URL
+
+        from omop_agent.db import connect
+
+        self.how = how
+        self.other = connect(DB_URL)  # type: ignore[arg-type]
+        if how == "lock":
+            self.conn = conn
+            execute(conn, "SET lock_timeout = 200")
+            conn.commit()
+            execute(self.other, f"LOCK TABLE {schemas.src}.individuals IN ACCESS EXCLUSIVE MODE")
+        else:
+            self.conn = connect(DB_URL)  # type: ignore[arg-type]
+            execute(self.other, "SELECT pg_terminate_backend(%s)", [self.conn.info.backend_pid])
+            self.other.commit()
+        self.error = psycopg.errors.LockNotAvailable if how == "lock" else psycopg.OperationalError
+
+    def close(self) -> None:
+        self.other.rollback()
+        self.other.close()
+        if self.how == "lock":
+            self.conn.rollback()
+            execute(self.conn, "RESET lock_timeout")
+            self.conn.commit()
+        else:
+            self.conn.close()
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("how", ["lock", "terminated"])
+def test_a_database_that_cannot_run_the_scope_check_raises_its_error_not_a_spec_error(staged, how):
+    """A lock wait that timed out or a lost connection says nothing about the mapping's SQL: the
+    check raises the database's error (which the stage reports as failed, and the design gate as
+    "the database could not be used"), never SQLScopeError, which is a spec issue for the repair
+    agent; and so does the identifier check, for the same reason."""
+    from omop_agent.pii_reads import key_scope, mapping_scope, source_reads
+
+    conn, schemas, cfg = staged
+    spec = load_ref()
+    tm = spec.mapping_for("person")
+    down = _Unavailable(conn, schemas, how)
+    try:
+        with pytest.raises(down.error):
+            mapping_scope(down.conn, schemas, tm, cfg)
+        with pytest.raises(down.error):
+            key_scope(down.conn, schemas, spec.person_key, cfg)
+        with pytest.raises(down.error):
+            source_reads(down.conn, schemas, tm, ["i.sex"], cfg)
+    finally:
+        down.close()
+
+
+@pytest.mark.postgres
+def test_sql_that_does_not_compile_is_still_a_spec_error(staged):
+    """The other side of the line: SQL the database cannot read (an unknown column, a syntax error,
+    a value no type accepts) stays a spec issue, which the repair agent may fix."""
+    from omop_agent.pii_reads import IdentifierCheckError, SQLScopeError, mapping_scope, source_reads
+
+    conn, schemas, cfg = staged
+    for expression in ("i.no_such_column", "i.sex +* 1", "'2020-13-45'::date::text", "chr(0) || 'x' || E'\\x00'"):
+        tm = set_field(load_ref(), "person", "person_source_value", kind="expression",
+                       expression=expression).mapping_for("person")
+        with pytest.raises(SQLScopeError) as e:
+            mapping_scope(conn, schemas, tm, cfg)
+        assert not e.value.refused, expression
+        with pytest.raises(IdentifierCheckError):
+            source_reads(conn, schemas, tm, [expression], cfg)
+
+
+@pytest.mark.postgres
+def test_the_validator_does_not_make_an_unavailable_database_a_spec_issue(staged):
+    from omop_agent.design.validate import _scope_db
+
+    conn, schemas, cfg = staged
+    spec = load_ref()
+    down = _Unavailable(conn, schemas, "terminated")
+    try:
+        with pytest.raises(psycopg.OperationalError):
+            _scope_db(spec.table_mappings, [spec.person_key], down.conn, schemas, cfg)
+    finally:
+        down.close()
+
+
+@pytest.mark.postgres
+def test_the_build_stops_before_emptying_anything_when_the_scope_check_cannot_run(staged):
+    """The build checks every mapping's scope right before it runs: a lock wait there stops the
+    build with the database's error, before any CDM table is emptied, instead of refusing the steps
+    as spec errors and building without them."""
+    from omop_agent.etl.runner import run_etl
+
+    conn, schemas, cfg = staged
+    execute(conn, f"INSERT INTO {schemas.cdm}.person (person_id, gender_concept_id, year_of_birth, "
+                  "race_concept_id, ethnicity_concept_id) VALUES (999999, 0, 1970, 0, 0)")
+    conn.commit()
+    down = _Unavailable(conn, schemas, "lock")
+    try:
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            run_etl(down.conn, schemas, load_ref(), cfg)
+    finally:
+        down.close()
+    assert row_count(conn, schemas.cdm, "person") == 1  # nothing was emptied
+
+
+@pytest.mark.postgres
+def test_the_repair_agent_is_never_told_an_unavailable_database_is_its_sql(staged):
+    """In the repair agent's tools the scope and identifier checks raise ToolStopped, which the
+    tool loop re-raises (the run stops) instead of sending it to the model as a result."""
+    from omop_agent.llm.base import ToolStopped
+    from omop_agent.quality.repair import RepairState, identifier_issue, scope_issue
+
+    conn, schemas, cfg = staged
+    spec = load_ref()
+    down = _Unavailable(conn, schemas, "terminated")
+    state = RepairState(spec=spec, conn=down.conn, schemas=schemas, cfg=cfg, link_columns={})
+    try:
+        for check in (scope_issue, identifier_issue):
+            with pytest.raises(ToolStopped) as e:
+                check(state, spec.mapping_for("person"))
+            assert "could not run the check" in str(e.value) and "terminat" not in str(e.value).lower()
+    finally:
+        down.close()
+
+
+@pytest.mark.postgres
+def test_the_mapper_does_not_skip_a_field_because_the_database_was_unavailable(staged):
+    """The mapper reads a field's codes only if the database says its SQL reads no identifier; a
+    check that could not run stops the stage instead of quietly leaving the field unmapped."""
+    from omop_agent.vocab.mapper import _db_reads_pii
+
+    conn, schemas, cfg = staged
+    tm = load_ref().mapping_for("person")
+    down = _Unavailable(conn, schemas, "terminated")
+    try:
+        with pytest.raises(psycopg.OperationalError):
+            _db_reads_pii(down.conn, schemas, tm, "i.sex", None, cfg.privacy, cfg)
+    finally:
+        down.close()
+
+
+def test_a_client_side_error_without_an_sqlstate_is_not_blamed_on_the_sql(monkeypatch):
+    """Only the database's own refusal of the SQL (an SQLSTATE in the SQL classes) is a spec issue:
+    an error psycopg raises with no SQLSTATE says nothing the SQL can be fixed for, and is raised."""
+    import psycopg
+
+    from omop_agent import pii_reads
+
+    def fails(conn, name, select):
+        raise psycopg.DataError("an error of the client library")
+
+    monkeypatch.setattr(pii_reads, "_create_view", fails)
+    with pytest.raises(psycopg.DataError):
+        pii_reads._view_of(None, "v", "SELECT 1")

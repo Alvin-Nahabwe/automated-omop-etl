@@ -8,15 +8,22 @@
 #
 # Then open http://127.0.0.1:8000 on the server (or through your HTTPS reverse proxy).
 # Full instructions: docs/deploy.md. Patient data never leaves this server. The LLM runs here too
-# (the optional "llm" service, a llama.cpp server: docker compose --profile llm up -d). A project
+# (the optional "llm" service, a llama.cpp server: docker compose --profile llm up -d --wait). A project
 # declares that its model runs here with llm.on_premises: true in its omop_agent.yaml; until it
 # does, it stops for the privacy review (the address http://llm:8080/v1 is not taken as proof).
 name: omop-agent
 
 services:
   db:
-    image: ${POSTGRES_IMAGE:-postgres:16}
+    # Pinned by digest to the postgres:16 image index read from Docker Hub on 2026-12-14, so every
+    # install runs the same server until it chooses to move; POSTGRES_IMAGE in .env overrides it
+    # (docs/deploy.md, "Updating").
+    image: ${POSTGRES_IMAGE:-postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a}
     restart: unless-stopped
+    # The postgres image starts as root and drops to its own user, so it keeps its default
+    # capabilities; it gains no new privileges.
+    security_opt:
+      - no-new-privileges:true
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
@@ -46,6 +53,14 @@ services:
     image: omop-agent:${OMOP_AGENT_IMAGE_TAG:-local}
     restart: unless-stopped
     init: true  # reaps the processes of finished pipeline runs
+    # The program writes only under the three writable mounts below and /tmp (HOME is /tmp).
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       db:
         condition: service_healthy
@@ -76,7 +91,7 @@ services:
       - "${OMOP_AGENT_BIND:-127.0.0.1}:${OMOP_AGENT_PORT:-8000}:8000"
 
   # The self-hosted open-weight model (llama.cpp's llama-server, CPU). Off unless started with
-  #   docker compose --profile llm up -d
+  #   docker compose --profile llm up -d --wait
   # Put the GGUF weights in models/ (see docs/local-llm.md). Reachable only from the app
   # container (no port is published), at http://llm:8080/v1.
   llm:
@@ -86,9 +101,36 @@ services:
     image: ${LLAMA_CPP_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-b13043@sha256:fd349ea1bebb5b2eb1e31987260d955261d6c9f2d72bf7768d7922e76f0dcb1a}
     profiles: ["llm"]
     restart: unless-stopped
+    read_only: true  # llama-server writes nothing outside /tmp when given a local model file
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - ./models:/models:ro
+    # The server answers anyone on the compose network unless it is given a key, so it does not
+    # start without one: the same OMOP_AGENT_LLM_API_KEY the app sends. llama-server reads its key
+    # from LLAMA_API_KEY (common/arg.cpp, release b13043), splits it on commas, strips CSV quotes
+    # and skips empty fields; a value that leaves no field (empty, or just quotes) means no key at
+    # all. So only 16 or more letters and digits start it: nothing it could read differently from
+    # the app. /health stays open (tools/server/server-http.cpp), which the health check uses.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        again="Fix it in .env (for example with the output of: openssl rand -hex 24; a variable of the same name exported in your shell overrides .env: unset it), then run: docker compose --profile llm up -d --wait (all of it, so the app gets the new key too). This message stays in: docker compose logs llm"
+        case "$$LLAMA_API_KEY" in
+          "") echo "omop-agent: OMOP_AGENT_LLM_API_KEY is empty. It must be at least 16 letters and digits. $$again" >&2; exit 1 ;;
+          *[!A-Za-z0-9]*) echo "omop-agent: OMOP_AGENT_LLM_API_KEY may hold only letters and digits (no quotes, commas or spaces), which llama-server would read differently from the app. $$again" >&2; exit 1 ;;
+          ????????????????*) ;;
+          *) echo "omop-agent: OMOP_AGENT_LLM_API_KEY is shorter than 16 characters. $$again" >&2; exit 1 ;;
+        esac
+        exec /app/llama-server "$$@"
+      - llama-server
     environment:
+      LLAMA_API_KEY: ${OMOP_AGENT_LLM_API_KEY:-}
       # llama-server's extra prompt cache in RAM (MiB). Its default, 8192, comes on top of the
       # model and can run the server out of memory; 0 turns it off (docs/local-llm.md).
       LLAMA_ARG_CACHE_RAM: "${LLM_CACHE_RAM:-0}"
@@ -107,7 +149,18 @@ services:
       - --port
       - "8080"
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"]
+      # Healthy only when the server answers WITH the key and, once per container start, has been seen
+      # to refuse a request WITHOUT it, so a server that ended up without a key (an image that does
+      # not read LLAMA_API_KEY) is reported unhealthy. /props needs the key in every llama.cpp release
+      # checked (b6000 to b13043: it is on none of their public-path lists in server.cpp or
+      # server-http.cpp) and answers 503 while the model loads. The refusal is logged by the server
+      # as a warning, so it is asked once: the marker lives in the tmpfs /tmp, which a container
+      # restart empties. The key goes to curl on its standard input, not its argument list.
+      test:
+        - CMD-SHELL
+        - |
+          [ -f /tmp/.unauthenticated-refused ] || { test "$$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/props)" = 401 && : > /tmp/.unauthenticated-refused; } || exit 1
+          printf 'header = "Authorization: Bearer %s"\n' "$$LLAMA_API_KEY" | curl -fsS -K - -o /dev/null http://127.0.0.1:8080/props || exit 1
       interval: 30s
       timeout: 5s
       start_period: 15m  # loading 60+ GB of weights from disk takes a while

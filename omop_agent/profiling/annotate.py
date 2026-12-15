@@ -9,6 +9,7 @@ always win, and anything the model left out is filled in by the rule-based
 
 from __future__ import annotations
 
+import logging
 import re
 
 from ..config import ProjectConfig
@@ -24,6 +25,8 @@ from ..models import (
 )
 from ..privacy import profile_prompt_text, suppress_small_cells
 from .profiler import strftime_to_pg
+
+log = logging.getLogger(__name__)
 
 # OMOP CDM v5.4 tables a source table can feed (clinical data, health system, economics,
 # episodes). Derived eras, vocabulary and metadata tables are built by the ETL itself.
@@ -123,7 +126,9 @@ def annotate(profile: SourceProfile, cfg: ProjectConfig, llm: LLMClient) -> Sour
         answer = llm.structured(
             stage="annotate", key="source", system=ANNOTATE_SYSTEM, prompt=prompt, output=SourceAnnotations
         )
-    except LLMUnavailable:
+    except LLMUnavailable as e:  # no model: the heuristics, said so (a refused credential is not this: it stops)
+        log.warning("source annotation: no model answered (%s); the heuristic annotations are used instead",
+                    type(e).__name__)
         return heuristic_annotations(profile)
     return reconcile(answer, profile)
 

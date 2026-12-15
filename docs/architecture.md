@@ -43,7 +43,10 @@ flowchart LR
    review, `privacy_review.py`). The repair agent can
    only count records through a tool that builds the query itself, withholds small groups and
    refuses identifiers. Database errors are redacted before they reach the model. Every prompt
-   and tool result is stored verbatim in `work/llm_calls/` for audit.
+   and tool result is stored verbatim in `work/llm_calls/` for audit; a model call whose record
+   cannot be written keeps nothing from its round (if a stop ended the call, the round's edits are
+   recorded as reverted and the stop takes its course; any other such failure is raised, after the
+   round's edits are recorded as reverted, and fails its stage).
 3. **Human in the loop at the right places.** What is sent to the LLM, the ETL spec
    (`etl_spec.yaml`) and the vocabulary mappings (`mappings/*.csv`, Usagi-like columns) are
    each reviewed before the pipeline moves on, unless `--yes` is passed. Spec and mappings are
@@ -153,8 +156,9 @@ A mapping may read a direct identifier only in a person or visit key resolved th
 and in a join condition that links two tables on it. No value it loads into a CDM field may read
 one (`loading_view` in `design/validate.py`), and neither may its filter, its dedup order or any
 other join condition (`selecting_view`; decision of 2026-12-10 below). Which columns are identifiers comes from the reviewed
-profile and `privacy.pii_columns`; the mapper and the repair agent also apply the identifier name
-rules.
+profile and `privacy.pii_columns`, and from the columns the model labelled as identifiers or free text
+when it interpreted the profile (`privacy.apply_overrides`); the mapper and the repair agent also
+apply the identifier name rules.
 
 Decision (2026-12-09): the database decides what a loaded value reads. The SQL text is still
 scanned for `alias.column` references first (`privacy.pii_references`), but SQL has other ways
@@ -213,8 +217,8 @@ passes. Two tests generated from `pg_proc` fail when a PostgreSQL release adds a
 rule refuses and that is not judged: every STABLE function, and every IMMUTABLE one whose name
 suggests the catalogs, the server or the session. The check runs as `target.etl_role`, as the
 build's steps do, under the build's session settings. It runs before anything plans or runs the
-same SQL, because an `EXPLAIN` evaluates some functions to estimate a filter and its errors, like
-the repair agent's dry-run counts, go back to a model: first in the design validator (a mapping or
+same SQL, because an `EXPLAIN` evaluates some functions to estimate a filter and its errors can
+go back to a model: first in the design validator (a mapping or
 key it refuses, or whose SQL the database cannot read, is never `EXPLAIN`ed), in the repair agent's
 edit check right after the static checks, in the build before any table is emptied (a refused
 mapping's steps are not run), and before the coverage measure that runs the repaired spec. The SQL
@@ -235,8 +239,13 @@ it in) and every join condition. Left out is a link: an operand of a top-level A
 `a.x = b.y`, both names written bare, between flagged columns of two different staged source
 tables. The AND of a `BETWEEN` is not a top-level AND, and a condition with an `OR` at the top
 level, a `CASE` or brackets has no link left out. Which columns may link is judged by the reviewed
-flags only (the profile and `privacy.pii_columns`); the repair agent's name rules widen what counts
-as a read of an identifier, never what counts as a link. Joining records on a clinic's record
+flags only (the profile and `privacy.pii_columns`, as the privacy review lists them:
+`privacy.link_columns`, which every caller of the validator and the repair agent passes as
+`link_columns`, a required argument with no default); the repair agent's name rules and
+the model's labels widen what counts as a read of an identifier, never what counts as a link. The
+profile text the designer and the repair agent read marks each identifier column a join may not
+link on (names only; the privacy review's text carries no mark, so its digest does not move), and a
+refused link names that column and the columns of the mapping's tables that may link. Joining records on a clinic's record
 number stays possible; comparing it with anything else does not. The check runs where the
 identifier check on loaded values runs, and now before the mapping is planned: in the design
 validator a mapping it refuses, or cannot check, is never `EXPLAIN`ed, and in the repair agent it
@@ -812,11 +821,59 @@ only while the project's privacy review is not needed or is approved for what it
 puts the text in a prompt only when the flag is set, the term was seen at least its own
 `privacy.min_cell_count` times, and its own prompts stay on the site (`sends_to_llm` is false);
 otherwise the prompt
-gets the concept without the text. The flag is the project's setting when it last recorded, so a
-withdrawal takes effect at its next record (`docs/deferred.md`, row 42); what the flag is used for
-across projects is row 16. The file holds reviewed descriptions and reviewer names, so other
+gets the concept without the text. The flag is the project's setting when it last recorded,
+cleared earlier when those settings change (the decision below); what the flag is used for across
+projects is row 16. The file holds reviewed descriptions and reviewer names, so other
 accounts get no access to it. Mapping only reads it, read-only, so a site can share it through a
 group or mount it read-only; only a record creates or upgrades it, in one write transaction.
+
+Decision (2026-12-14, the owner's): a project's "may be shared" flag is cleared when its privacy
+settings change, not only at its next record. Only the project's own processes see its config, so
+"when they change" means the next time any omop-agent command loads that config and finds settings
+that differ from those recorded with its entries. Each entry carries a fingerprint
+(`privacy_fingerprint`, `vocab/memory.py`) of what decides sharing: the `privacy` settings named in
+`_SHARING_SETTINGS` (whether values reach a model, the small-cell threshold, which columns are
+identifiers), and `llm.provider`, `llm.on_premises` and `llm.model` (whether the privacy review is
+needed, and what an approved review covers). The settings are named rather than taken as the whole
+`privacy` section, so a setting added to `privacy` later does not change any fingerprint; adding one
+to `_SHARING_SETTINGS` changes every project's fingerprint, and so withholds every shared
+description at the upgrade until each project records again, which a change must expect. The digest
+of the named settings equals the one an earlier build of this decision recorded for the whole
+section, so entries it wrote keep their fingerprints. One function, `withhold_on_privacy_change`, compares and clears; it is
+called at the end of `config.load_config`, the one config loader, which every command that takes a
+project config calls: each CLI command (through `_pipeline` or directly: `init`, `vocab-download`,
+`status`, `approve`, `llm-check`, `show-spec`), the web worker (`web/worker.py`) and the web app's
+project list (`web/projects.py`). It reads the file first and writes only when an entry must
+change, waits at most two seconds for another process's write, and never creates the file. Each
+withhold, and each failure, is printed on stderr as a warning and recorded in the project's audit
+log; a failure does not stop the command, since loading a config must not fail on a shared file
+another process holds, and the next load tries again. The project's workspace keeps where it last
+recorded (`mapping_memory.json`: memory path and key; other keys are ignored), and the entries
+written there are withheld when that location changes. A location file that cannot be read or
+used is reported with its path and the remedy (check it, remove it, and the next record writes it
+again), and a recording writes nothing while it stands; a recording first withholds the project's
+entries in the memory, so nothing it stops on leaves them offered to other projects' prompts, then
+saves the location before any entry is written: a location that cannot be saved stops the
+recording, logged and audited, with nothing written. A recording first withholds the entries at the recorded
+location when it is not the current one, and writes nothing while it cannot. Each recording that
+succeeds names in the audit log the memory file it wrote (resolved path, device and inode) and the
+key it wrote under: fields added to `audit.jsonl`, so `mapping_memory.json` keeps its format
+(decided for row 57's fix, 2026-12-14). A recording first withholds the project's entries in every
+file so named that it finds again, other than the current one, under the key each was written
+under (a key that is another live project's own, as in a copied workspace, is left alone); one it
+cannot withhold is logged and audited and does not stop it, since the audit log keeps it for the
+next. A failed recording's `withheld` is true only when every such file was found and withheld and
+the current file offers none: a file not found again, a record that names no file (an earlier
+release's), a location no record names, an audit log that cannot be read and a line of it that is
+not a JSON object all count as entries that may still be offered. A config load withholds in the
+current file and at the location the workspace keeps. A missing fingerprint
+counts as changed, and the reader enforces that by itself (`Remembered.text_allowed`), so entries
+an earlier version wrote are withheld at once, everywhere, until their project records again. Any
+difference counts, so a change that would not alter the decision (a reordered list, a new model
+whose review is approved) also withholds until the next record: clearing errs toward withholding.
+A recording withholds the project's earlier entries in a transaction of its own before replacing
+them, so a replacement that fails leaves them withheld. When the shared mapping memory cannot be
+written, a privacy change may not take effect at once; details are kept with the maintainers.
 
 Consequences for existing sites are in the README, "Upgrading". Not changed here: the near-miss
 similarity score, and the order of the small-cell check against reuse (`docs/deferred.md`, row 2).
@@ -869,8 +926,9 @@ tools:
   parameters. Identifiers, patient keys and record ids can't be grouped or filtered.
   Vocabulary tables are reference data and are not suppressed;
 * `update_field_mapping`, `replace_table_mapping`: change the spec. A change is applied only
-  if it passes the SQL guard (`sqlguard.py`) and the PII and person-link rules, and the table
-  still compiles and `EXPLAIN`s cleanly. An edit identical to the current mapping is a no-op.
+  if it passes the SQL guard (`sqlguard.py`) and the PII and person-link rules, the checks that
+  read no record, and the table still compiles and its SQL is valid (`PREPARE`d, never planned
+  while the agent runs). An edit identical to the current mapping is a no-op.
   The repair agent may not make a check pass by removing data: adding or changing a `WHERE`
   filter, adding an inner join, changing the source table, blanking a field or removing a
   field mapping is rejected, and the agent is told to leave such failures to a person. So are
@@ -881,13 +939,94 @@ tools:
   makes a record's visit key NULL where it was not (a blank or NA-marker key aside) is refused
   too: it would hide records that lost their visit from `etlVisitLinkage`.
 
-Before an edit is applied it is dry-run: an edit that makes a required value whose NULL drops the
+While the agent runs, no answer to an edit depends on a record (the owner's decision of 2026-12-14,
+"merge now, then count at end"): the edit tools answer from the spec, the database catalog and the
+model's own input, and only checks that read no record answer an edit during the run;
+`count_records` answers with counts (on patient data, totals and groups below
+`privacy.min_cell_count` withheld), a refusal or an error decided from the catalog and its input,
+or one fixed error text when its count's SQL fails. Decision (2026-12-14): a
+changed table that does not compile or cannot be planned after the run ends the repair loop, as a
+failed count does, rather than dropping the round (register row 108). The end step's checks,
+the plan of each changed table and the dry-run counts, run after the agent run, once per round, on
+every way the run ends that keeps edits (it returns, reaches its iteration limit, or the model fails
+part-way; `end_of_round`), and their outcome reaches the model only as the fixed note, or not at
+all. For each table mapping the round changed, the checks that read no record are run from the
+round's start to its end, then the plan, then the counts; every count runs. If any count fails on
+what it computes, or a changed table does not compile (the spec compiler refuses it) or cannot be
+planned, the round's edits are not kept and the repair loop ends (`RepairStopped`; the audit log
+names the error's type only). Any other error of the end step is recorded the same way
+(`repair_dry_run_failed`) and raised, and the quality stage is marked failed. Otherwise, if any
+check refuses, every edit of the round is dropped: the spec stays as it was, `repairs.json` marks the edits reverted, the audit log has
+`repair_edits_dropped`, and the next round, on the same build, is told only that the previous
+round's edits were not kept (`DROPPED_ROUND_NOTE`, one fixed sentence that names no check, table
+or count).
+
+Decision (2026-12-14): one rule tells an error about the SQL a check reads from a database that
+cannot run the check, `pii_reads.about_the_sql`: an error is about the SQL when its SQLSTATE class is
+one of `pii_reads._SQL_CLASSES`. A refused permission (42501) is about the SQL in the scope and
+identifier checks, which run as `target.etl_role` when one is set, whose grants define the scope
+(without one they run as the connection's role, and a refused permission in reading the mapping's
+SQL still refuses the edit as SQL the database cannot read; an error in a scope check's own setup is
+the database's, and stops the run, or ends the repair loop at a statement timeout); it is not in every
+other check (the validity check, the plan, the dry-run counts, the check of a value of its own,
+`count_records` and the setup of each), which run as the connection's role, which must be able to
+read everything the scope allows. During the run and after it, an error about the SQL keeps the
+check's answer. A check that the database cancels at its statement timeout (SQLSTATE 57014) took
+too long, which says nothing about the SQL or the database: it ends the repair loop as a failed
+count does (`CheckTimedOut`, a `RepairStopped`; the call gets no answer, the round's edits are
+recorded as reverted, the audit log has `repair_check_timed_out` with the check and the error's
+type, and the run goes on). Any other database error (a lost connection, a lock that cannot be
+taken, a permission the connection's role lacks) stops the run (`ToolStopped`; the quality stage
+fails). Neither is told to the model. So where `target.etl_role` lacks a grant the scope allows, an edit that
+reads through it is refused as SQL the database cannot read; where the connection's role lacks one
+that the build's role has, the check that meets it stops the run (register row 109). An accepted edit is told whether it is counted,
+from the edit alone. `count_records` answers an error about its count's SQL with one fixed text
+(`COUNT_RECORDS_FAILED`). The inline stop (`RepairStopped` raised from a tool) ends the agent run when
+a check made during it takes too long; no other check made during the run triggers it.
+
+The dry run after the agent run refuses: an edit that makes a required value whose NULL drops the
 row (a start date, `year_of_birth`, `death_date`) NULL for rows where it was not, that makes a
 record's visit key NULL, or that opens closed observation-period episodes (or closes open ones on
-their start date) is refused. A count that times out lets the edit through; the build history
-still rolls back a build that lost records. For open ends one placeholder exit date shared by all
-the episodes may become NULL, and an old fallback onto the start date may be removed; a correct
-fix of unreadable exits that gives episodes of one day is refused too, and left to a person.
+their start date) is refused when it affects at least `privacy.min_cell_count` (k) records. Fewer
+than k affected records give the same answer as none, as `count_records` shows counts below k only
+as `<k` (the owner's decision of 2026-12-14), so an edit that drops fewer than k records is applied, and the build counts what
+it drops (`etlRequiredFieldNull`, `etlRecordRetention`). A build after a repair that loads fewer
+rows into any CDM table than the build before it (any decrease, `_BuildHistory.lost_rows`) undoes
+the repair and ends the repair loop (the owner's decision of 2026-12-14, "undo and stop"): the spec
+before it is restored and rebuilt, and the model gets no further prompt or tool result, so nothing
+about the loss reaches it; the audit log and the report say the repair was undone because records
+were lost. The comparison is with the build before the repair: a build is kept only when it lost
+nothing, so the counts the history keeps are those of the last kept build. Rows are counted as
+loaded per mapping, before the build moves records to the table of their concept's domain, so a
+move is not a loss; a fix that loads fewer rows (fewer duplicates, a code mapped to fewer concepts)
+is undone too, and left to a person. A count that cannot be built refuses the edit with one fixed
+text, without its error or a count. A count that fails on what it computes ends the repair loop,
+as undo-and-stop does (`RepairStopped`), and so does one that the database cancels at
+`COUNT_TIMEOUT_MS` (`CheckTimedOut`), while one the database cannot run otherwise stops the run
+(`ToolStopped`): the model gets no further turn, in that iteration or a later one; the edits of
+that iteration are not kept (`repairs.json` marks them reverted) and the build before them stands. A count whose SQL is not valid because the old value
+reads a name the new mapping does not have (a renamed or removed alias) cannot pair the records of
+the two mappings, so it cannot count what the edit drops: that edit is refused while the agent runs,
+with its own fixed text, whatever the data holds (`_unpaired_issue`; the edit can keep the aliases, or be left to a
+person). A current mapping that does not compile, or whose SQL names a table, column, function or
+schema that is not there, never loaded a record, so an edit of it is not counted, and a changed key
+of it is not refused as an identity change; either is written to the run's log and the audit log
+(`repair_guard_skipped`). An error of the dry run's own setup is the database's (it stops the run,
+or, at a statement timeout, ends the repair loop),
+or, when it is about the setup's SQL, a bug: during the run that refuses the edit with the error's
+type only, and after it is recorded and raised (`repair_dry_run_failed`). The check of a value of its
+own runs the current expression only when the current mapping passes the scope check the new mapping
+gets; otherwise the current value cannot be judged, and the edit is refused with the fixed text. Each failure is
+written to the run's log and the audit log (`repair_guard_failed`, with its cause, `count_failed`
+for a count that failed while it ran) by the error's type, never its text, and the report says
+when the repair loop stopped because a dry run could not count; a repair tool that raises (a bug)
+is refused, and the model gets only the error's type (`repair_tool_failed`). For open ends one placeholder exit date, shared
+by at least k of the episodes, may become NULL, and an old fallback onto the start date may be
+removed; a correct fix of unreadable exits that gives episodes of one day is refused too, and left
+to a person. An edit that gives such a required value a value of its own where the source has none
+(a literal, a constant, the build date) is refused; whether it does is decided on one row whose
+source and joined columns are all NULL, without reading a record, and an expression that reads a
+table (a subquery), or that cannot be evaluated on that row, is refused with a fixed text.
 
 Some failures are never given to the repair agent, because its tools cannot fix their cause, or
 because a person has to decide:
@@ -1119,8 +1258,34 @@ Decision (2026-12-10): the app does not start on a session key it cannot use (`l
 `data/secret_key` that is not a readable file of at least 32 printable ASCII characters. The file
 is never replaced, even when refused: a new key signs everyone out, and a key that was cut short or
 damaged is something the site's owner should see. A missing file is still generated, 0600.
-Whether to check the file's mode or how random a hand-written key is stays open
-(`docs/deferred.md`, row 62).
+Decision (2026-12-14, the owner's answer to `docs/deferred.md` row 62): a data-directory file
+(`secret_key`, `users.json`, `access.jsonl`) that gives group or other any permission is narrowed to
+0600 with a warning naming the path (`narrow_file_mode`, `web/security.py`), and the app starts
+even when the mode cannot be narrowed, the warning then saying what to run; a session key with fewer
+than 8 distinct characters is refused at start, from the file or `OMOP_AGENT_WEB_SECRET`, and never
+replaced. A `users.json` that is a link to nothing, a link loop or not a regular file stops the start
+(`UserStore.check_path`, `web/users.py`) and is never replaced; a link to a real file stops the start too
+(the app writes the file at every sign-out and will not write through a link), and a sign-out ends the
+browser's session even when the store cannot be read or written (the user is told on the sign-in
+page that the account's other sessions were not ended, and the audit log records `logout_partial`). The warning advises `chown` to the app's uid when the file belongs to another
+account, never a bare `chmod` (which would leave the app unable to read it), and a link's target is
+warned about, not changed. A sign-in's outcome does not depend on the audit log being writable
+(failed writes are reported on stderr), except a successful one, which is refused (503) without its
+record, so that no session exists without one (`_login`, `web/app.py`).
+
+Decision (2026-12-14): `users.json` is read only in the shape every version has written: each account
+under a name `omop-agent users add` accepts, with its six fields (`role`, `password`, `full_name`,
+`active`, `epoch`, `created_at`) and their types, in a file that is not empty (`_accounts_problem`
+and `UserStore._read`, `web/users.py`). Anything else is refused, never completed with defaults: a
+default for `active` or `epoch` would re-enable a disabled account or revive sessions that were
+ended. While the file cannot
+be read, every page answers 503 "Sign-in unavailable" with no sign-in form, sessions are kept and a
+sign-out is offered, and the reason goes to the server log (`accounts_unavailable`, `web/app.py`); the
+app and the `users` commands do not start on such a file. A file that goes missing after the app has
+seen accounts (it reads the file at start) is an outage too; a missing file at start, or one reset by
+hand to `{}`, is a first run. When reads overlap, one that found accounts counts unless a later
+read began after it ended and found none: in doubt, a missing file is an outage (`UserStore._load`).
+A file this program wrote is read as before (README, "Upgrading").
 
 Decision (2026-12-10, the owner's answer to `docs/deferred.md` rows 21 and 63): viewers are outside
 the circle that sees record values; they see what the shareable report shows. A run's free text can
@@ -1134,13 +1299,36 @@ their messages, an activity's fields only from `AUDIT_VIEWER_FIELDS` (names and 
 added later stays hidden until it is listed, and exact counts are not listed, as the shareable
 report hides small ones), rare terms withheld by the shareable report's rule, together with the
 candidates the search for their name found, and their counts shown as `<k` (`decisions_for_viewer`,
-before a `?term=` is looked up), no notes, and the shareable report in place of the full one,
-refused when it is older than the full one. The shareable report leaves out approvers' notes too
+before a `?term=` is looked up), no notes, the repair agent's edits that were not applied without
+their expression and rationale (`repairs_for_viewer`, added 2026-12-15: never more of an edit than
+the shareable report shows in `_repairs_section`, and stricter where the two differ: an entry
+counts as applied only when it is a valid edit whose `reverted` is a JSON `false`, and from a file with an entry that
+is not, only whether each entry was applied), and the
+shareable report in place of the full one, refused when it is older than the full one. The shareable report leaves out approvers' notes too
 (`_reviews`, `report/inspection.py`). The privacy page is unchanged: its profile text holds only
 values seen at least `min_cell_count` times (`llm_view`, `privacy.py`). Reviewers and operators, who
 fix the cause, see everything as before. Nothing stored changes: `work/` keeps the full text, so a
 site can widen this again by giving an account the reviewer role, which also lets it approve. A role
 that may read errors but not approve does not exist; adding one changes the role model.
+
+Decision (2026-12-15, `docs/deferred.md` row 96): the shareable report shows a model error
+(`LLMError`, `LLMUnavailable`, `LLMCredentialsRefused`, `llm/base.py`) by its type and a fixed
+sentence, never its message, which comes from the model server (`_withhold_model_errors`,
+`report/inspection.py`, applied to the stage states and audit events before any section reads
+them). A failed stage records whether a model error failed it, found through the errors that caused
+the one raised (its cause and its context, each followed to the end, and the errors a group holds;
+one whose chain cannot all be read counts as a model error when none is found in the part that
+can), and that error's type (`model_error`,
+`error_type`; `_error_kind`, `pipeline.py`);
+a failed model call records its type (`error_type`, `LLMClient._log_call`). A stage error recorded
+without `model_error` (by an earlier version) is left out of the shareable report; one recorded
+with `model_error: false` keeps the database redaction. Of a stage's record the shareable report
+shows only its known fields, and a recorded type only when it is a type's name. The full report shows
+every message as before. Viewers of the web app do not see a rationale that holds the reason the
+model did not review a term when calling it failed, which ends with the server's words, wherever it
+stands in the text (`model_failed_review`, `vocab/mapper.py`, beside the writer; `decisions_for_viewer`),
+nor an activity's `error_type` that is not a type's name (`is_type_name`, `report/inspection.py`,
+which the shareable report applies to audit events too).
 
 `deploy/` packages it for one server: an image with the CLI and the app (non-root), and
 PostgreSQL 16 with `pg_trgm` and an application role that owns its database but is not a

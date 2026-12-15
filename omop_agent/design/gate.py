@@ -78,7 +78,7 @@ def check_design(
     EXPLAINs with; everything runs in a transaction that is rolled back (on the caller's
     connection too: call it between stages, with nothing uncommitted); the caller closes it."""
     from ..approvals import spec_digest
-    from ..privacy import apply_overrides
+    from ..privacy import apply_overrides, link_columns
 
     try:
         text = ws.spec_yaml.read_text()
@@ -95,14 +95,16 @@ def check_design(
                                         "`omop-agent profile` first")
     try:  # the privacy decisions decide which columns are identifiers that must not be loaded
         ann = ws.load_json(ws.annotations_json, SourceAnnotations) if ws.annotations_json.exists() else None
-        profile = apply_overrides(ws.load_json(ws.profile_json, SourceProfile), cfg.privacy, ann)
+        staged = ws.load_json(ws.profile_json, SourceProfile)
+        profile = apply_overrides(staged, cfg.privacy, ann)
+        links = link_columns(staged, cfg.privacy)  # the reviewed flags only: the model's labels never link
     except (OSError, ValueError) as e:
         return _unchecked(spec, digest, f"the source profile cannot be read ({type(e).__name__})")
     conn = None
     try:
         conn = open_conn()
         conn.execute(f"SET LOCAL lock_timeout = {int(LOCK_TIMEOUT_MS)}")  # until the rollback below
-        issues = validate_spec(spec, profile, conn, schemas, privacy=cfg.privacy, cfg=cfg)
+        issues = validate_spec(spec, profile, conn, schemas, privacy=cfg.privacy, cfg=cfg, link_columns=links)
     except psycopg.errors.LockNotAvailable:  # the validator stops at the first lock wait that timed out
         return _unchecked(spec, digest, "the database is busy (a table it needs is locked by another session, "
                                         "e.g. a run); try again when it is done")

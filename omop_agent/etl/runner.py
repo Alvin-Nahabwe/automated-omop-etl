@@ -385,7 +385,9 @@ def _refuse_out_of_scope(conn: psycopg.Connection, schemas: Schemas, steps: list
     """Mark steps whose mappings or keys read or call something outside the project (as the
     database records it, ``pii_reads.mapping_scope``) as errors, so they are not run. Checked here,
     right before the build, because a spec can change after it was validated (hand edits, the
-    repair agent); a mapping or key that cannot be checked is refused too."""
+    repair agent); a mapping or key whose SQL the database cannot read is refused too. A database
+    that cannot run the check raises its own error (pii_reads), so the build stops here, before
+    any table is emptied, and nothing is called a defect of the spec."""
     from ..pii_reads import SQLScopeError, key_scope, mapping_scope
 
     verdicts: dict[int, str | None] = {}

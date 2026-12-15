@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import sqlite3
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -28,6 +30,7 @@ from .db import Schemas, connect, short_error
 from .textclip import clip
 from .fsutil import atomic_write_text
 from .llm import LLMClient, make_llm
+from .llm.base import model_error_type
 from .models import DQReport, ETLRunResult, ETLSpec, MappingDecision, SourceAnnotations, SourceProfile, TableLoadResult
 from .workspace import Workspace
 
@@ -37,6 +40,16 @@ from .workspace import Workspace
 # "skip" (--yes: gates are not checked) or "stage" (a single stage command: the design and mapping
 # gates are not checked there, the privacy gate needs a recorded approval).
 Approver = Callable[[str, str, list[str]], bool]
+
+
+def _log_quietly(msg: str, *args: object) -> None:
+    """An error on the module logger that never raises: it is used where a stop is being raised, and
+    a logging filter or handler that fails must not replace it."""
+    try:
+        logging.getLogger(__name__).error(msg, *args)
+    except Exception:  # noqa: BLE001, S110 - logging must never change what is raised
+        pass
+
 
 
 def auto_approve(stage: str, message: str, paths: list[str]) -> bool:
@@ -54,8 +67,29 @@ class PipelineStopped(Exception):
         self.stage = stage
 
 
+def _error_kind(e: BaseException) -> dict[str, Any]:
+    """What a failed stage's record says of its error besides the text: whether a model error failed
+    it, and the type (the model error's, if one did). The shareable report shows a model error by
+    that type only, and a stage error recorded without ``model_error`` not at all. An error whose
+    chain cannot all be read counts as a model error when none is found in what can (its text is then
+    left out of that copy), and the log says so."""
+    try:
+        model, complete = model_error_type(e)
+    except Exception as walk_error:  # noqa: BLE001 - fail closed; the stage's own error is what is raised
+        _log_quietly("a failed stage's error chain could not be read (%s); it is recorded as a model error",
+                     type(walk_error).__name__)
+        return {"error_type": type(e).__name__, "model_error": True}
+    if model is None and not complete:
+        _log_quietly("a failed stage's error chain could not all be read; it is recorded as a model error")
+        return {"error_type": type(e).__name__, "model_error": True}
+    return {"error_type": model or type(e).__name__, "model_error": model is not None}
+
+
 class SpecInvalid(Exception):
     """Raised when the ETL spec on disk has validation errors (e.g. after a hand edit)."""
+
+
+_NOT_REMEASURED = "Vocabulary coverage could not be re-measured"
 
 
 @dataclass
@@ -197,7 +231,7 @@ class Pipeline:
             # a database error's str() carries the statement excerpt (LINE/QUERY/CONTEXT), with the
             # literals of the SQL that failed; viewers see the stage state and the audit log
             error = short_error(e)  # a database error without its statement excerpt (the SQL's literals)
-            self.ws.mark(stage, "failed", error=clip(error, 500))
+            self.ws.mark(stage, "failed", error=clip(error, 500), **_error_kind(e))
             self.ws.audit("stage_failed", stage=stage, error=clip(error, 2000))
             raise
         self.ws.mark(stage, "done")
@@ -211,6 +245,13 @@ class Pipeline:
 
         profile = self.ws.load_json(self.ws.profile_json, SourceProfile)
         return apply_overrides(profile, self.cfg.privacy, self.load_annotations())
+
+    def link_columns(self) -> dict[str, set[str]]:
+        """The columns a join may link on: the reviewed flags only (``privacy.link_columns`` of the
+        profile as staged, without the model's labels). Its callers run on a profiled source."""
+        from .privacy import link_columns
+
+        return link_columns(self.ws.load_json(self.ws.profile_json, SourceProfile), self.cfg.privacy)
 
     def load_annotations(self) -> SourceAnnotations | None:
         p = self.ws.annotations_json
@@ -314,7 +355,7 @@ class Pipeline:
                 try:
                     spec = design_etl(
                         self.load_profile(), self.load_annotations(), self.cfg, self.llm, self.conn, self.schemas,
-                        self.ws,
+                        self.ws, link_columns=self.link_columns(),
                     )
                 except Exception:
                     kept = len(AnswerJournal(self.ws, "design"))
@@ -358,7 +399,8 @@ class Pipeline:
                 return check.spec  # type: ignore[return-value]
             self.log(f"  {self.ws.spec_yaml.name} changed during the review: checking it again")
             self.ws.audit("design_changed_during_review")
-        self.ws.mark("design", "failed", error=f"{self.ws.spec_yaml.name} changed during review; run again")
+        self.ws.mark("design", "failed", error=f"{self.ws.spec_yaml.name} changed during review; run again",
+                     error_type="SpecInvalid", model_error=False)
         raise SpecInvalid(f"{self.ws.spec_yaml.name} changed during review; run again once it is no longer being edited.")
 
     def _design_check(self):
@@ -385,7 +427,8 @@ class Pipeline:
         # the stage state is shown on the project page and in the report (the shareable one too):
         # the count and what to do, not the validator's text, which the design page lists
         self.ws.mark("design", "failed", error=f"{len(check.blocking)} problem(s) in {self.ws.spec_yaml.name} "
-                                                 "(see the design page or design_issues.json); fix it or redraft it")
+                                                 "(see the design page or design_issues.json); fix it or redraft it",
+                     error_type="SpecInvalid", model_error=False)
         self.ws.audit("design_blocked", errors=[str(i) for i in check.blocking])
         raise SpecInvalid(message)
 
@@ -507,10 +550,13 @@ class Pipeline:
     def remember_mappings(self, decisions: list[MappingDecision]) -> int | None:
         """Replace this project's entries in the mapping memory with its human-approved decisions.
         A memory that cannot be written is logged, never fatal."""
+        from .vocab import memory as memory_module
+        from .vocab.memory import LocationUnreadable, MemoryWriteError, privacy_fingerprint, project_key
+
         memory = self.mapping_memory()
         if memory is None:
             return None
-        project = str(self.ws.root)
+        project = project_key(self.cfg)  # the key the config load's withhold reads
         # this project's descriptions may reach other projects' prompts only if its own values may
         # reach a model, under a privacy review that is approved and unchanged since (or not needed)
         values = self.cfg.privacy.send_values_to_llm and self.cfg.llm.provider != "none"
@@ -522,33 +568,130 @@ class Pipeline:
                 self.log(f"  ! privacy review not checked ({e}): this project's descriptions are kept from other "
                          "projects' prompts")
                 self.ws.audit("privacy_review_unchecked", error=str(e))
+        # the project's entries here are withheld from other projects' prompts before anything that can
+        # stop the record: whatever stops it, none of them stays offered (the record replaces them)
+        first = False  # whether the entries the file holds were withheld here
+        existed = False
         try:
-            n = memory.record(project, self.cfg.name, decisions, self.cfg.privacy.min_cell_count, values_to_llm=values)
-        except Exception as e:  # noqa: BLE001 - a shared file another process holds, a read-only disk, ...
-            self.log(f"  ! mapping memory {memory.path} not updated: {e}")
-            self.ws.audit("mapping_memory_failed", path=str(memory.path), error=str(e))
+            existed = memory.path.exists()
+            if existed:
+                memory.withhold(project)
+                first = True
+        except (sqlite3.Error, OSError, ValueError) as e:  # OSError: also an existence that cannot be told
+            error = (f"this project's entries could not be withheld first ({type(e).__name__}: {e}); they are "
+                     "still offered to other projects' prompts as recorded before; nothing was written, and the "
+                     "next record retries")
+            self.log(f"  ! mapping memory {memory.path} not updated: {error}")
+            self.ws.audit("mapping_memory_failed", path=str(memory.path), error=error, withheld=False)
+            return None
+        held = "; its entries here are withheld from other projects' prompts until a record succeeds"
+        still = "; its entries here are still offered to other projects' prompts as recorded before"
+        elsewhere = ("; those it wrote to another mapping memory file may still be offered to other projects' "
+                     "prompts")
+
+        def withheld_now() -> bool:  # none offered here (withheld above, or none in the file, as read now)
+            return first or not memory.offered(project)
+
+        def state(here: bool = False) -> tuple[bool, str]:  # the audit's flag, and what the log says of it
+            here = here or withheld_now()  # and none offered by another file it recorded to
+            return here and earlier.confirmed, (held if here else still) + ("" if earlier.confirmed else elsewhere)
+
+        # every other memory file this project recorded to, found again by the identity each record
+        # names, is withheld before any entry is written here. One that cannot be does not stop the
+        # record: the audit log keeps it, and the next record tries again
+        earlier = memory_module.withhold_recorded(self.cfg)
+        for path, kind in earlier.failures:
+            self.log(f"  ! mapping memory {path}: the entries this project wrote there could not be withheld "
+                     f"({kind}); they may still be offered to other projects' prompts, and the next record retries")
+            self.ws.audit("mapping_memory_withhold_failed", path=path, error=kind)
+        # so are those at the location the workspace names, if that is no longer this one: the
+        # workspace then names only the new location. When this fails nothing is written, and the
+        # audit says the entries may still be offered (withheld: False)
+        try:
+            moved, why = memory_module.withhold_previous(self.cfg)
+        except LocationUnreadable as e:  # names the file and what to do about it
+            error = f"{e}; nothing was written{state()[1]}"
+            self.log(f"  ! mapping memory {memory.path} not updated: {error}")
+            self.ws.audit("mapping_memory_failed", path=str(memory.path), error=error, withheld=False)
+            return None
+        except (sqlite3.Error, OSError, ValueError) as e:
+            error = (f"the entries this project wrote at its earlier mapping memory location could not be "
+                     f"withheld first ({type(e).__name__}: {e}); they are still offered to other projects' "
+                     f"prompts as recorded before; nothing was written, and the next record retries"
+                     f"{state()[1]}")
+            self.log(f"  ! mapping memory {memory.path} not updated: {error}")
+            self.ws.audit("mapping_memory_failed", path=str(memory.path), error=error, withheld=False)
+            return None
+        moved += earlier.withheld
+        if moved:
+            self.log(f"  {moved} entries this project wrote at its earlier mapping memory location are withheld ({why})")
+            self.ws.audit("mapping_memory_withheld", entries=moved, why=why)
+        # the location is saved before any entry is written: an entry is never where the workspace
+        # does not say, so a later move or privacy change always finds it (if the record then fails,
+        # the workspace names the current memory, which is still right)
+        try:
+            memory_module.save_location(self.ws.root, memory.path, project)
+        except OSError as e:
+            withheld, said = state()  # a file that was not there above may have been written since
+            error = (f"where this project writes to the mapping memory (the location) was not saved in "
+                     f"{self.ws.root / memory_module.LOCATION_FILE} ({type(e).__name__}: {e}); nothing was "
+                     f"written, and the next record retries{said}")
+            self.log(f"  ! mapping memory {memory.path} not updated: {error}")
+            self.ws.audit("mapping_memory_failed", path=str(memory.path), error=error, withheld=withheld)
+            return None
+        fingerprint = privacy_fingerprint(self.cfg)
+        try:
+            n = memory.record(project, self.cfg.name, decisions, self.cfg.privacy.min_cell_count, values_to_llm=values,
+                              fingerprint=fingerprint)
+        except MemoryWriteError as e:  # a shared file another process holds, a read-only disk, ...
+            withheld, said = state(e.withheld)  # or withheld by the record's own first transaction
+            error = f"{e.cause}; nothing was written{said}"
+            self.log(f"  ! mapping memory {memory.path} not updated: {error}")
+            self.ws.audit("mapping_memory_failed", path=str(memory.path), error=error, withheld=withheld)
             self._memory_warning(memory)
             return None
-        self.ws.audit("mapping_memory_recorded", path=str(memory.path), mappings=n)
+        identity = memory_module.file_identity(memory.path)  # how the next records find this file again
+        if identity is None:
+            self.log(f"  ! mapping memory {memory.path}: the file just written could not be read back; if its "
+                     "path later leads elsewhere, a failed record says its entries may still be offered")
+        self.ws.audit("mapping_memory_recorded", path=str(memory.path), mappings=n, project=project, **(identity or {}))
+        if not existed and memory_module.same_path_in(memory.path, earlier.gone):
+            # a renamed folder, a share not mounted: the file it wrote at this path is elsewhere
+            self.log(f"  ! the mapping memory file this project last wrote to, {memory.path}, was not there: a new "
+                     "one was created, and the entries in the earlier file, if it still exists elsewhere, may "
+                     "still be offered to other projects' prompts")
+            self.ws.audit("mapping_memory_missing", path=str(memory.path))
         self._memory_warning(memory)
         return n
 
     def _memory_warning(self, memory) -> None:
-        """Log and audit, once per run, that the memory file is open to other accounts."""
-        if memory is not None and memory.warning and memory.warning not in self._memory_warned:
-            self._memory_warned.add(memory.warning)
-            self.log(f"  ! {memory.warning}")
-            self.ws.audit("mapping_memory_open", path=str(memory.path), warning=memory.warning)
+        """Log and audit, once per run, that the memory file is open to other accounts, or that it
+        has no mappings table (read as empty)."""
+        if memory is None:
+            return
+        for event, text in (("mapping_memory_open", memory.warning), ("mapping_memory_empty", memory.notice)):
+            if text and text not in self._memory_warned:
+                self._memory_warned.add(text)
+                self.log(f"  ! {text}")
+                self.ws.audit(event, path=str(memory.path), warning=text)
 
     def validated_spec(self) -> ETLSpec:
         """Load etl_spec.yaml and validate it again: it may have been edited by hand since it was
         designed. Errors (unsafe SQL, identifiers loaded into the CDM, events not linked through
-        the id maps, unknown fields, ...) stop the build; warnings are logged."""
+        the id maps, unknown fields, ...) stop the build; warnings are logged. A source never
+        profiled is refused, as by the design gate: without the profile the columns that identify
+        people cannot be told apart."""
         from .design.validate import format_issues, validate_spec
 
         spec = self.load_spec()
-        profile = self.load_profile() if self.ws.profile_json.exists() else None
-        issues = validate_spec(spec, profile, self.conn, self.schemas, privacy=self.cfg.privacy, cfg=self.cfg)
+        if not self.ws.profile_json.exists():
+            message = (f"the source has not been profiled ({self.ws.profile_json.name} is missing), so the columns "
+                       "that identify people cannot be checked; run `omop-agent profile` first")
+            self.ws.audit("spec_invalid", errors=[message])
+            raise SpecInvalid(message)
+        profile = self.load_profile()
+        issues = validate_spec(spec, profile, self.conn, self.schemas, privacy=self.cfg.privacy, cfg=self.cfg,
+                               link_columns=self.link_columns())
         self.conn.rollback()
         errors = [i for i in issues if i.severity == "error"]
         for i in issues:
@@ -685,14 +828,15 @@ class Pipeline:
         A repair iteration that makes the result worse (an ETL error or more failing checks) is
         rolled back: the last best spec is restored, rebuilt and re-checked.
         """
-        from .quality.repair import repair_spec
+        from .quality.repair import RepairStopped, repair_spec
 
         if self.ws.repairs_json.exists():  # repairs.json describes this build session only
             self.ws.repairs_json.replace(self.ws.root / "repairs.previous.json")
         if self.ws.spec_yaml.exists():  # the spec exactly as reviewed, before any automatic repair
             (self.ws.root / "etl_spec.before_repair.yaml").write_text(self.ws.spec_yaml.read_text())
         spec = self.validated_spec()
-        profile = self.load_profile() if self.ws.profile_json.exists() else None
+        profile = self.load_profile()
+        link_cols = self.link_columns()
         max_iter = self.cfg.quality.max_repair_iterations
         iteration = 0
         best: tuple[tuple, ETLSpec, int] | None = None  # (score, spec, iteration)
@@ -703,9 +847,17 @@ class Pipeline:
             losses = seen.losses(etl, report) if iteration > 0 else []
             score = self._score(etl, report, losses, spec)
             if best is not None and score < best[0]:
+                # what the build lost goes to this run's records only: the loop ends here, so the
+                # model gets no further prompt or tool result after a build that lost records
+                lost = seen.lost_rows(etl) if iteration > 0 else []
                 why = f" ({'; '.join(losses[:3])})" if losses else ""
-                self.log(f"  repair iteration {iteration} made the result worse{why}; restoring the previous spec")
-                self.ws.audit("repair_reverted", iteration=iteration, reasons=losses[:20])
+                if lost:
+                    self.log(f"  repair iteration {iteration} lost records{why}; the repair is undone and the "
+                             "repair loop ends")
+                else:
+                    self.log(f"  repair iteration {iteration} made the result worse{why}; restoring the previous spec")
+                self.ws.audit("repair_reverted", iteration=iteration, reasons=losses[:20],
+                              cause="records_lost" if lost else "worse")
                 _mark_reverted(self.ws, after_iteration=best[2])
                 spec = best[1]
                 self.ws.save_yaml(self.ws.spec_yaml, spec, header=SPEC_HEADER)
@@ -722,13 +874,59 @@ class Pipeline:
             if iteration >= max_iter:
                 self.log(f"  stopping after {max_iter} repair iterations")
                 break
-            iteration += 1
-            self._privacy_gate()
-            self.log(f"▶ repair (iteration {iteration})")
-            spec, actions = repair_spec(
-                spec, iteration=iteration, dq=report, etl_result=etl, llm=self.llm, conn=self.conn,
-                schemas=self.schemas, cfg=self.cfg, ws=self.ws, profile=profile,
-            )
+            # rounds on this build: a round whose edits the dry run dropped after the agent run leaves
+            # the spec and the CDM as they were, so the next round runs on the same build and triggers,
+            # and its prompt says only that the previous round was dropped
+            dropped, result = False, None
+            while True:
+                iteration += 1
+                self._privacy_gate()
+                self.log(f"▶ repair (iteration {iteration})")
+                try:
+                    result = repair_spec(
+                        spec, iteration=iteration, dq=report, etl_result=etl, llm=self.llm, conn=self.conn,
+                        schemas=self.schemas, cfg=self.cfg, ws=self.ws, profile=profile,
+                        link_columns=link_cols, log=self.log, previous_dropped=dropped,
+                    )
+                except RepairStopped:  # a check that took too long too (CheckTimedOut): the run goes on
+                    # as after undo-and-stop: no further prompt or tool result, and the build of the spec
+                    # before this iteration stands (``spec`` and the CDM are unchanged)
+                    line = (f"  repair iteration {iteration}: a check of the repair took too long, or the dry run "
+                            "after the agent run could not count an edit, or could not compile or plan a changed "
+                            "table, or the agent run failed after the repair stopped; the edits of this iteration "
+                            "are not applied and the repair loop ends")
+                    try:
+                        self.log(line)
+                    except Exception as log_error:  # noqa: BLE001 - the stop is what happens; the line goes elsewhere
+                        _log_quietly("%s; the run's log failed (%s)", line.strip(), type(log_error).__name__)
+                    result = None
+                    break
+                except Exception as e:  # noqa: BLE001 - recorded, then raised as it is
+                    # a refused credential, a database that could not run a check (ToolStopped), or any
+                    # other error: the repair runs outside a stage of its own, so it is the quality
+                    # stage's loop that stops, and the stage is marked failed as _run_stage does
+                    error = short_error(e)
+                    kind = _error_kind(e)
+                    for record in (lambda: self.ws.mark("quality", "failed", error=clip(error, 500), **kind),
+                                   lambda: self.ws.audit("stage_failed", stage="quality", error=clip(error, 2000),
+                                                         during="repair")):
+                        try:
+                            record()
+                        except Exception as record_error:  # noqa: BLE001 - the stop is what is raised; this is logged
+                            _log_quietly("the quality stage's failure could not be recorded (%s)",
+                                         type(record_error).__name__)
+                    raise
+                if not result.dropped:
+                    break
+                dropped = True
+                self.log(f"  repair iteration {iteration}: the dry run refused an edit; none of this iteration's "
+                         "edits were applied")
+                if iteration >= max_iter:
+                    self.log(f"  stopping after {max_iter} repair iterations")
+                    break
+            if result is None or result.dropped:
+                break  # stopped, or the last iteration was dropped: the build of ``spec`` stands
+            spec, actions = result.spec, result.actions
             for a in actions:
                 self.log(f"  ✎ {a.target_table}.{a.target_field or '*'}: {a.change}")
             if not actions:
@@ -743,7 +941,7 @@ class Pipeline:
     def _refresh_vocab_evaluation(self, spec: ETLSpec) -> None:
         """Re-measure vocabulary coverage for the spec that built the CDM: repairs and hand edits
         change the vocab_code expressions after the mapping stage measured them."""
-        from .vocab.evaluate import evaluate_vocabulary, render_vocab_evaluation_md
+        from .vocab.evaluate import VocabEvaluation, evaluate_vocabulary, render_vocab_evaluation_md
 
         from .pii_reads import SQLScopeError, mapping_scope
 
@@ -751,20 +949,40 @@ class Pipeline:
             return
         # the build refused what reads outside the project, and the spec may still hold it: the
         # measure executes the mappings' SQL, so it runs only what the build would
-        kept = []
-        for tm in spec.table_mappings:
-            try:
-                mapping_scope(self.conn, self.schemas, tm, self.cfg)
-                kept.append(tm)
-            except SQLScopeError as e:
-                self.log(f"  {tm.target_table}: left out of the vocabulary re-measure: {e}")
-        spec = spec.model_copy(update={"table_mappings": kept})
+        kept, left_out = [], []
         try:
-            ev = evaluate_vocabulary(self.conn, self.schemas, spec, self.cfg)
-        except psycopg.Error as e:
-            self.conn.rollback()
-            self.log(f"  could not re-measure vocabulary coverage: {e.__class__.__name__}")
-            return
+            for tm in spec.table_mappings:
+                try:
+                    mapping_scope(self.conn, self.schemas, tm, self.cfg)
+                    kept.append(tm)
+                except SQLScopeError as e:
+                    self.log(f"  {tm.target_table}: left out of the vocabulary re-measure: {e}")
+                    left_out.append({"target_table": tm.target_table, "why": "refused" if e.refused else "unreadable"})
+            ev = evaluate_vocabulary(self.conn, self.schemas, spec.model_copy(update={"table_mappings": kept}), self.cfg)
+        except psycopg.Error as e:  # the database, not the spec: the earlier measure stays, marked as such
+            if not self.conn.closed:
+                self.conn.rollback()
+            what = type(e).__name__  # only the type: a database message can quote values
+            self.log(f"  could not re-measure vocabulary coverage: {what}")
+            self.ws.audit("vocab_remeasure_failed", error=what)
+            try:
+                ev = self.ws.load_json(self.ws.vocab_eval_json, VocabEvaluation)
+            except (OSError, ValueError):  # the earlier measure is unreadable too: the audit says why
+                return
+            # the measure kept is the last one saved: the mapping stage's, or an earlier build's re-measure
+            ev.issues = [i for i in ev.issues if not i.startswith(_NOT_REMEASURED)]
+            ev.issues.append(f"{_NOT_REMEASURED} after the build (the database failed: {what}); the coverage shown is "
+                             "the last measure saved (by the mapping stage, or after an earlier build), and may not "
+                             "be that of the spec that built this CDM.")
+        else:
+            if left_out:
+                # table and kind only: the reason can quote the spec's SQL, and stays in the run's log
+                why = {"refused": "refused by the scope check", "unreadable": "its SQL could not be read"}
+                ev.issues.append(
+                    f"{len(left_out)} mapping(s) were left out of this re-measure, as the build left them out: "
+                    + ", ".join(f"{x['target_table']} ({why[x['why']]})" for x in left_out)
+                    + ". Their vocabulary coverage is not measured.")
+                self.ws.audit("vocab_remeasure_left_out", mappings=len(left_out), left_out=left_out)
         self.ws.save_json(self.ws.vocab_eval_json, ev)
         (self.ws.root / "vocab_evaluation.md").write_text(render_vocab_evaluation_md(ev))
 
@@ -878,7 +1096,8 @@ REDESIGN_SPEC_KEY = "redesign_over_spec"
 
 SPEC_HEADER = "# ETL specification (restored by the repair loop). Edit and re-run `omop-agent build`."
 
-# A table that keeps less than this share of the rows an earlier build loaded has lost data.
+# A table whose records with a visit key (or linked to their visit) fall below this share of an
+# earlier build's has lost links. Rows are compared exactly: any decrease is a loss (lost_rows).
 LOSS_TOLERANCE = 0.95
 
 
@@ -950,13 +1169,16 @@ class _BuildHistory:
         if report is not None:
             self.applicable |= {r.key for r in report.results if not r.not_applicable and r.check_level != "ETL"}
 
-    def losses(self, etl: ETLRunResult, report: DQReport | None) -> list[str]:
-        out: list[str] = []
+    def lost_rows(self, etl: ETLRunResult) -> list[str]:
+        """The CDM tables that loaded fewer rows than before: any decrease is a loss. Each build the
+        history holds was kept only because it lost nothing, so the counts never decrease from one
+        kept build to the next, and the highest count is that of the build before the repair."""
         now = self._rows(etl)
-        for table, before in sorted(self.rows.items()):
-            n = now.get(table, 0)
-            if before > 0 and n < LOSS_TOLERANCE * before:
-                out.append(f"{table} loaded {n} rows, {before} before")
+        return [f"{table} loaded {now.get(table, 0)} rows, {before} before"
+                for table, before in sorted(self.rows.items()) if now.get(table, 0) < before]
+
+    def losses(self, etl: ETLRunResult, report: DQReport | None) -> list[str]:
+        out = self.lost_rows(etl)
         links = self._links(etl)
         for table, (with_key, linked) in sorted(self.links.items()):
             now_key, now_linked = links.get(table, (0, 0))

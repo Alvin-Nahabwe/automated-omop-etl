@@ -14,7 +14,9 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+import logging
 import os
+import stat
 import time
 from contextlib import contextmanager
 from datetime import datetime
@@ -45,12 +47,14 @@ from ..approvals import (
 from ..db import Schemas, connect
 from ..textclip import clip
 from ..design.render import build_rules, tables_filled
+from ..design.validate import SpecIssue
 from ..etl.compiler import key_sources
-from ..models import ConceptCandidate, DQReport, ETLSpec, MappingDecision
-from ..report.inspection import small_cell
+from ..models import ConceptCandidate, DQReport, ETLSpec, MappingDecision, RepairAction
+from ..report.inspection import is_type_name, small_cell
 from ..runlock import RunInProgress, run_lock
+from ..vocab.mapper import model_failed_review
 from ..vocab.review import import_review, update_review_row
-from ..workspace import utcnow
+from ..workspace import utcnow, without_lone_surrogates
 from .jobs import KIND_LABELS, KINDS, JobBusy, JobStore
 from .projects import Project, get_project, list_projects, schema_conflicts_for
 from .security import (
@@ -65,9 +69,11 @@ from .security import (
     device_cookie,
     device_id,
     load_secret_key,
+    narrow_file_mode,
+    narrow_open_file,
     safe_next,
 )
-from .users import ROLES, USERNAME, User, UserStore
+from .users import ROLES, USERNAME, AccountsUnavailable, User, UserStore
 
 HERE = Path(__file__).parent
 STAGE_ORDER = ["profile", "annotate", "vocab_load", "design", "vocab_map", "build", "quality", "report"]
@@ -148,14 +154,61 @@ def gate_for_viewer(gate: Any, sees: bool = False) -> Any:
     return gate.model_copy(update={"approval": gate.approval.model_copy(update={"note": ""})})
 
 
+UNAPPLIED_NOTE = "Withheld: this edit was not applied. Reviewers and operators can see it."
+UNREADABLE_REPAIRS_NOTE = ("Withheld: another entry of the file of edits cannot be read. Reviewers and operators "
+                           "can see it.")
+REPAIR_VIEWER_FIELDS = ("iteration", "target_table", "target_field", "trigger")  # of a repairs.json entry
+
+
+def repairs_for_viewer(entries: list[Any]) -> list[dict[str, Any]]:
+    """The repair agent's edits as viewers see them, never more of an edit than the shareable report
+    shows (``_repairs_section``, ``report/inspection.py``): an edit that was not applied is shown without
+    its expression and its rationale. Stricter where the two differ: only a JSON ``false`` counts as
+    applied, and an entry that is not a valid ``RepairAction`` (a file edited by hand) is shown as
+    not applied, with nothing of it. The shareable report shows no edit of a file with such an
+    entry, so only whether each entry was applied is shown then: no round, place, trigger or text."""
+    withheld = {"reverted": True, "change": UNAPPLIED_NOTE, "rationale": ""}
+    actions: list[RepairAction | None] = []
+    for e in entries:
+        try:
+            actions.append(RepairAction.model_validate(e))
+        except ValidationError:
+            actions.append(None)
+    readable = None not in actions
+    out: list[dict[str, Any]] = []
+    for e, action in zip(entries, actions):
+        if action is None:
+            out.append(dict(withheld))
+            continue
+        row = {k: getattr(action, k) for k in REPAIR_VIEWER_FIELDS} if readable else {}
+        if e.get("reverted") is False:
+            if readable:
+                row.update(reverted=False, change=action.change, rationale=action.rationale)
+            else:
+                row.update(reverted=False, change=UNREADABLE_REPAIRS_NOTE, rationale="")
+        else:
+            row.update(withheld)
+        out.append(row)
+    return out
+
+
+MODEL_FAILED_NOTE = ("No model review: the model could not be used for this term. The details are withheld; "
+                     "reviewers and operators can see them.")
+
+
 def decisions_for_viewer(decisions: list[Any], min_cell_count: int) -> list[Any]:
     """Mappings as viewers see them, by the shareable report's rule (``report/inspection.py``,
     ``_term``): a source code or term seen fewer than ``min_cell_count`` times is withheld, with the
     model's reasoning about it and the candidates the search for its name found (often the term
-    itself); reviewers' notes, which are free text, are left out of every one."""
+    itself); reviewers' notes, which are free text, are left out of every one, and so is the reason
+    the model did not review a term when calling it failed, which ends with the model server's words
+    (``model_failure``, ``vocab/mapper.py``; the shareable report never shows a model error's text):
+    the whole rationale that holds it is replaced, wherever it stands."""
     out, n = [], 0
     for d in decisions:
         update: dict[str, Any] = {"review_note": ""}
+        if model_failed_review(d.rationale):
+            update["rationale"] = MODEL_FAILED_NOTE
         if d.frequency < min_cell_count:
             n += 1
             update.update(source_code=f"(rare term {n}, withheld)", source_name="", rationale="", candidates=[])
@@ -215,6 +268,9 @@ def create_app(
 
     app = FastAPI(title="omop-agent", docs_url=None, redoc_url=None, openapi_url=None)
     signing_key = load_secret_key(data_dir, secret_key)
+    users.check_path(for_write=True)  # a link to nothing, or one the app will not write through (every sign-out writes)
+    users.list()  # stops the start on a file that cannot be read, and learns whether accounts exist
+    narrow_file_mode(data_dir / "access.jsonl")  # users.json is narrowed at each read, by UserStore
     app.add_middleware(
         SessionMiddleware,
         secret_key=signing_key,
@@ -239,14 +295,34 @@ def create_app(
     app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
 
     # ---- helpers -----------------------------------------------------------------------
-    def access_log(event: str, **fields: Any) -> None:
-        record = {"ts": utcnow().isoformat(), "event": event, **fields}
-        fd = os.open(data_dir / "access.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        with os.fdopen(fd, "a") as fh:
-            fh.write(json.dumps(record) + "\n")
+    def access_log(event: str, **fields: Any) -> bool:
+        """Append an audit record. Never raises: a record that cannot be written is reported loudly
+        on stderr (event, user, address, error type) and False is returned, so a caller that must not
+        go on without its record (a successful sign-in) can refuse."""
+        path = data_dir / "access.jsonl"
+        try:
+            record = {"ts": utcnow().isoformat(), "event": event, **fields}
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "a") as fh:
+                if os.path.islink(path):
+                    narrow_file_mode(path)  # a link's target is not changed; say what to run
+                else:
+                    narrow_open_file(fh.fileno(), path)  # a rotation or restore may have widened it
+                fh.write(json.dumps(record) + "\n")
+            return True
+        except Exception as e:  # noqa: BLE001 - reported below, and the caller decides what follows
+            logging.getLogger(__name__).error(
+                "audit record not written to %s: event=%s user=%s ip=%s error=%s%s", path, event,
+                fields.get("user", "-"), fields.get("ip", "-"), type(e).__name__,
+                f" ({e.strerror})" if getattr(e, "strerror", None) else "",
+                exc_info=not isinstance(e, OSError),  # an OSError is described by its strerror; a bug needs its traceback
+            )
+            return False
 
     def current_user(request: Request) -> User | None:
-        s = request.session
+        return session_user(request.session)
+
+    def session_user(s: Any) -> User | None:
         name = s.get("user")
         if not name:
             return None
@@ -282,7 +358,8 @@ def create_app(
         request.session.setdefault("flash", []).append([kind, message])
 
     def render(request: Request, name: str, status_code: int = 200, **ctx: Any) -> HTMLResponse:
-        ctx.setdefault("user", current_user(request))
+        if "user" not in ctx:  # not read when given: the page shown while the accounts cannot be read passes None
+            ctx["user"] = current_user(request)
         ctx["csrf"] = csrf_token(request.session)
         ctx["flashes"] = request.session.pop("flash", [])
         return templates.TemplateResponse(request, name, ctx, status_code=status_code)
@@ -341,9 +418,35 @@ def create_app(
     async def login_required(request: Request, exc: LoginRequired):
         return redirect("/login?" + urlencode({"next": exc.next_path}))
 
+    unavailable_logged: list = []  # [when, reason, recoveries] of the last "accounts cannot be read" line
+
+    def accounts_unavailable(request: Request, exc: AccountsUnavailable) -> HTMLResponse:
+        """Every page while the accounts file cannot be read: 503 with a fixed sentence (the path and the
+        reason go to the server log, again when the reason changes or the file was readable in between, and
+        at most once a minute otherwise),
+        no sign-in form, and a sign-out for a browser that may still hold a session, which is neither
+        shown as signed in nor as signed out."""
+        now, key = time.monotonic(), [str(exc), users.recoveries]
+        # a failure read before a recovery was logged is not logged after it: the log's last word stays true
+        stale = exc.recoveries is not None and exc.recoveries < key[1]
+        if not stale and (not unavailable_logged or key != unavailable_logged[1:] or now - unavailable_logged[0] >= 60):
+            unavailable_logged[:] = [now, *key]
+            logging.getLogger(__name__).error(
+                "every page answers 503 until the accounts file is repaired (logged again when the reason "
+                "changes, otherwise at most once a minute): %s", key[0],
+            )
+        return render(request, "unavailable.html.j2", status_code=503, user=None,
+                      signed_in=bool(request.session.get("user")))
+
+    @app.exception_handler(AccountsUnavailable)
+    async def accounts_unavailable_page(request: Request, exc: AccountsUnavailable):
+        return await run_in_threadpool(accounts_unavailable, request, exc)
+
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, exc: HTTPException):
         titles = {403: "Not allowed", 404: "Not found", 409: "Project not usable"}
+        # An AccountsUnavailable raised while rendering this page reaches the handler above: Starlette
+        # wraps each route's exception handling inside the app-wide one.
         return await run_in_threadpool(
             render, request, "error.html.j2", status_code=exc.status_code,
             title=titles.get(exc.status_code, "Something went wrong"), message=str(exc.detail),
@@ -360,9 +463,10 @@ def create_app(
 
     @app.get("/login")
     def login_page(request: Request, next: str = "/"):
+        nxt = safe_next(next)
         if current_user(request):
-            return redirect(safe_next(next))
-        return render(request, "login.html.j2", next=safe_next(next), no_users=not users.list())
+            return redirect(nxt)
+        return render(request, "login.html.j2", next=nxt, no_users=not users.list())
 
     @app.post("/login")
     async def login(request: Request):
@@ -374,28 +478,52 @@ def create_app(
         name = typed if USERNAME.match(typed) else ""  # anything else is never logged or echoed
         password = form.get("password", "")
         ip = request.client.host if request.client else "?"
-        device = device_id(signing_key, request.cookies.get(DEVICE_COOKIE), users.get(name)) if name else None
+        who = name or "(not a user name)"
+        try:
+            if name:
+                device = device_id(signing_key, request.cookies.get(DEVICE_COOKIE), users.get(name))
+            else:  # read anyway, before the sign-in limit: during an outage every sign-in gets the outage page
+                users.list()
+                device = None
+        except BaseException as e:  # a broken accounts file: nothing has begun, so nothing to release
+            access_log("login_error", user=who, ip=ip, error=type(e).__name__)
+            raise
         keys = throttle.keys(name or "?", ip, device)
         nxt = safe_next(form.get("next"))
-        if throttle.blocked(*keys):
-            access_log("login_blocked", user=name or "(not a user name)", ip=ip)
+        verdict = throttle.attempt(*keys)
+        if verdict != "ok":
+            busy = verdict == "busy"  # no lockout: only sign-ins still being checked fill the limit
+            access_log("login_busy" if busy else "login_blocked", user=who, ip=ip)
             return render(
                 request, "login.html.j2", status_code=429, next=nxt, username=name,
-                error="Too many failed sign-ins. Wait 15 minutes and try again.",
+                error=(
+                    "Too many sign-ins are being checked at once. Try again in a moment." if busy
+                    else "Too many failed sign-ins. Wait 15 minutes and try again."
+                ),
             )
-        user = users.authenticate(name or "-", password[:PASSWORD_MAX])
+        try:
+            user = users.authenticate(name or "-", password[:PASSWORD_MAX])
+        except BaseException as e:
+            throttle.release(*keys)  # an attempt that raised is neither a failure nor a success
+            access_log("login_error", user=who, ip=ip, error=type(e).__name__)
+            raise
         if user is None or len(password) > PASSWORD_MAX:
             throttle.failure(*keys)
-            access_log("login_failed", user=name or "(not a user name)", ip=ip)
+            access_log("login_failed", user=who, ip=ip)
             return render(
                 request, "login.html.j2", status_code=401, next=nxt, username=name,
                 error="Wrong user name or password.",
             )
         throttle.success(*keys)
+        if not access_log("login", user=user.name, ip=ip):
+            # No session without its audit record.
+            return render(
+                request, "login.html.j2", status_code=503, next=nxt, username=name,
+                error="Sign-in is unavailable: the audit log cannot be written. Ask the administrator.",
+            )
         request.session.clear()
         request.session.update({"user": user.name, "epoch": user.epoch, "iat": time.time()})
         csrf_token(request.session)
-        access_log("login", user=user.name, ip=ip)
         response = redirect(nxt)
         response.set_cookie(
             DEVICE_COOKIE, device_cookie(signing_key, user), max_age=DEVICE_MAX_AGE_S, path="/login",
@@ -409,11 +537,29 @@ def create_app(
         return await run_in_threadpool(_logout, request)
 
     def _logout(request: Request):
-        user = current_user(request)
+        # This browser is signed out first, whatever the account store does; the store is read
+        # (for the audit record and to end the account's other sessions) only afterwards.
+        before = dict(request.session)
+        ip = request.client.host if request.client else "?"
         request.session.clear()
-        if user:
-            users.sign_out_everywhere(user.name)  # a copied session cookie stops working too
-            access_log("logout", user=user.name, ip=request.client.host if request.client else "?")
+        name = before.get("user")
+        if name:
+            try:
+                user = session_user(before)
+                if user:
+                    users.sign_out_everywhere(user.name)  # a copied session cookie stops working too
+                    access_log("logout", user=user.name, ip=ip)
+            except Exception as e:  # noqa: BLE001 - reported, and shown to the user below
+                logging.getLogger(__name__).error(
+                    "sign-out of %s from %s: the account's other sessions were not ended: %s", name, ip,
+                    type(e).__name__,
+                )
+                flash(
+                    request, "error",
+                    "You are signed out in this browser, but your other sessions could not be ended. "
+                    "Tell the administrator.",
+                )
+                access_log("logout_partial", user=name, ip=ip, error=type(e).__name__)
         return redirect("/login")
 
     # ---- projects ----------------------------------------------------------------------
@@ -520,7 +666,7 @@ def create_app(
         ws = proj.ws
         ctx: dict[str, Any] = {"project": proj, "gate": gate_state(ws, "design"), "spec": None, "spec_error": None,
                                "key_sources": {"person": [], "visit": []}, "rules": [],
-                               "tables": {"mapped": [], "derived": [], "moved": []}}
+                               "tables": {"mapped": [], "derived": [], "moved": []}, "file_problems": []}
         if ws.spec_yaml.exists():
             text = ws.spec_yaml.read_text()
             ctx["spec_text"] = text
@@ -545,14 +691,19 @@ def create_app(
                     )
                 )
         issues_path = ws.root / "design_issues.json"
-        ctx["issues"] = _json_list(issues_path)
-        if not sees_run_text(user):  # a check's message can carry a database error (design/validate.py)
-            ctx["issues"] = [
-                {**{k: i.get(k) for k in ISSUE_VIEWER_FIELDS}, "message": WITHHELD_NOTE} if isinstance(i, dict) else {}
-                for i in ctx["issues"]
+        problems = ctx["file_problems"]
+        ctx["issues"] = _entries(_json_list(issues_path, problems), SpecIssue, issues_path.name, problems)
+        repairs = _json_list(ws.repairs_json, problems)
+        ctx["repairs"] = _entries(repairs, RepairAction, ws.repairs_json.name, problems)
+        if not sees_run_text(user):
+            ctx["issues"] = [  # a check's message can carry a database error (design/validate.py)
+                {**{k: i.get(k) for k in ISSUE_VIEWER_FIELDS}, "message": WITHHELD_NOTE}
+                for i in ctx["issues"] if _is_valid(SpecIssue, i)  # nothing of a check edited by hand
             ]
             ctx["gate"] = gate_for_viewer(ctx["gate"])
-        ctx["repairs"] = _json_list(ws.repairs_json)
+            # from the whole list, as the shareable report decides on the whole file: an entry that
+            # is not an object is a row marked not applied, and makes every row show its status only
+            ctx["repairs"] = repairs_for_viewer(repairs)
         return render(request, "spec.html.j2", user=user, tab="spec", **ctx)
 
     @app.post("/p/{pid}/spec/approve")
@@ -823,25 +974,112 @@ def create_app(
     def audit(request: Request, pid: str):
         user = need(request)
         proj = configured(project_or_404(pid))
-        events = []
+        events, skipped, unreadable = [], [], False
         sees = sees_run_text(user)
-        for e in reversed(proj.ws.read_audit()[-400:]):
+        log_path = proj.ws.audit_log
+        try:
+            recorded = proj.ws.read_audit(skipped)
+        except OSError as e:  # the page still answers, saying the log could not be read
+            recorded = []
+            cause = _unreadable_cause(log_path, e)
+            if cause is not None:  # None: removed while being read, shown as a missing log is
+                logging.getLogger(__name__).warning("%s could not be read: %s", log_path, cause)
+                unreadable = True
+        for e in reversed(recorded[-400:]):
             details = {k: v for k, v in e.items() if k not in {"ts", "event", "by"} | AUDIT_HIDDEN
-                       and (sees or k in AUDIT_VIEWER_FIELDS)}
+                       and (sees or (k in AUDIT_VIEWER_FIELDS and (k != "error_type" or is_type_name(v))))}
             text = json.dumps(details, ensure_ascii=False, default=str)
             events.append({"ts": e.get("ts"), "event": e.get("event"), "by": e.get("by"), "details": clip(text, 400)})
-        return render(request, "audit.html.j2", user=user, project=proj, events=events, tab="audit")
+        return render(request, "audit.html.j2", user=user, project=proj, events=events, tab="audit",
+                      skipped=len(skipped), unreadable=unreadable)
 
     return app
 
 
-def _json_list(path: Path) -> list:
-    """A JSON list from ``path``; empty when missing or unreadable (a page must still render)."""
+def _unreadable_cause(path: Path, error: OSError) -> str | None:
+    """Why reading ``path`` raised ``error``, for the server log: an error's type name, or "a link
+    to nothing"; None when the file is not there (never written, or removed while it was read),
+    which a page shows as missing. A FileNotFoundError on a path that is still there, or whose
+    presence cannot be checked, is a cause."""
+    if not isinstance(error, FileNotFoundError):
+        return type(error).__name__
     try:
-        data = json.loads(path.read_text())
-    except (FileNotFoundError, ValueError):
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return type(e).__name__
+    if stat.S_ISLNK(mode) and not os.path.exists(path):
+        return "a link to nothing"
+    return type(error).__name__
+
+
+def _read_work_file(path: Path, problems: list[str]) -> str | None:
+    """The text of ``path``, a file under ``work/``; None when it is missing, and also when it is
+    not a readable file or not UTF-8, which is then named in ``problems`` (a page must still
+    render; what is wrong is said, never the file's contents nor the error's text)."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        why = cause = "not valid UTF-8"
+    except OSError as e:
+        cause = _unreadable_cause(path, e)
+        if cause is None:
+            return None
+        why = "not a readable file"
+    logging.getLogger(__name__).warning("%s could not be read: %s", path, cause)
+    problems.append(f"{path.name} could not be read ({why}); it is not shown here.")
+    return None
+
+
+def _json_list(path: Path, problems: list[str]) -> list:
+    """A JSON list from ``path``; empty when it is missing, and also when it cannot be read (see
+    :func:`_read_work_file`), is not valid JSON or is not a list, which is then named in
+    ``problems``. Each item has any lone surrogate as U+FFFD; one nested too deeply for that is
+    None."""
+    text = _read_work_file(path, problems)
+    if text is None:
         return []
-    return data if isinstance(data, list) else []
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        why = "not valid JSON"
+    else:
+        if isinstance(data, list):
+            return [_readable(item) for item in data]
+        why = "not a list"
+    logging.getLogger(__name__).warning("%s could not be read: %s", path, why)
+    problems.append(f"{path.name} could not be read ({why}); it is not shown here.")
+    return []
+
+
+def _readable(item: Any) -> Any:
+    """``item`` with any lone surrogate as U+FFFD (it cannot be sent in a page), or None when it
+    is nested too deeply to go through."""
+    try:
+        return without_lone_surrogates(item)
+    except RecursionError:
+        return None
+
+
+def _is_valid(model: type, entry: Any) -> bool:
+    """Whether ``entry`` validates as ``model`` (a RepairAction or a SpecIssue)."""
+    try:
+        model.model_validate(entry)
+    except ValidationError:
+        return False
+    return True
+
+
+def _entries(entries: list, model: type, name: str, problems: list[str]) -> list[dict[str, Any]]:
+    """The ``entries`` of the file ``name`` that are objects (a list or a number has nothing to
+    show); how many are not valid ``model``s (a file edited by hand) is said in ``problems``,
+    never what they hold. Callers decide what of an invalid object a role sees."""
+    bad = sum(not _is_valid(model, entry) for entry in entries)
+    if bad:
+        problems.append(f"{bad} entr{'y' if bad == 1 else 'ies'} of {name} {'is' if bad == 1 else 'are'} not valid "
+                        "(edited by hand?).")
+    return [e for e in entries if isinstance(e, dict)]
 
 
 def _choices(d: MappingDecision, results: list[ConceptCandidate] | None) -> list[ConceptCandidate]:
