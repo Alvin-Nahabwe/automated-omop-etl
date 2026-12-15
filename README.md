@@ -429,7 +429,8 @@ says whether it is counted, so a model can make a counted edit in a round of its
 `count_records` answers an error of its count's SQL (a filter value its column cannot read) with one
 fixed text (`repair_count_failed` in the audit log, the error's type only). In its `like` filter,
 `%` and `_` are the only wildcards: every other character, a backslash included, matches itself. The shareable report lists an edit that was not applied without
-its expression or rationale, and a repair run without the model's summary. Nothing under `work/`
+its expression or rationale, and a repair run without the model's summary; the web app's spec page
+shows viewers such an edit the same way. Nothing under `work/`
 changes shape; `reverted` keeps its type and now
 also covers dropped edits, which an earlier version would read as rolled back. Not run: an upgrade
 of an existing install; checked with the test suite and the offline demo.

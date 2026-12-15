@@ -47,7 +47,7 @@ from ..db import Schemas, connect
 from ..textclip import clip
 from ..design.render import build_rules, tables_filled
 from ..etl.compiler import key_sources
-from ..models import ConceptCandidate, DQReport, ETLSpec, MappingDecision
+from ..models import ConceptCandidate, DQReport, ETLSpec, MappingDecision, RepairAction
 from ..report.inspection import small_cell
 from ..runlock import RunInProgress, run_lock
 from ..vocab.review import import_review, update_review_row
@@ -149,6 +149,33 @@ def gate_for_viewer(gate: Any, sees: bool = False) -> Any:
     if sees or gate.approval is None or not gate.approval.note:
         return gate
     return gate.model_copy(update={"approval": gate.approval.model_copy(update={"note": ""})})
+
+
+UNAPPLIED_NOTE = "Withheld: this edit was not applied. Reviewers and operators can see it."
+REPAIR_VIEWER_FIELDS = ("iteration", "target_table", "target_field", "trigger")  # of a repairs.json entry
+
+
+def repairs_for_viewer(entries: list[Any]) -> list[dict[str, Any]]:
+    """The repair agent's edits as viewers see them, never more than the shareable report shows
+    (``_repairs_section``, ``report/inspection.py``): an edit that was not applied is shown without
+    its expression and its rationale. Stricter where the two differ: only a JSON ``false`` counts as
+    applied, and an entry that is not a valid ``RepairAction`` (a file edited by hand) is shown as
+    not applied, with nothing of it."""
+    withheld = {"reverted": True, "change": UNAPPLIED_NOTE, "rationale": ""}
+    out: list[dict[str, Any]] = []
+    for e in entries:
+        try:
+            action = RepairAction.model_validate(e)
+        except ValidationError:
+            out.append(dict(withheld))
+            continue
+        row = {k: getattr(action, k) for k in REPAIR_VIEWER_FIELDS}
+        if e.get("reverted") is False:
+            row.update(reverted=False, change=action.change, rationale=action.rationale)
+        else:
+            row.update(withheld)
+        out.append(row)
+    return out
 
 
 def decisions_for_viewer(decisions: list[Any], min_cell_count: int) -> list[Any]:
@@ -642,13 +669,14 @@ def create_app(
                 )
         issues_path = ws.root / "design_issues.json"
         ctx["issues"] = _json_list(issues_path)
-        if not sees_run_text(user):  # a check's message can carry a database error (design/validate.py)
-            ctx["issues"] = [
+        ctx["repairs"] = _json_list(ws.repairs_json)
+        if not sees_run_text(user):
+            ctx["issues"] = [  # a check's message can carry a database error (design/validate.py)
                 {**{k: i.get(k) for k in ISSUE_VIEWER_FIELDS}, "message": WITHHELD_NOTE} if isinstance(i, dict) else {}
                 for i in ctx["issues"]
             ]
             ctx["gate"] = gate_for_viewer(ctx["gate"])
-        ctx["repairs"] = _json_list(ws.repairs_json)
+            ctx["repairs"] = repairs_for_viewer(ctx["repairs"])  # as the shareable report shows them
         return render(request, "spec.html.j2", user=user, tab="spec", **ctx)
 
     @app.post("/p/{pid}/spec/approve")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import csv
+import json
 import os
 import re
 import shutil
@@ -369,8 +370,46 @@ def test_spec_page_shows_repair_agent_edits_that_were_not_applied(site, name):
     page = client.get("/p/demo/spec").text
     rows = re.findall(r"<tr><td class=\"n\">\d+</td>.*?</tr>", page, re.S)
     assert any("kept change" in r and ">applied<" in r for r in rows), rows
-    assert any("dropped change" in r and ">not applied<" in r for r in rows), rows
+    assert any(">not applied<" in r and ("dropped change" in r) == (name != "vera") for r in rows), rows
     assert "<th>Status</th>" in page
+
+
+@pytest.mark.parametrize("name, sees", [("vera", False), ("rita", True), ("olive", True)])
+def test_viewers_see_no_more_of_an_edit_that_was_not_applied_than_the_shareable_report(site, name, sees):
+    """The shareable report leaves out the expression and the rationale of an edit that was not
+    applied (``_repairs_section``, ``report/inspection.py``), and viewers get only that report; the
+    spec page shows them no more of it. An entry whose ``reverted`` is not a plain false, from a file
+    edited by hand, is shown to them as not applied too, and so is an entry that is not a valid edit,
+    with nothing of it. Applied edits, the trigger and the round are shown to every role, as in the
+    shareable report."""
+    client, ws, *_ = site
+    entries = [
+        {"iteration": 1, "target_table": "person", "target_field": "gender_concept_id", "change": "KEPT-EXPR",
+         "rationale": "KEPT-WHY", "trigger": "TRIG-1", "reverted": False},
+        {"iteration": 2, "target_table": "visit_occurrence", "target_field": "visit_start_date",
+         "change": "GONE-EXPR", "rationale": "GONE-WHY", "trigger": "TRIG-2", "reverted": True},
+        {"iteration": 3, "target_table": "death", "change": "ODD-EXPR", "rationale": "ODD-WHY", "trigger": "TRIG-3",
+         "reverted": "no"},
+        {"iteration": 4, "target_table": "death", "change": "MISSING-EXPR", "rationale": "MISSING-WHY",
+         "trigger": "TRIG-4"},
+        {"iteration": "five", "target_table": "death", "change": "BAD-EXPR", "rationale": "BAD-WHY",
+         "trigger": {"BAD-TRIG": 1}, "reverted": True},
+        "not an entry",
+    ]
+    ws.repairs_json.write_text(json.dumps(entries))
+    login(client, name)
+    page = client.get("/p/demo/spec").text
+    assert "KEPT-EXPR" in page and "KEPT-WHY" in page
+    assert all(f"TRIG-{i}" in page for i in range(1, 5))
+    for withheld in ("GONE-EXPR", "GONE-WHY", "ODD-EXPR", "ODD-WHY", "MISSING-EXPR", "MISSING-WHY",
+                     "BAD-EXPR", "BAD-WHY", "BAD-TRIG"):
+        assert (withheld in page) == sees, withheld
+    if not sees:
+        table = page.split("Changes made by the repair agent", 1)[1].split("</table>", 1)[0]
+        rows = re.findall(r"<tr><td class=\"n\">.*?</tr>", table, re.S)
+        assert len(rows) == 6, rows
+        assert sum(">not applied<" in r for r in rows) == 5 and sum(">applied<" in r for r in rows) == 1, rows
+        assert "None" not in table
 
 
 def test_spec_page_shows_key_sources_and_dedup_order(site):
