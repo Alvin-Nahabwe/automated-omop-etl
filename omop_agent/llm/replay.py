@@ -91,7 +91,8 @@ class ReplayLLM(LLMClient):
                     # only); a log that cannot be written never takes the stop's place
                     self._log_ended_call(stop, stage=stage, key=key, kind="agent", system=system, prompt=prompt,
                                          response="", started=started, tool_calls=calls,
-                                         error=str(stop) if isinstance(stop, ToolStopped) else "stopped by a tool")
+                                         error=str(stop) if isinstance(stop, ToolStopped) else "stopped by a tool",
+                                         error_type=type(stop).__name__)
                     raise
                 except Exception as e:  # as in a live run: errors go back to the model as text
                     result = f"ERROR: {type(e).__name__}: {e}"

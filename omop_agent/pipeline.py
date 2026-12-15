@@ -30,6 +30,7 @@ from .db import Schemas, connect, short_error
 from .textclip import clip
 from .fsutil import atomic_write_text
 from .llm import LLMClient, make_llm
+from .llm.base import model_error_type
 from .models import DQReport, ETLRunResult, ETLSpec, MappingDecision, SourceAnnotations, SourceProfile, TableLoadResult
 from .workspace import Workspace
 
@@ -64,6 +65,14 @@ class PipelineStopped(Exception):
     def __init__(self, message: str, stage: str | None = None):
         super().__init__(message)
         self.stage = stage
+
+
+def _error_kind(e: BaseException) -> dict[str, Any]:
+    """What a failed stage's record says of its error besides the text: whether a model error failed
+    it, and the type (the model error's, if one did). The shareable report shows a model error by
+    that type only, and a stage error recorded without ``model_error`` not at all."""
+    model = model_error_type(e)
+    return {"error_type": model or type(e).__name__, "model_error": model is not None}
 
 
 class SpecInvalid(Exception):
@@ -212,7 +221,7 @@ class Pipeline:
             # a database error's str() carries the statement excerpt (LINE/QUERY/CONTEXT), with the
             # literals of the SQL that failed; viewers see the stage state and the audit log
             error = short_error(e)  # a database error without its statement excerpt (the SQL's literals)
-            self.ws.mark(stage, "failed", error=clip(error, 500))
+            self.ws.mark(stage, "failed", error=clip(error, 500), **_error_kind(e))
             self.ws.audit("stage_failed", stage=stage, error=clip(error, 2000))
             raise
         self.ws.mark(stage, "done")
@@ -380,7 +389,8 @@ class Pipeline:
                 return check.spec  # type: ignore[return-value]
             self.log(f"  {self.ws.spec_yaml.name} changed during the review: checking it again")
             self.ws.audit("design_changed_during_review")
-        self.ws.mark("design", "failed", error=f"{self.ws.spec_yaml.name} changed during review; run again")
+        self.ws.mark("design", "failed", error=f"{self.ws.spec_yaml.name} changed during review; run again",
+                     error_type="SpecInvalid", model_error=False)
         raise SpecInvalid(f"{self.ws.spec_yaml.name} changed during review; run again once it is no longer being edited.")
 
     def _design_check(self):
@@ -407,7 +417,8 @@ class Pipeline:
         # the stage state is shown on the project page and in the report (the shareable one too):
         # the count and what to do, not the validator's text, which the design page lists
         self.ws.mark("design", "failed", error=f"{len(check.blocking)} problem(s) in {self.ws.spec_yaml.name} "
-                                                 "(see the design page or design_issues.json); fix it or redraft it")
+                                                 "(see the design page or design_issues.json); fix it or redraft it",
+                     error_type="SpecInvalid", model_error=False)
         self.ws.audit("design_blocked", errors=[str(i) for i in check.blocking])
         raise SpecInvalid(message)
 
@@ -885,7 +896,8 @@ class Pipeline:
                     # other error: the repair runs outside a stage of its own, so it is the quality
                     # stage's loop that stops, and the stage is marked failed as _run_stage does
                     error = short_error(e)
-                    for record in (lambda: self.ws.mark("quality", "failed", error=clip(error, 500)),
+                    kind = _error_kind(e)
+                    for record in (lambda: self.ws.mark("quality", "failed", error=clip(error, 500), **kind),
                                    lambda: self.ws.audit("stage_failed", stage="quality", error=clip(error, 2000),
                                                          during="repair")):
                         try:

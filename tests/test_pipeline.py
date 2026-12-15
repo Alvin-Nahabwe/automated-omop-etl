@@ -1198,6 +1198,8 @@ def test_a_refused_credential_or_a_stopped_tool_in_the_repair_marks_the_stage_fa
     assert p.ws.stage_status("quality") == "failed"
     [event] = [x for x in p.ws.read_audit() if x["event"] == "stage_failed"]
     assert event["stage"] == "quality" and str(exc) in event["error"]
+    info = p.ws.state()["stages"]["quality"]  # whether a model error failed it, and its type
+    assert info["model_error"] is (error == "refused") and info["error_type"] == type(exc).__name__
 
 
 def test_a_repair_check_that_takes_too_long_ends_the_repair_loop_and_the_run_goes_on(tmp_path, monkeypatch):
@@ -1281,3 +1283,36 @@ def test_a_repair_stop_whose_log_line_cannot_be_written_still_lets_the_run_go_on
     assert not [x for x in p.ws.read_audit() if x["event"] == "stage_failed"]
     assert any("repair loop ends" in r.getMessage() and "OSError" in r.getMessage() for r in caplog.records), (
         [r.getMessage() for r in caplog.records])
+
+
+def test_a_failed_stage_records_whether_a_model_error_failed_it(tmp_path):
+    """A stage's failure says whether a model error failed it, found through the errors that caused
+    the one raised (the design stage raises its own error from the model's), and that error's type;
+    the shareable report shows a model error by that type only."""
+    from omop_agent.config import ProjectConfig
+    from omop_agent.design.designer import _need_llm
+    from omop_agent.llm import LLMUnavailable
+    from omop_agent.llm.replay import ReplayMissing
+
+    cfg = ProjectConfig.model_validate({"name": "x", "workdir": str(tmp_path / "w"),
+                                        "source": {"type": "csv", "path": str(tmp_path)},
+                                        "target": {"url": "postgresql://unused"},
+                                        "llm": {"provider": "replay", "replay_dir": str(tmp_path)}})
+    p = Pipeline(cfg, log=lambda _m: None)
+
+    def raises(error: BaseException):
+        def fn():
+            try:
+                raise error
+            except LLMUnavailable as e:
+                raise _need_llm(e) from e
+        return fn
+
+    for stage, error, model, kind in (("design", LLMUnavailable("server down"), True, "LLMUnavailable"),
+                                      ("annotate", ReplayMissing("no recording"), True, "ReplayMissing"),
+                                      ("build", RuntimeError("a database error"), False, "RuntimeError")):
+        with pytest.raises(RuntimeError):
+            p._run_stage(stage, raises(error))
+        info = p.ws.state()["stages"][stage]
+        assert info["status"] == "failed" and info["error"]
+        assert info["model_error"] is model and info["error_type"] == kind, info

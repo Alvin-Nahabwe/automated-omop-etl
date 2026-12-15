@@ -392,7 +392,7 @@ def _timeline(stages: dict[str, dict[str, Any]], audit: list[dict[str, Any]], ro
         if info is None:
             rows.append({"stage": name, "status": "not run", "at": "", "details": ""})
             continue
-        rest = {k: v for k, v in info.items() if k not in ("status", "at")}
+        rest = {k: v for k, v in info.items() if k not in ("status", "at", "error_type", "model_error")}
         status = str(info.get("status", "unknown"))
         rows.append({"stage": name, "status": status, "at": fmt_dt(info.get("at")), "details": _kv(rest)})
     return {"stages": rows, "has_state": bool(stages)}
@@ -1443,6 +1443,8 @@ def collect_report_data(
     repairs = _load(ws.repairs_json, _model_list(RepairAction), problems)
     stages = _read_state(ws, problems)
     audit = _read_audit(ws, problems)
+    if shareable:  # before any section reads them
+        stages, audit = _withhold_model_errors(stages, audit)
 
     cdm: dict[str, Any] | None = None
     cdm_note = "No database connection was given, so the loaded CDM was not characterised."
@@ -1510,6 +1512,46 @@ def collect_report_data(
         "problems": problems,
     }
     return _redact_errors(data) if shareable else data
+
+
+# In the shareable report a model error is shown by its type and these words: the model server's
+# message can quote the request it answered.
+MODEL_ERROR_WITHHELD = "its message is left out of this copy"
+# A failed stage recorded by an earlier version, which did not record whether a model error failed it.
+OLDER_ERROR_WITHHELD = "the message is left out of this copy (recorded by an earlier version)"
+
+
+# The audit events whose field holds a model error's message, and the type of that error.
+_MODEL_ERROR_EVENTS = {"repair_error": ("error", "LLMError"), "repair_skipped": ("reason", "LLMUnavailable")}
+
+
+def _model_error(error_type: Any) -> str:
+    return f"{_short(str(error_type), 80) if error_type else 'model error'}: {MODEL_ERROR_WITHHELD}"
+
+
+def _withhold_model_errors(
+    stages: dict[str, dict[str, Any]], audit: list[dict[str, Any]]
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """For the shareable report: the stage states and audit events with every model error shown by
+    its type only. A stage's error is kept (for the database redaction) only when its record says a
+    model error did not fail it (``model_error: false``); an earlier version's record says neither."""
+    shown: dict[str, dict[str, Any]] = {}
+    for name, info in stages.items():
+        if info.get("error") and info.get("model_error") is not False:
+            error = _model_error(info.get("error_type")) if info.get("model_error") is True else OLDER_ERROR_WITHHELD
+            info = {**info, "error": error}
+        shown[name] = info
+    events: list[dict[str, Any]] = []
+    for e in audit:
+        kind = e.get("event")
+        if kind in _MODEL_ERROR_EVENTS:
+            field, error_type = _MODEL_ERROR_EVENTS[kind]
+            if e.get(field):
+                e = {**e, field: _model_error(error_type)}
+        elif kind == "llm_call" and e.get("error"):
+            e = {**e, "error": _model_error(e.get("error_type"))}
+        events.append(e)
+    return shown, events
 
 
 # Report fields that can carry database error text, which may quote record values.

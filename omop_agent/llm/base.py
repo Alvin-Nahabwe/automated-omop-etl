@@ -66,6 +66,22 @@ class LLMCredentialsRefused(RuntimeError):
     setting that holds the credential, never its value."""
 
 
+MODEL_ERRORS = (LLMError, LLMUnavailable, LLMCredentialsRefused)
+
+
+def model_error_type(e: BaseException) -> str | None:
+    """The type of the model error that ``e`` is, or that caused it (``__cause__``, else
+    ``__context__``, followed to the end); None when no model error is among them."""
+    seen: set[int] = set()
+    cur: BaseException | None = e
+    while cur is not None and id(cur) not in seen:
+        if isinstance(cur, MODEL_ERRORS):
+            return type(cur).__name__
+        seen.add(id(cur))
+        cur = cur.__cause__ or cur.__context__
+    return None
+
+
 @dataclass
 class AgentTool:
     """A function the agent may call. ``fn`` receives the validated input model, returns text."""
@@ -137,6 +153,7 @@ class LLMClient(ABC):
         tool_calls: list[dict[str, Any]] | None = None,
         transcript: list[dict[str, Any]] | None = None,
         error: str | None = None,
+        error_type: str | None = None,
     ) -> None:
         if self.workspace is None:
             return
@@ -175,6 +192,7 @@ class LLMClient(ABC):
             usage=usage or {},
             n_tool_calls=len(tool_calls or []),
             error=error,
+            **({"error_type": error_type} if error_type else {}),  # what the shareable report shows of it
             record=str(path.relative_to(self.workspace.root)),
         )
 

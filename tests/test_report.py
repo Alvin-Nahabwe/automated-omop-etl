@@ -1023,3 +1023,68 @@ def test_the_repair_log_tells_a_run_stop_from_a_failed_dry_run(full_ws):
         for i, e in events.items():
             assert "not kept" in e["detail"], e
             assert ("repair loop ended" in e["detail"]) == (i == 96), e
+
+
+def test_shareable_report_shows_model_errors_by_type_only(full_ws):
+    """A model server's error message can quote the request it rejected: in the shareable report
+    (both files, by the real builder) every field built from a model error shows the error's type
+    and a fixed sentence, for records written now and records of earlier versions (no type). The
+    full report keeps every message, so each seed is shown to reach its sink. A database error keeps
+    its redaction. Fails if any one of the guards in ``_withhold_model_errors`` is removed."""
+    from omop_agent.report.inspection import MODEL_ERROR_WITHHELD, OLDER_ERROR_WITHHELD
+
+    cfg, ws = full_ws
+    seeds = {
+        # state.json: a stage failed by a model error (here wrapped, as the design stage wraps one)
+        "stage": "SENTstagemodel1",
+        # state.json: a failed stage recorded by an earlier version (no error type)
+        "older stage": "SENTstageolder2",
+        # audit.jsonl: repair_error (an LLMError's text) and repair_skipped (an LLMUnavailable's)
+        "repair_error": "SENTrepairerror3",
+        "repair_skipped": "SENTrepairskip4",
+        # audit.jsonl: a model call that failed, with its type and as an earlier version wrote it
+        "llm_call": "SENTllmcall5",
+        "older llm_call": "SENTllmolder6",
+        # state.json: the quality stage, failed by a model error during the repair loop
+        "quality stage": "SENTquality8",
+        # audit.jsonl: the summary of a repair run the model failed part-way
+        "repair summary": "SENTsummary9",
+    }
+    ws.mark("design", "failed", error=f"Designing the ETL needs an LLM ({seeds['stage']} design/plan: the model "
+            "server answered HTTP 400)", error_type="LLMUnavailable", model_error=True)
+    ws.mark("vocab_map", "failed", error=f"vocab_map/batch:1: {seeds['older stage']} the model server answered "
+            "HTTP 400")
+    ws.audit("repair_error", iteration=3, error=f"repair/iteration:3: {seeds['repair_error']} the model server "
+             "answered HTTP 400")
+    ws.audit("repair_skipped", iteration=4, reason=f"repair/iteration:4: {seeds['repair_skipped']} could not "
+             "connect", trigger="etl:person")
+    ws.audit("llm_call", stage="design", key="death", seconds=1.0, usage={}, error_type="LLMError",
+             error=f"design/death: {seeds['llm_call']} the model server answered HTTP 400", provider="x", model="y")
+    ws.audit("llm_call", stage="design", key="visit", seconds=1.0, usage={},
+             error=f"design/visit: {seeds['older llm_call']} the model server answered HTTP 400", provider="x",
+             model="y")
+    ws.mark("quality", "failed", error=f"{seeds['quality stage']} the model server refused the credentials",
+            error_type="LLMCredentialsRefused", model_error=True)
+    ws.audit("repair", iteration=5, actions=0, trigger="etl:person",
+             summary=f"(the repair agent stopped with an error: {seeds['repair summary']} HTTP 400)")
+    # a database error recorded now keeps its redaction: the value goes, the message stays
+    ws.mark("build", "failed", error='invalid input syntax for type integer: "SENTdbvalue7"', error_type="DataError",
+            model_error=False)
+
+    full = [p.read_text() for p in build_report(cfg, ws)]
+    share = [p.read_text() for p in build_report(cfg, ws, shareable=True)]
+    not_reached = sorted({name for name, s in seeds.items() for t in full if s not in t})
+    leaked = sorted({name for name, s in seeds.items() for t in share if s in t})
+    assert not not_reached, not_reached
+    assert not leaked, leaked
+    for text in share:
+        assert f"LLMUnavailable: {MODEL_ERROR_WITHHELD}" in text  # the stage, in the timeline and the verdict
+        assert OLDER_ERROR_WITHHELD in text  # the stage an earlier version recorded
+        assert f"LLMCredentialsRefused: {MODEL_ERROR_WITHHELD}" in text  # the quality stage
+        assert f"error: LLMError: {MODEL_ERROR_WITHHELD}" in text  # repair_error
+        assert f"skipped: LLMUnavailable: {MODEL_ERROR_WITHHELD}" in text  # repair_skipped
+        assert f"LLMError: {MODEL_ERROR_WITHHELD}" in text  # the model call with its type
+        assert f"model error: {MODEL_ERROR_WITHHELD}" in text  # the model call an earlier version recorded
+        assert "invalid input syntax for type integer" in text and "SENTdbvalue7" not in text
+    for text in full:  # the full report is as it was: the new fields are not shown
+        assert "SENTdbvalue7" in text and "model_error" not in text and "error_type" not in text
