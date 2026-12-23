@@ -234,7 +234,7 @@ The prototype has been checked by its author in a browser. **It has not been tes
 | Excluded | Reason |
 |---|---|
 | Hosting patient data for other institutions | Contradicts keeping data on site; adds legal and operational duties that nobody has agreed to |
-| ATLAS registration and Achilles results | The first release ends at a CDM that is ready to hand over. The owner asked for the whole path "up to ATLAS", so this is a real reduction and is decision 8 in [README.md](README.md) |
+| ATLAS registration, and Achilles results as part of each release | The optional R image keeps producing Achilles results on request. The first release ends at a CDM that is ready to hand over. The owner asked for the whole path "up to ATLAS", so this is a real reduction and is decision 8 in [README.md](README.md) |
 | Members per project | One installation per group until S7 |
 | Building cohorts or rebuilding ATLAS | OHDSI maintains it. Hand over instead |
 | CDM v5.5 as target | v5.4 is supported by the tools checked, and 5.5 only adds to it |
@@ -261,7 +261,7 @@ Numbers are those of the [audit of 2026-12-08](../audit/2026-12-08-phase1-audit.
 | R8 Mapping and design quality come first; comment on them | Yes | S4, S6 |
 | R9 Upload a data dictionary | Yes. A CSV in S4, the full import in S5 | S4, S5 |
 | R10 Convention check before the quality step, as an error | **Differently.** A record whose concept belongs to another event table is moved there, which fixes the example given. Records already in `observation` are not moved out, and the built-in checks only report the other mismatches. S3 shows all of them before release | Today; S3 |
-| R11 Achilles and shared cohorts in ATLAS | Later. Cohorts stay in ATLAS | S8 |
+| R11 Achilles and shared cohorts in ATLAS | Achilles runs today through the optional R image; tying it to each release comes later. Cohorts stay in ATLAS | Today; S8 |
 | R12 Separate schemas, one shared vocabulary | Separate schemas are possible today. A shared, versioned vocabulary comes later | S8 |
 | R13 Network studies | Served by producing a standard CDM | n/a |
 | R14 Site chooses its database | **Declined for the target**, which stays PostgreSQL. Sources can be other databases | Section 13 |

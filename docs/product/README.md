@@ -80,7 +80,7 @@ Keep the engine, the single application and server-rendered pages. Change four t
 
 **MVP.** One institution takes one source from upload to a released CDM v5.4 on PostgreSQL in the browser, with a data owner, an OMOP lead and a terminology reviewer. Members per project come right after it; until then each group needs its own installation.
 
-**The MVP does not reach ATLAS or produce Achilles results.** You asked for the whole path, so this is a real reduction. It ends at a CDM that is ready to hand over, because a mapping mistake is cheaper to find before that point than inside ATLAS. [prd.md, section 14](prd.md#14-the-owners-requirements-one-by-one) goes through every requirement and says which ones we decline.
+**The MVP does not reach ATLAS.** Achilles results stay available through the optional R image, as today, but the MVP does not make them part of a release. You asked for the whole path, so this is a real reduction. It ends at a CDM that is ready to hand over, because a mapping mistake is cheaper to find before that point than inside ATLAS. [prd.md, section 14](prd.md#14-the-owners-requirements-one-by-one) goes through every requirement and says which ones we decline.
 
 Also excluded: hosted patient data, cohort building, other target databases, free text, FHIR and OpenMRS intake, live co-editing, unattended AI approval, and sharing data between institutions.
 
@@ -131,7 +131,7 @@ Everything after S2 depends on it.
 - **Whether anyone needs this rather than Data2Evidence.** We compared source code, not use.
 - **Whether tooling is what holds sites back.** The best published evidence names staff availability and data access behind many of the slowest conversions.
 - **How good the AI proposals are.** No real model answered a mapping or design request in this review; a small one was too slow on this machine. The demo replays written answers.
-- **Behaviour at real scale with a full Athena vocabulary.** Not tested. Nor were ATLAS, Achilles or DataQualityDashboard.
+- **Behaviour at real scale with a full Athena vocabulary.** Not tested, and neither was ATLAS. The official DataQualityDashboard and Achilles do run on the demo in CI, through the optional R image.
 - **Whether the new design works for people.** Only its author has used the prototype.
 
 [prd.md, section 12](prd.md#12-success-measures-and-validation) gives the test for each.

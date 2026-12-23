@@ -199,7 +199,7 @@ Sizes are relative. They are the author's judgement from reading the code and no
 
 Any slice may pick up the P2 findings it touches (`ETL-12`, `UX-4`, `UX-5`, `PRIV-6`, `PRIV-8`, `OPS-2` to `OPS-4`). `OPS-2`, a tested restore and tagged releases, is due before the first site that is not the owner's.
 
-Closes `ATL-1`; requirements REQ-21 and REQ-29. ATLAS registration for one named version pair (A9), with Achilles results produced for each release. Commissioning the optional R image comes first, because it was not verified here. One versioned vocabulary shared by several projects. Usagi import. A second reviewer. Release comparison. CDM v5.5. White Rabbit scan import. Database sources beyond those tested.
+Closes `ATL-1`; requirements REQ-21 and REQ-29. ATLAS registration for one named version pair (A9), with Achilles results produced for each release. The optional R image already produces them on the demo in CI; try it on a real-sized CDM first. One versioned vocabulary shared by several projects. Usagi import. A second reviewer. Release comparison. CDM v5.5. White Rabbit scan import. Database sources beyond those tested.
 
 ---
 

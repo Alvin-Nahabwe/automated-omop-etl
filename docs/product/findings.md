@@ -15,7 +15,8 @@ Assessed at commit `51dfa98` on 2026-12-23 with synthetic data only. **[Section 
 | Offline demo | Exit 0, `PASSED`, about 10 s |
 | Web app | Chromium, all three roles, review steps on, 1280 and 390 px; a 3,019-code project; a broken project file |
 | ETL against hand-worked answers | A 40-person source with 18 single defects and one combined; 14 less common CDM tables |
-| Not run | The R route (DataQualityDashboard, Achilles), ATLAS and WebAPI, Data2Evidence (source read only), a real Athena download, real patient data, real users |
+| Run in CI only | The R image: 2,384 official DataQualityDashboard checks on the demo (6 failed, none blocking) and a filled Achilles results table, in the `docker-r` job on the commit that added this review (`bd2be18`) |
+| Not run | ATLAS and WebAPI, Data2Evidence (source read only), a real Athena download, real patient data, real users |
 
 Five investigators worked separately on security, ETL correctness, AI use, architecture and published facts, and one more surveyed the alternatives. Their most serious claims were then run again before going in here; an entry says "run twice" where that happened. They are all AI agents from the same family, so their agreement is weaker than a second opinion from a person.
 
@@ -142,7 +143,7 @@ This repository is public. Entries on access and approvals describe the weakness
 
 ## 3. Coverage register
 
-Evidence: **D** demo or fixture run, **B** browser, **C** code read, **T** existing tests. Statuses are the mandate's.
+Evidence: **D** demo or fixture run, **B** browser, **C** code read, **T** existing tests, **CI** the repository's CI run. Statuses are the mandate's.
 
 | Capability | What a user needs | What exists and what was seen | Evidence | Status | Then |
 |---|---|---|---|---|---|
@@ -166,7 +167,7 @@ Evidence: **D** demo or fixture run, **B** browser, **C** code read, **T** exist
 | Build | Load the CDM | Reliable, repeatable, in place | D | Implemented but unsuitable | S3 |
 | Row account | Explain every difference | Retention per step after filters | D | Partially implemented | S2 |
 | Quality checks | Trust the structure | 585 on the demo, a built-in version of many DQD checks | D | Implemented and verified for structure | Keep; S2 |
-| DQD and Achilles in R | Standard results | Optional image | C | Blocked from assessment (no R, image not finished) | Test before S8 |
+| DQD and Achilles in R | Standard results | Optional R image. Both ran on the demo in CI; not run on this machine, and not on real data | CI | Implemented and verified on the demo | Keep; tie to a release in S8 |
 | Automatic repair | Get unstuck | Works on the demo's planted faults | D B | Implemented but unsuitable | S3 |
 | Report | Understand the result | Accurate and complete; very long | B D | Implemented and verified | Results page |
 | Shareable report | Share without small cells | Hides small counts; inherits PRIV-1 | B D | Partially implemented | S1 |
