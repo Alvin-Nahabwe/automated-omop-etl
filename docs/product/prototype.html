@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Auto-OMOP workspace prototype</title>
+<style>
+/* Tokens and base components are those of omop_agent/web/static/app.css, so a slice can lift them unchanged. */
+:root{color-scheme:light;--bg:#f4f4f1;--surface:#fcfcfb;--surface-2:#f0efeb;--text:#0b0b0b;--text-2:#52514e;--muted:#66655f;--border:#e2e1dc;--field:#8a8982;--code-bg:#eeede9;--link:#1c5cab;--accent:#1c5cab;--accent-text:#fff;--accent-tint:#e6eef8;--good:#0b7d0b;--warning:#8a5f00;--critical:#b92d2d;--good-tint:#e9f6e9;--warning-tint:#fdf4de;--critical-tint:#fbebeb}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#121211;--surface:#1a1a19;--surface-2:#222220;--text:#fff;--text-2:#c3c2b7;--muted:#a9a89f;--border:#353430;--field:#77766e;--code-bg:#272724;--link:#86b6ef;--accent:#2f6fbe;--accent-tint:#1b2a3d;--good:#5bc75b;--warning:#fab219;--critical:#f08a8a;--good-tint:#16291a;--warning-tint:#2e2612;--critical-tint:#331c1c}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;accent-color:var(--accent)}
+a{color:var(--link)}h1{font-size:23px;line-height:1.25;margin:0 0 4px}h2{font-size:17px;margin:0 0 8px}h3{font-size:15px;margin:16px 0 6px}p{margin:6px 0}
+code{font:13px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--code-bg);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+.small{font-size:13px}.muted{color:var(--muted)}.t2{color:var(--text-2)}.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.top{background:var(--surface);border-bottom:1px solid var(--border)}
+.top .in{max-width:1280px;margin:auto;padding:10px 16px;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+.top label{margin-left:auto}
+main{max-width:1280px;margin:auto;padding:18px 16px 60px}
+nav.tabs{display:flex;gap:4px;flex-wrap:wrap;border-bottom:1px solid var(--border);margin:0 0 18px}
+nav.tabs button{font:inherit;background:none;border:0;border-bottom:2px solid transparent;padding:8px 12px;color:var(--text-2);cursor:pointer;margin-bottom:-1px}
+nav.tabs button[aria-current=page]{color:var(--text);border-bottom-color:var(--accent);font-weight:600}
+.panel{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:16px 18px;margin:0 0 16px}
+.note{border:1px solid var(--border);border-radius:8px;background:var(--warning-tint);padding:9px 12px;margin:8px 0}
+.note.bad{background:var(--critical-tint)}.note.ok{background:var(--good-tint)}.note.info{background:var(--accent-tint)}
+.btn{font:inherit;font-size:14px;padding:6px 12px;border-radius:6px;border:1px solid var(--field);background:var(--surface);color:var(--text);cursor:pointer}
+.btn:hover{border-color:var(--text-2)}.btn:disabled{opacity:.55;cursor:not-allowed}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-text)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+input[type=search],input[type=text],select,textarea{font:inherit;color:var(--text);background:var(--surface);border:1px solid var(--field);border-radius:6px;padding:6px 9px;max-width:100%}
+textarea{width:100%;min-height:52px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.state{font-size:13px;font-weight:600;white-space:nowrap}.s-ok{color:var(--good)}.s-warn{color:var(--warning)}.s-bad{color:var(--critical)}.s-off{color:var(--muted);font-weight:400}
+.tw{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:14px}th,td{text-align:left;vertical-align:top;padding:7px 10px;border-bottom:1px solid var(--border)}thead th{font-size:13px;color:var(--text-2);border-bottom-width:2px}tbody th{font-weight:600}th.n,td.n{text-align:right}
+kbd{font:12px ui-monospace,Menlo,monospace;border:1px solid var(--field);border-radius:4px;padding:0 5px;background:var(--surface)}
+/* status page */
+ol.stages{list-style:none;margin:0;padding:0}ol.stages li{display:grid;grid-template-columns:150px 210px 1fr auto;gap:12px;padding:11px 0;border-bottom:1px solid var(--border);align-items:start}ol.stages li:last-child{border:0}
+ol.stages li[aria-current=step]{background:var(--accent-tint);margin:0 -10px;padding-inline:10px;border-radius:8px;border-bottom:0}
+/* codes */
+.codes{display:grid;grid-template-columns:minmax(330px,5fr) minmax(0,7fr);gap:16px;align-items:start}
+.list{list-style:none;margin:0;padding:0;border:1px solid var(--border);border-radius:10px;background:var(--surface);overflow:auto;max-height:72vh}
+.list button{all:unset;box-sizing:border-box;display:grid;grid-template-columns:1fr auto;gap:2px 10px;width:100%;padding:9px 12px;border-bottom:1px solid var(--border);cursor:pointer}
+.list button:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}.list button[aria-current=true]{background:var(--accent-tint)}
+.list .src{font-weight:600;overflow-wrap:anywhere}.list .to{grid-column:1/-1;font-size:13px;color:var(--text-2)}
+fieldset{border:0;margin:0;padding:0}legend{font-weight:600;padding:0;margin-bottom:4px}
+.opt{display:grid;grid-template-columns:auto 1fr auto;gap:4px 10px;padding:8px 0;border-bottom:1px solid var(--border);align-items:start}.opt:last-child{border:0}.opt small{color:var(--muted);display:block}
+dl{display:grid;grid-template-columns:max-content 1fr;gap:3px 14px;margin:6px 0;font-size:14px}dt{color:var(--muted)}dd{margin:0}
+.design{display:grid;grid-template-columns:290px minmax(0,1fr);gap:16px;align-items:start}
+.side{list-style:none;margin:0;padding:0}.side button{all:unset;box-sizing:border-box;width:100%;padding:8px 10px;border-radius:6px;cursor:pointer;display:flex;justify-content:space-between;gap:8px}.side button[aria-current=true]{background:var(--accent-tint);font-weight:600}.side button:focus-visible{outline:2px solid var(--accent)}
+.bar{display:flex;height:14px;border-radius:4px;overflow:hidden;background:var(--surface-2);margin:8px 0}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.proto{background:var(--surface-2);border-bottom:1px solid var(--border);font-size:13px;text-align:center;padding:5px 12px}
+[hidden]{display:none!important}
+@media(max-width:860px){.codes,.design{grid-template-columns:minmax(0,1fr)}ol.stages li{grid-template-columns:1fr auto}ol.stages li>:nth-child(3){grid-column:1/-1}.list{max-height:44vh}.top label{margin-left:0}}
+</style>
+</head>
+<body>
+<header><div class="proto">Design prototype. Invented data, no server. Concepts are illustrative and must be checked against Athena.</div>
+<div class="top"><div class="in"><strong>Auto-OMOP</strong><span class="t2">HIV programme 2026</span>
+<label class="small">View as <select id="role"><option value="owner">Amina, project owner</option><option value="reviewer">Dr Otieno, terminology reviewer</option><option value="partner">Partner site, mappings only</option></select></label></div></div></header>
+<main>
+<nav class="tabs" aria-label="Project" id="tabs"></nav>
+<p id="live" class="sr" role="status" aria-live="polite"></p>
+<section id="view"></section>
+</main>
+<script>
+const $=(s,r=document)=>r.querySelector(s),$$=(s,r=document)=>[...r.querySelectorAll(s)];
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const say=t=>{$('#live').textContent='';setTimeout(()=>$('#live').textContent=t,30)};
+const nf=n=>n.toLocaleString('en');
+const TABS={status:'Status',source:'Source and dictionary',design:'Design',codes:'Codes',results:'Results',people:'People'};
+const ALLOW={owner:Object.keys(TABS),reviewer:['status','source','design','codes','results'],partner:['design','codes']};
+let role='owner',tab='status';
+
+/* why: the reason this code needs a person. It drives the order of the queue: possible reversals and ambiguous labels, then unit and value problems, then close calls, then unread proposals. */
+const codes=[
+{v:'diagnosis',c:'No TB signs',n:9874,col:'visits.tb_screen',dict:'TB screening outcome at this visit',with:'other values: TB suspect, On TB treatment',vals:'',why:'The label is a negative finding',st:'ai',opts:[['Tuberculosis','SNOMED 56717001 · Condition','≠','proposed: opposite meaning'],['Leave unmapped, keep the source value','Concept 0','','records are kept']],r:'Closest match on the words "TB".',warn:'Accepting this would record tuberculosis for 9,874 visits where it was ruled out.'},
+{v:'diagnosis',c:'PTB',n:3204,col:'visits.dx',dict:'No dictionary entry',with:'other codes at the same visits: AFB+, RHZE',vals:'',why:'Abbreviation without a dictionary entry',st:'ai',opts:[['Pulmonary tuberculosis','SNOMED 154283005 · Condition','=','proposed'],['Premature birth of newborn','SNOMED 282020008 · Condition','≠','same abbreviation']],r:'Recorded with sputum results and TB treatment, so pulmonary tuberculosis and not preterm birth.'},
+{v:'lab',c:'HB',n:15110,col:'lab_results.test_name',dict:'No dictionary entry',with:'unit: g/dL (71%), g/L (29%)',vals:'two groups: 6 to 17 and 60 to 170',why:'Two units under one code',st:'ai',opts:[['Hemoglobin [Mass/volume] in Blood','LOINC 718-7 · Measurement','=','proposed']],r:'Common abbreviation for haemoglobin. Both units are mass per volume.',warn:'29% of results are in g/L. The concept can be right for both, but values are only comparable if each record keeps its own unit.'},
+{v:'lab',c:'VL',n:7733,col:'lab_results.test_name',dict:'HIV viral load, copies/mL',with:'unit: copies/mL; text results: LDL, <50',vals:'41% are text',why:'41% of results are not numbers',st:'ai',opts:[['HIV 1 RNA [#/volume] (viral load) in Serum or Plasma by NAA with probe detection','LOINC 20447-9 · Measurement','=','proposed']],r:'The dictionary names viral load in copies per mL.',warn:'"LDL" and "<50" are results below the detection limit. Decide how they load on the Design page.'},
+{v:'drug',c:'TLD',n:9120,col:'art.regimen',dict:'Tenofovir / lamivudine / dolutegravir, fixed dose',with:'days supplied: 30, 90',vals:'',why:'Dose is not in the source',st:'ai',opts:[['dolutegravir 50 MG / lamivudine 300 MG / tenofovir disoproxil fumarate 300 MG Oral Tablet','RxNorm · Drug · Clinical Drug','<','proposed: assumes the standard dose'],['dolutegravir / lamivudine / tenofovir disoproxil Oral Tablet','RxNorm · Drug · Clinical Drug Form','=','no dose claimed']],r:'The standard fixed-dose tablet in the national guideline.'},
+{v:'lab',c:'CD4 abs',n:18402,col:'lab_results.test_name',dict:'CD4 absolute count, cells/µL',with:'unit: cells/uL (97%), blank (3%)',vals:'middle half 212 to 640',why:'Second concept is almost as close',st:'ai',opts:[['CD3+CD4+ (T4 helper) cells [#/volume] in Blood','LOINC 24467-3 · Measurement','=','proposed'],['CD3+CD4+ (T4 helper) cells/100 cells in Blood','LOINC 8123-2 · Measurement','≠','percentage, not a count']],r:'The dictionary gives cells per microlitre, so the count and not the percentage.'},
+{v:'lab',c:'Creat',n:2981,col:'lab_results.test_name',dict:'Serum creatinine',with:'unit: umol/L (100%)',vals:'middle half 58 to 94',why:'AI proposal nobody has read',st:'ai',opts:[['Creatinine [Moles/volume] in Serum or Plasma','LOINC 14682-9 · Measurement','=','proposed'],['Creatinine [Mass/volume] in Serum or Plasma','LOINC 2160-0 · Measurement','≠','unit is umol/L']],r:'The unit is molar.'},
+{v:'diagnosis',c:'Malaria',n:2210,col:'visits.dx',dict:'No dictionary entry',with:'',vals:'',why:'Exact name',st:'exact',opts:[['Malaria','SNOMED 61462000 · Condition','=','exact name match']],r:'Same name as the standard concept.'},
+{v:'diagnosis',c:'Type 2 diabetes mellitus',n:640,col:'visits.dx',dict:'No dictionary entry',with:'',vals:'',why:'Exact name',st:'exact',opts:[['Type 2 diabetes mellitus','SNOMED 44054006 · Condition','=','exact name match']],r:'Same name as the standard concept.'}
+];
+let sel=0,filter='open',keys=true,undo=null;
+const FIL={open:['Needs a person',c=>c.st==='ai'],exact:['Exact names',c=>c.st==='exact'],flag:['In discussion',c=>c.st==='flag'],done:['Decided by a person',c=>c.st==='done']};
+const MORE=[['Tuberculosis screening','Search result · Procedure','','says a screen was done, not its result'],['Hemoglobin [Moles/volume] in Blood','Search result · LOINC · Measurement','',''],['Pulmonary tuberculosis','SNOMED 154283005 · Condition','',''],['Malaria','SNOMED 61462000 · Condition','','']];
+const REL={'=':'same meaning','<':'narrower than the source','>':'broader than the source','≠':'different meaning','':''};
+const shown=()=>codes.filter(FIL[filter][1]).filter(c=>role!=='partner'||c.n>=5);
+
+const V={};
+V.status=()=>{const open=codes.filter(FIL.open[1]);const rec=open.reduce((a,c)=>a+c.n,0);
+return `<h1>What happens next</h1><p class="t2">${open.length?`Dr Otieno has ${open.length} codes to decide. They cover ${nf(rec)} records.`:'Every code has a decision. Amina can build a candidate.'}</p>
+<div class="panel"><ol class="stages">
+<li><strong>Source</strong><span class="state s-ok">Ready</span><span>10 tables, 214,880 rows. Dictionary covers 61 of 78 columns.</span><button class="btn" data-go="source">Open</button></li>
+<li><strong>Privacy</strong><span class="state s-ok">Approved by Amina</span><span>5 identifier columns withheld. The model runs on this server.</span><span></span></li>
+<li><strong>Design</strong><span class="state s-warn">1 table not approved</span><span>6 of 7 tables approved. <code>visit_occurrence</code> changed after its approval. 3 source columns have no decision.</span><button class="btn" data-go="design">Review</button></li>
+<li ${open.length?'aria-current="step"':''}><strong>Codes</strong><span class="state ${open.length?'s-warn':'s-ok'}">${open.length?open.length+' need a person':'Decided'}</span><span>${open.length?'Starts with the codes most likely to be wrong, then the most records.':'Decisions are signed and versioned.'}</span><button class="btn primary" data-go="codes">${open.length?'Review codes':'Open'}</button></li>
+<li><strong>Build a candidate</strong><span class="state s-off">Waiting for design and codes</span><span>Builds beside the released data. Researchers keep using release 3 meanwhile.</span><button class="btn" disabled>Build</button></li>
+<li><strong>Release</strong><span class="state s-off">Release 3 is in use</span><span>Released 2 December by Amina. 98.8% of the rows in the 4 tables used were loaded, 1.2% excluded for recorded reasons. 6 tables are not used.</span><button class="btn" data-go="results">See release 3</button></li>
+</ol></div>
+<div class="panel"><h2>Since you last looked</h2><p>Dr Otieno changed <strong>LDL</strong> from “no concept” to a value below the detection limit.</p><p>The AI proposed a fix to <code>visit_occurrence.visit_end_date</code>. It is not applied until you accept it. <a href="#" data-go="design">See the proposal</a></p></div>`};
+
+V.source=()=>`<h1>Source and dictionary</h1><p class="t2">What the data holds, what your dictionary explains, and what only you can answer.</p>
+<div class="panel"><h2>Questions for the data owner</h2><p class="t2 small">Answers go to the design and the code proposals, and stay with the project.</p>
+<div class="tw" tabindex="0" role="group" aria-label="Table, scrolls sideways on small screens"><table><thead><tr><th scope="col">Question</th><th scope="col">Why it matters</th><th scope="col">Answer</th></tr></thead><tbody>
+<tr><th scope="row"><code>visits.weight</code> is <code>999</code> in 412 rows</th><td>Loaded as it is, 412 people weigh 999 kg.</td><td><label class="sr" for="q1">Answer for weight 999</label><select id="q1"><option>Choose</option><option>Not measured</option><option>A real value</option><option>Ask someone else</option></select></td></tr>
+<tr><th scope="row"><code>art.start_date</code> is later than the visit in 1,130 rows</th><td>Decides whether it is the date of the plan or of the first dose.</td><td><label class="sr" for="q2">Answer for start date</label><select id="q2"><option>Choose</option><option>Planned start</option><option>First dose</option><option>Ask someone else</option></select></td></tr>
+<tr><th scope="row">17 columns are not in the dictionary</th><td>The proposals for them rest on the column name alone.</td><td><button class="btn">Add descriptions</button></td></tr></tbody></table></div></div>
+<div class="panel"><h2>Files</h2><div class="tw" tabindex="0" role="group" aria-label="Table, scrolls sideways on small screens"><table><thead><tr><th scope="col">Table</th><th scope="col" class="n">Rows</th><th scope="col">One row is</th><th scope="col">In the dictionary</th><th scope="col">Withheld from the model</th></tr></thead><tbody>
+<tr><th scope="row">patients</th><td class="n">6,204</td><td>one person</td><td>9 of 9 columns</td><td>name, phone, national ID</td></tr><tr><th scope="row">visits</th><td class="n">71,990</td><td>one clinic visit</td><td>18 of 24</td><td>none</td></tr><tr><th scope="row">lab_results</th><td class="n">64,121</td><td>one result</td><td>5 of 7</td><td>none</td></tr><tr><th scope="row">art</th><td class="n">41,877</td><td>one prescription</td><td>11 of 12</td><td>none</td></tr></tbody></table></div>
+<div class="row"><button class="btn">Replace files</button><button class="btn">Upload a dictionary (CSV, Excel, REDCap)</button></div></div>`;
+
+const unused=[['visits.hh_id','Household number','61% filled',''],['visits.referral_out','Referred to (facility name)','8% filled',''],['visits.next_appt','Next appointment','93% filled','']];
+let prop='open',vApproved=false;
+V.design=()=>{const ro=role==='partner';return `<h1>Design</h1><p class="t2">How each source table fills the CDM. Approve one table at a time.</p>
+<div class="design"><div class="panel"><h2>CDM tables</h2><ul class="side">${['person','observation_period','visit_occurrence','condition_occurrence','drug_exposure','measurement','death'].map(t=>`<li><button aria-current="${t==='visit_occurrence'}">${t}<span class="state ${t==='visit_occurrence'&&!vApproved?'s-warn':'s-ok'}">${t==='visit_occurrence'&&!vApproved?'review':'approved'}</span></button></li>`).join('')}</ul></div>
+<div><div class="panel"><h2><code>visit_occurrence</code> from <code>visits</code></h2><p>One CDM row per source row. 71,990 source rows, 71,958 expected to load.</p>
+<div class="note">32 rows have no visit date and would be excluded. <a href="#">See the rows</a></div>
+${prop==='open'?`<div class="note info"><strong>The AI proposes a change to <code>visit_end_date</code></strong><p class="small">64,118 outpatient visits have no end date. Use the visit date, as the CDM convention says.</p>
+<div class="tw" tabindex="0" role="group" aria-label="Table, scrolls sideways on small screens"><table><thead><tr><th scope="col">Version</th><th scope="col">Rule</th><th scope="col" class="n">Visits without an end date</th></tr></thead><tbody><tr><th scope="row">Now</th><td><code>discharge_date</code></td><td class="n">64,118</td></tr><tr><th scope="row">Proposed</th><td><code>discharge_date</code>, otherwise <code>visit_date</code></td><td class="n">0</td></tr></tbody></table></div>
+${ro?'':'<div class="row"><button class="btn primary" data-prop="yes">Accept the change</button><button class="btn" data-prop="no">Keep the current rule</button></div>'}</div>`:`<div class="note ok">Change ${prop==='yes'?'accepted':'declined'}.${vApproved?'':' Only <code>visit_occurrence</code> needs approval again.'}</div>`}
+<div class="tw" tabindex="0" role="group" aria-label="Table, scrolls sideways on small screens"><table><thead><tr><th scope="col">CDM field</th><th scope="col">Comes from</th><th scope="col">Example, source to CDM</th><th scope="col">Why</th></tr></thead><tbody>
+<tr><th scope="row">person_id</th><td><code>patient_no</code></td><td class="muted">withheld</td><td>Looked up in the person list</td></tr>
+<tr><th scope="row">visit_start_date</th><td><code>visit_date</code></td><td>03/04/2024 to 2024-04-03</td><td>Day first: 11,204 dates have a day above 12</td></tr>
+<tr><th scope="row">visit_end_date</th><td>${prop==='yes'?'<code>discharge_date</code>, otherwise <code>visit_date</code>':'<code>discharge_date</code>'}</td><td>${prop==='yes'?'blank to 2024-04-03':'blank to blank'}</td><td>${prop==='yes'?'CDM convention for outpatients':'Discharge closes the visit'}</td></tr>
+<tr><th scope="row">visit_concept_id</th><td>value of <code>visit_type</code></td><td>OPD to Outpatient Visit</td><td>3 values, all mapped</td></tr></tbody></table></div>
+${ro?'':`<div class="row" style="margin-top:12px"><button class="btn primary" id="apT" ${prop==='open'||unused.some(u=>!u[3])||vApproved?'disabled':''}>Approve this table</button><span class="small t2" id="apWhy">${vApproved?'Approved just now.':prop==='open'?'Decide the proposed change first.':unused.some(u=>!u[3])?'Decide the unused columns first.':'Your name and this version are recorded.'}</span></div>`}</div>
+<div class="panel"><h2>Source columns that go nowhere</h2><p class="t2 small">These hold data but no CDM field reads them. Say why, so nobody finds out later.</p><div class="tw" tabindex="0" role="group" aria-label="Table, scrolls sideways on small screens"><table><thead><tr><th scope="col">Column</th><th scope="col">Dictionary</th><th scope="col">Filled</th><th scope="col">Decision</th></tr></thead><tbody>${unused.map((u,i)=>`<tr><th scope="row"><code>${u[0]}</code></th><td>${u[1]}</td><td>${u[2]}</td><td><label class="sr" for="u${i}">Decision for ${u[0]}</label><select id="u${i}" data-u="${i}" ${ro?'disabled':''}>${['','Not needed for this project','Map it','Ask the data owner'].map(o=>`<option value="${o}" ${u[3]===o?'selected':''}>${o||'Choose'}</option>`).join('')}</select></td></tr>`).join('')}</tbody></table></div></div></div></div>`};
+
+V.codes=()=>{const L=shown();sel=Math.min(sel,Math.max(0,L.length-1));const c=L[sel],ro=role==='partner';
+return `<h1>Codes</h1><p class="t2">Decide what each local code means. Codes most likely to be wrong come first, then the ones with most records.</p>
+<div class="row" role="group" aria-label="Show" style="margin-bottom:10px">${Object.entries(FIL).map(([k,[l,f]])=>`<button class="btn" data-f="${k}" aria-pressed="${k===filter}" ${k===filter?'style="border-color:var(--accent);background:var(--accent-tint)"':''}>${l} (${codes.filter(f).length})</button>`).join('')}
+${filter==='exact'&&L.length&&!ro?`<button class="btn primary" id="bulk">Accept all ${L.length} exact names</button>`:''}</div>
+${!L.length?`<div class="panel"><p><strong>Nothing left here.</strong> ${filter==='open'?'The exact names are still waiting for a quick look.':''}</p></div>`:`
+<div class="codes"><ul class="list" aria-label="Codes" id="list">${L.map((x,i)=>`<li><button data-i="${i}" ${i===sel?'aria-current="true"':''} tabindex="${i===sel?0:-1}"><span class="src">${esc(x.c)}</span><span class="n small">${nf(x.n)}</span><span class="to">${esc(x.why)}</span></button></li>`).join('')}</ul>
+<div class="panel" style="margin:0" id="detail"><h2>${esc(c.c)} <span class="small muted">${nf(c.n)} records</span></h2>
+<dl><dt>Column</dt><dd><code>${c.col}</code></dd><dt>Dictionary</dt><dd>${c.dict==='No dictionary entry'?`<span class="s-warn">${c.dict}</span>`:esc(c.dict)}</dd>${c.with?`<dt>Recorded with</dt><dd>${esc(c.with)}</dd>`:''}${c.vals?`<dt>Results</dt><dd>${esc(c.vals)}</dd>`:''}</dl>
+${c.warn?`<div class="note bad"><strong>Check this.</strong> ${esc(c.warn)}</div>`:''}
+<fieldset ${ro?'disabled':''}><legend>${c.st==='done'?`Decided by ${c.by}`:'Which concept means the same?'}</legend>${c.opts.map((o,i)=>`<label class="opt"><input type="radio" name="o" value="${i}" ${(c.pick??-1)===i?'checked':''}><span>${esc(o[0])}<small>${esc(o[1])}${o[2]?' · '+REL[o[2]]:''}${o[3]?' · '+esc(o[3]):''}</small></span>${keys&&!ro?`<kbd>${i+1}</kbd>`:'<span></span>'}</label>`).join('')}</fieldset>
+<p class="small t2"><strong>AI's reason:</strong> ${esc(c.r)}</p>${ro?'':`<label class="small" for="cs">Look for another concept</label><div class="row"><input type="search" id="cs" placeholder="Name, code or concept id"><button class="btn" id="csb">Search</button></div><p class="small t2" id="csr" role="status"></p>`}
+${ro?'<p class="small muted">You can read decisions in this project. Counts below 5 are hidden.</p>':`<label class="small" for="note">Note for the next reader (optional)</label><textarea id="note"></textarea>
+<div class="row" style="margin-top:8px"><button class="btn primary" id="acc">Save and next</button><button class="btn" id="flag">Discuss</button><button class="btn" id="none">No concept fits</button><button class="btn" id="undo" ${undo?'':'disabled'}>Undo</button></div>
+<p class="small t2" id="err" role="alert"></p>
+<label class="small" style="display:block;margin-top:8px"><input type="checkbox" id="keys" ${keys?'checked':''}> Keyboard shortcuts: <kbd>1</kbd>–<kbd>5</kbd> choose, <kbd>s</kbd> save, <kbd>d</kbd> discuss, <kbd>x</kbd> no concept, <kbd>u</kbd> undo, <kbd>↑</kbd><kbd>↓</kbd> move</label>`}</div></div>`}`};
+
+V.results=()=>`<h1>Release 3</h1><p class="t2">Built and released on 2 December from design version 7 and code decisions version 12.</p>
+<div class="panel"><h2>Where every source row went</h2><div class="bar" role="img" aria-label="98.8% loaded, 1.2% excluded"><span style="width:98.8%;background:var(--accent)"></span><span style="width:1.2%;background:var(--warning)"></span></div>
+<div class="tw" tabindex="0" role="group" aria-label="Table, scrolls sideways on small screens"><table><thead><tr><th scope="col">Source</th><th scope="col">CDM table</th><th scope="col" class="n">Source rows</th><th scope="col" class="n">Loaded</th><th scope="col" class="n">Merged</th><th scope="col" class="n">Excluded</th><th scope="col" class="n">Unexplained</th></tr></thead><tbody>
+<tr><th scope="row">patients</th><td>person, observation_period, death</td><td class="n">6,204</td><td class="n">6,187</td><td class="n">17</td><td class="n">0</td><td class="n">0</td></tr>
+<tr><th scope="row">visits</th><td>visit_occurrence, condition_occurrence</td><td class="n">71,990</td><td class="n">71,958</td><td class="n">0</td><td class="n"><a href="#">32</a></td><td class="n">0</td></tr>
+<tr><th scope="row">lab_results</th><td>measurement</td><td class="n">64,121</td><td class="n">62,002</td><td class="n">0</td><td class="n"><a href="#">2,119</a></td><td class="n">0</td></tr>
+<tr><th scope="row">art</th><td>drug_exposure</td><td class="n">41,877</td><td class="n">41,877</td><td class="n">0</td><td class="n">0</td><td class="n">0</td></tr></tbody></table></div>
+<p class="small t2"><strong>6 other tables, 30,688 rows, are not used:</strong> <code>facilities</code>, <code>staff</code>, <code>stock</code>, <code>appointments</code>, <code>sms_log</code> and <code>users</code>. Amina recorded why on 28 November.</p><h3>Why rows were excluded</h3><div class="tw" tabindex="0" role="group" aria-label="Table, scrolls sideways on small screens"><table><thead><tr><th scope="col">Reason</th><th scope="col" class="n">Rows</th><th scope="col">Accepted by</th><th scope="col">Rows to check</th></tr></thead><tbody><tr><th scope="row">The person is not in the register</th><td class="n">2,119</td><td>Amina, 2 December</td><td><a href="#">Download row numbers</a></td></tr><tr><th scope="row">No visit date</th><td class="n">32</td><td>Amina, 2 December</td><td><a href="#">Download row numbers</a></td></tr></tbody></table></div></div>
+<div class="panel"><h2>What to know before using this data</h2><ul><li>412 codes have a concept that a person chose. 38 accepted exact names. None are AI only.</li><li>Haemoglobin is in two units. Each record keeps its own unit; nothing was converted.</li><li>Automatic checks cannot tell whether a concept has the right clinical meaning. That rests on the reviewers named in the decisions.</li></ul></div>
+<div class="panel"><h2>Use it</h2><div class="row"><button class="btn">Connect to ATLAS</button><button class="btn">Download the documentation</button><button class="btn">Export decisions (Usagi CSV)</button></div></div>`;
+
+V.people=()=>`<h1>People</h1><p class="t2">Access is given for this project only.</p><div class="panel"><div class="tw" tabindex="0" role="group" aria-label="Table, scrolls sideways on small screens"><table><thead><tr><th scope="col">Person</th><th scope="col">Can</th><th scope="col">Sees source values</th></tr></thead><tbody><tr><th scope="row">Amina</th><td>Manage the project, run it, approve, release</td><td>Yes</td></tr><tr><th scope="row">Dr Otieno</th><td>Decide codes, approve the design</td><td>Yes</td></tr><tr><th scope="row">Partner site</th><td>Read the design and the code decisions</td><td>No. Codes with fewer than 5 records are hidden</td></tr></tbody></table></div><div class="row"><button class="btn">Add a person</button></div></div>`;
+
+function draw(focus){$('#tabs').innerHTML=ALLOW[role].map(t=>`<button data-t="${t}" ${t===tab?'aria-current="page"':''}>${TABS[t]}</button>`).join('');$('#view').innerHTML=V[tab]();document.title=TABS[tab]+' · Auto-OMOP prototype';if(focus)$(focus)?.focus()}
+function decide(st,msg){const c=shown()[sel];if(!c||role==='partner')return;const r=$('input[name=o]:checked');
+ if(st==='done'&&!r&&!msg){$('#err').textContent='Choose a concept first.';$('input[name=o]')?.focus();return}
+ undo={c,st:c.st,pick:c.pick,by:c.by};c.st=st;c.pick=r?+r.value:undefined;c.by=$('#role').selectedOptions[0].text.split(',')[0];
+ say(`${c.c}: ${st==='flag'?'moved to discussion':msg||'saved'}. ${shown().length} left in this list.`);draw('#list [aria-current=true]')}
+document.addEventListener('click',e=>{const t=e.target.closest('button,a');if(!t)return;if(t.tagName==='A')e.preventDefault();
+ if(t.dataset.t){tab=t.dataset.t;draw()}else if(t.dataset.go){tab=t.dataset.go;draw('#view h1')}else if(t.dataset.f){filter=t.dataset.f;sel=0;draw(`[data-f=${filter}]`)}
+ else if(t.dataset.i){sel=+t.dataset.i;draw('#list [aria-current=true]')}else if(t.dataset.prop){prop=t.dataset.prop;say('Decision recorded.');draw('#apT')}
+ else if(t.id==='acc')decide('done');else if(t.id==='flag')decide('flag');else if(t.id==='none')decide('done','recorded as no concept fits');
+ else if(t.id==='undo'&&undo){Object.assign(undo.c,{st:undo.st,pick:undo.pick,by:undo.by});const c=undo.c;undo=null;sel=Math.max(0,shown().indexOf(c));say(`${c.c}: undone.`);draw('#list [aria-current=true]')}
+ else if(t.id==='csb'){const q=$('#cs').value.trim().toLowerCase(),c=shown()[sel],h=q?MORE.filter(m=>(m[0]+m[1]).toLowerCase().includes(q)&&!c.opts.some(o=>o[0]===m[0])):[];if(h.length){c.opts.push(...h);draw('input[name=o][value="'+(c.opts.length-h.length)+'"]');say(h.length+' added to the choices.')}else $('#csr').textContent=q?'Nothing new found. The prototype searches a list of four concepts.':'Type a name first.'}
+ else if(t.id==='bulk'){const L=shown();L.forEach(c=>{c.st='done';c.pick=0;c.by=$('#role').selectedOptions[0].text.split(',')[0]});say(`${L.length} exact names accepted.`);draw('[data-f=exact]')}
+ else if(t.id==='apT'){vApproved=true;say('visit_occurrence approved.');draw('#view h1')}});
+document.addEventListener('change',e=>{if(e.target.id==='role'){role=e.target.value;if(!ALLOW[role].includes(tab))tab=ALLOW[role][0];draw()}if(e.target.id==='keys'){keys=e.target.checked;draw('#keys')}if(e.target.dataset.u){unused[+e.target.dataset.u][3]=e.target.value;draw('#u'+e.target.dataset.u)}});
+document.addEventListener('keydown',e=>{if(tab!=='codes'||e.ctrlKey||e.metaKey||e.altKey)return;const L=shown();
+ if(e.target.closest('#list')&&(e.key==='ArrowDown'||e.key==='ArrowUp')){e.preventDefault();sel=Math.min(L.length-1,Math.max(0,sel+(e.key==='ArrowDown'?1:-1)));draw('#list [aria-current=true]');return}
+ if(!keys||role==='partner'||/TEXTAREA|SELECT/.test(e.target.tagName)||e.target.type==='search')return;
+ if(/^[1-5]$/.test(e.key)){const r=$$('input[name=o]')[+e.key-1];if(r){r.checked=true;say(r.closest('label').innerText)}}
+ else if(e.key==='s')decide('done');else if(e.key==='d')decide('flag');else if(e.key==='x')decide('done','recorded as no concept fits');else if(e.key==='u')$('#undo')?.click()});
+draw();
+</script>
+</body>
+</html>

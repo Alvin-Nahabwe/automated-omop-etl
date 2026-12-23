@@ -25,7 +25,8 @@ by llama.cpp, Ollama or vLLM), so prompts need never leave your infrastructure. 
 | Inspection report | manual | `report.html` / `report.md`: verdict, mapping coverage, DQ results, the repairs made, CDM characterization, open questions. |
 | Analysis | R, ATLAS | The CDM is ready for ATLAS/HADES; the report lists the registration steps. |
 
-See [docs/architecture.md](docs/architecture.md) for the design.
+See [docs/architecture.md](docs/architecture.md) for the design. A proposal for where the product
+should go next, not yet approved, is in [docs/product/](docs/product/README.md).
 
 ## Quick start: the offline demo
 
