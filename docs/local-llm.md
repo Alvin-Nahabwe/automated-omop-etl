@@ -26,8 +26,10 @@ These are the options as of November 2026. Open-weight models improve quickly: r
 this table, run `omop-agent llm-check` and the demo (below) on any candidate, and compare the
 mappings and the design against the recorded reference answers.
 
-Use a 4-bit quantisation (MXFP4 for gpt-oss; Q4_K_M or IQ4_XS for others). 8-bit is barely
-better on these tasks and about twice as slow on a CPU.
+Use a 4-bit quantisation (MXFP4 for gpt-oss; Q4_K_M or IQ4_XS for others). For the
+Qwen models an 8-bit file is about 1.7 to 2 times the size, so it needs more memory and usually
+generates more slowly. For gpt-oss it is about the same size. Whether 8-bit maps or designs better has
+not been measured here.
 
 ## Serving the model
 

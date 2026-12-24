@@ -139,7 +139,7 @@ This repository is public. Entries on access and approvals describe the weakness
 | OPS-4 | 2 | `check` during a build writes a false result. One database role serves all projects. Each project loads its own vocabulary, about 11 GB (*estimate*). *First: reproduced; others: read* | Operators | Take the run lock; a role per project with S7; allow one versioned vocabulary | `check` refuses during a build |
 | ATL-1 | 2 | ATLAS is reached only by instructions, and Achilles only through the optional R image. *Read.* P1 for the owner's aim of "up to ATLAS" | Researchers | A9, when a user needs it | A release appears in the named ATLAS version |
 | ETL-12 | 3 | Condition, drug and measurement IDs can change between identical builds. *Reproduced; one trigger not found* | Anyone who stores those IDs | Order by source row, or say so | Two builds are identical |
-| DOC-1 | 3 | `CLAUDE.md` says the suite prints 650 passed in 3 minutes; it is 2,195 now. The README's "A PASS means the data is there" is wrong (ETL-1). `docs/local-llm.md` cites a mapping measurement that was not found. *Corrected since `51dfa98`: none of the three statements is in the documents now* | Contributors | None | Done |
+| DOC-1 | 3 | `CLAUDE.md` says the suite prints 650 passed in 3 minutes; it is 2,195 now. The README's "A PASS means the data is there" is wrong (ETL-1). `docs/local-llm.md` says each retrieval addition "is measured" before it is enabled, a rule for planned features; no mapping benchmark exists yet (`MAP-5`). *Corrected since `51dfa98`: the first two statements are gone, and the third now says "has to be measured"* | Contributors | None | Done |
 
 ## 3. Coverage register
 
