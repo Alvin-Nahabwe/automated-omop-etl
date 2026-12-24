@@ -528,7 +528,7 @@ def test_review_shows_where_the_data_goes_outside_the_digest(tmp_path):
     record_approval(ws, "privacy", "rita")
     moved = _openai_cfg(tmp_path, base_url="http://llm:8080/v1")
     refresh(moved, ws)
-    assert gate_state(ws, "privacy").current  # tracked separately (docs/deferred.md), not by the digest
+    assert gate_state(ws, "privacy").current  # the digest does not cover it: docs/known-issues.md, KI-014
     assert "http://llm:8080" in (ws.root / REVIEW_MD).read_text()
 
 

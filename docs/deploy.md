@@ -3,8 +3,8 @@
 This sets up omop-agent on the server that holds the source data. Patient data stays on that
 server, and so does the LLM: an open-weight model served by llama.cpp in a third container
 (see [local-llm.md](local-llm.md) for choosing the model). Only a project pointed at a model
-server outside your machines sends anything out, and then only aggregates (see "Privacy and
-safety" in the README).
+server outside your machines sends anything out, and then only aggregates (see
+[privacy.md](privacy.md)).
 
 You get two containers, started together by `deploy/compose.yaml`:
 
@@ -64,12 +64,12 @@ Edit `.env`:
 * `POSTGRES_PASSWORD` and `OMOP_DB_PASSWORD`: two different passwords made of letters and
   digits, for example from `openssl rand -hex 24`.
 * `LLM_MODEL_FILE`, `LLM_MODEL_NAME`, `LLM_CONTEXT`: the model's GGUF file in `models/` (the first
-  part, for a model split into several files), the
-  name projects use for it, and its context length. The defaults are for gpt-oss-120b.
+  part, for a model split into several files), the name projects use for it, and its context length. The
+  defaults are for gpt-oss-120b.
 * `OMOP_AGENT_LLM_API_KEY`: the model server's key, needed to start the `llm` service, which
   refuses to start without one (so nobody else on the compose network can use the model).
-  At least 16 letters and digits only, for example from `openssl rand -hex 24`. The app sends the same key to
-  it, and a key is sent over plain `http` only to this machine's own loopback address, so each
+  Use at least 16 letters and digits, for example from `openssl rand -hex 24`. The app sends the same
+  key to it. A key is sent over plain `http` only to this machine's own loopback address, so each
   project that uses the `llm` service needs `allow_http_key: true` under `llm:` in its
   `omop_agent.yaml`.
 * `LLAMA_CPP_IMAGE`: only to run another llama.cpp release than the pinned one, or to pull it
@@ -190,9 +190,9 @@ internal network or VPN.
      fails validation.
 4. In the browser, open the project and press **Continue the pipeline**. The first run
    profiles the source. A project whose prompts may leave the server (a model server
-   without `llm.on_premises: true`) then stops for the
-   **privacy review**, before anything is sent. A reviewer opens the **Privacy** tab, checks the withheld columns and the profile
-   exactly as the model will see it (look for names, phone numbers, local ID numbers, GPS or free
+   without `llm.on_premises: true`) then stops for the **privacy review**, before anything is sent.
+   A reviewer opens the **Privacy** tab, checks the withheld columns and the profile exactly as the
+   model will see it (look for names, phone numbers, local ID numbers, GPS or free
    text among the listed values), fixes the settings if needed and approves it. A column added
    to `privacy.pii_columns` is withheld at once. One released with `privacy.not_pii_columns`
    only shows values after the source is profiled again (**Start over**).
@@ -212,11 +212,11 @@ spec page shows those changes as a diff.
 
 ## Data protection
 
-Before the first real project, agree the following with APHRC's data protection officer or
+Before the first real project, agree the following with your institution's data protection officer or
 ethics committee. With the self-hosted model nothing leaves the server. Pointing a project at a
 model server you do not control (`llm.base_url` elsewhere, without `llm.on_premises: true`) sends
-aggregates derived from health records to that service, possibly outside Kenya, which the Data
-Protection Act expects to be covered.
+aggregates derived from health records to that service, possibly in another country, which your data
+protection law may regulate.
 
 * **What leaves the server**, and only for projects whose model server is not on your
   machines: column names and statistics, values seen at least `privacy.min_cell_count` times
@@ -228,9 +228,9 @@ Protection Act expects to be covered.
   `llm.provider: none` sends nothing (you then write the ETL design yourself).
 * **The privacy review** is the control point for those projects: a named reviewer approves
   what will be sent before the first call, and again whenever the source or the settings change.
-  Projects on the self-hosted model that declare `llm.on_premises: true` skip it, because
-  nothing is sent; the same data-minimisation
-  rules still decide what the model sees, and every prompt is still kept in `work/llm_calls/`.
+  Projects on the self-hosted model that declare `llm.on_premises: true` skip it, because nothing
+  is sent; the same data-minimisation rules still decide what the model sees, and every prompt is
+  still kept in `work/llm_calls/`.
 * **What stays on the server**: the staged copy of the source (including identifier columns)
   in the `<project>_src` schema, the CDM, the work folders and the backups. Keep the server,
   the backups and `.env` under the same controls as the source data.
@@ -252,6 +252,8 @@ reviewers' and approvers' notes, source codes and terms seen fewer than `privacy
 times, and the full report (they get the shareable copy). Give an account that needs them the
 reviewer role.
 
+A role applies to every project the app serves: a viewer added for one project can also read the others.
+
 Manage accounts on the server:
 
 ```bash
@@ -262,9 +264,9 @@ docker compose run --rm app users set-role NAME operator
 docker compose run --rm app users disable NAME
 ```
 
-Changing an account signs it out everywhere, and so does signing out. Approvals and edits are recorded with the user name
-in each project's `work/audit.jsonl` (the **Audit trail** tab). Sign-ins are logged in
-`data/access.jsonl`.
+Changing an account signs it out everywhere, and so does signing out. Approvals and edits are
+recorded with the user name in each project's `work/audit.jsonl` (the **Audit trail** tab). Sign-ins
+are logged in `data/access.jsonl`.
 
 ## Backups
 
@@ -283,12 +285,30 @@ start and warns, but cannot do so for a file owned by another account.
 
 ## Updating
 
-```bash
-git pull
-docker compose up -d --build
-```
+An update can change the CDM that an unchanged design builds, refuse a design that passed before, or
+need a new privilege or setting. Read what changed before you install it:
 
-Accounts, projects, approvals and the database are kept.
+1. Note the date of your version, fetch the new one, and read its upgrade notes from that date on:
+
+   ```bash
+   git log -1 --format=%cs
+   git fetch origin main
+   git show FETCH_HEAD:docs/upgrading.md
+   ```
+
+2. Make a backup (above).
+3. Install it:
+
+   ```bash
+   git pull
+   docker compose up -d --build
+   ```
+
+4. Do what the notes ask in each project, then check it with
+   `docker compose run --rm app status -c /srv/projects/<name>/omop_agent.yaml`.
+
+Accounts, projects, approvals and the database are kept. There is no tested way back to an older
+version, so keep the backup.
 
 `docker compose up` leaves the model server alone, because it is in the `llm` profile. After an
 update that changes it, or after setting `LLAMA_CPP_IMAGE`, recreate it, together with the app (which
@@ -305,72 +325,37 @@ start period (15 minutes) plus five failed checks 30 seconds apart before it rep
 
 The bundle runs llama.cpp release b13043, pinned by digest. Releases are listed at
 https://github.com/ggml-org/llama.cpp/releases (tags `b<number>`). To move to a newer one, read the
-digest of its `server-b<release>` tag from the `Digest:` line of:
+digest of its `server-b<release>` tag from the `Digest:` line of this command, with that release's
+number in place of 13043:
 
 ```bash
 docker buildx imagetools inspect ghcr.io/ggml-org/llama.cpp:server-b13043
 ```
 
-with that release's number in place of 13043. Set
-`LLAMA_CPP_IMAGE=ghcr.io/ggml-org/llama.cpp:server-b<release>@sha256:<digest>` in `.env`, recreate
+Set `LLAMA_CPP_IMAGE=ghcr.io/ggml-org/llama.cpp:server-b<release>@sha256:<digest>` in `.env`, recreate
 the service as above, and check it with
 `docker compose run --rm app llm-check -c /srv/projects/<name>/omop_agent.yaml`, which also sends one
 request without the key and fails when the server does not refuse it. The image must contain
 `/bin/sh`, `curl` and `/app/llama-server`, and its server must read its key from `LLAMA_API_KEY` and
-require it on `/props`, as the releases from b6000 to b13043 do (their source lists the paths that are
-open: `/props` is on none of the lists): the service's health check asks `/props` with and without
-the key. When a digest is
-given the tag is not checked: a new tag with the old digest still runs the old image.
+require it on `/props`, as the releases from b6000 to b13043 do: the service's health check asks
+`/props` with and without the key. When a digest is given the tag is not checked: a new tag with the
+old digest still runs the old image.
 
-The database image is pinned the same way (`postgres:16` by digest, read from Docker Hub on
-2026-12-14); `POSTGRES_IMAGE` in `.env` replaces it. A PostgreSQL major version cannot be started on
-the data of another: dump and restore first.
+The database image is pinned the same way (`postgres:16` by digest); `POSTGRES_IMAGE` in `.env` replaces it. A
+PostgreSQL major version cannot be started on the data of another: dump and restore first.
 
 All containers run with `no-new-privileges`. The app and the model server also run with every Linux
 capability dropped and a read-only root file system (the app writes only to its three writable mounted
 folders and `/tmp`); the model server reads the files in `models/` as root without the
 capability that bypasses file permissions, so they must be readable by everyone on the server.
 
-Run on 2026-12-08: the `imagetools inspect` command, which printed
-`Digest: sha256:fd349ea1bebb5b2eb1e31987260d955261d6c9f2d72bf7768d7922e76f0dcb1a`. Run on 2026-12-14:
-`docker compose --profile llm up -d --wait` with an empty key (exit 1 after 7 s, `container ... is
-unhealthy`, the reason in `docker compose logs llm`) and with a key (exit 0 in 7 s, all three containers
-healthy), with a llama.cpp b13043 server built from source in place of the pinned image (a model of
-1 MB), and the check of the key sent without it (`llm-check`'s first check) against that server,
-against one started without a key (failed, as intended) and against stand-ins. Not run: the pinned
-llama.cpp image itself (its download host was refused), a full `llm-check` on the bundle's model and
-the `docker compose --profile llm up -d` of the pinned image.
-
-An update can change the CDM that an unchanged design builds. The update that added one row per
-key, the observation-period merge, routing by domain and the eras does: the first build of each
-project after it says so in its log and in the **Audit trail** (an `upgrade_notice` event), and
-the README's "Upgrading" section lists the changes. Approved designs and mappings stay
-approved. Things to check after an update:
-
-* The first build installs a new version of the helper functions in the project's ETL schema. The
-  app's `omop` role owns that schema, so this needs nothing from you. If a project sets
-  `target.etl_role`, the build grants the ETL tables it creates to that role; the role needs the
-  privileges listed under "Privacy and safety" in the README, now including DELETE on the CDM
-  tables (the observation-period merge and the route steps move rows by deleting them).
-* Every build now empties all the tables records can be moved to by domain, also those the
-  design does not load: rows put into the CDM schema by anything other than the design are lost.
-* CSV sources: staging now stores `NA`, `NULL`, `\N` and `.` as empty values. This takes effect
-  when the source is staged again:
-  `docker compose run --rm app profile -c /srv/projects/<name>/omop_agent.yaml`, then **Continue
-  the pipeline**. A project that goes through the privacy review then needs a new approval.
-  Don't use **Start over** for this: it also redrafts the ETL design and maps every code again. Set
-  `source.na_values: []` in the project's config to keep these values as data.
-* A project on the `llm` service (or another model server) no longer skips the privacy review
-  because its address is local (`http://llm:8080/v1`). If the model runs on machines you
-  control, add `on_premises: true` under `llm:` in `projects/<name>/omop_agent.yaml`; otherwise
-  a reviewer approves the **Privacy** tab at the next run. Until one of the two happens, the
-  project stops at the privacy review. `docker compose run --rm app status -c
-  /srv/projects/<name>/omop_agent.yaml` says which applies. Not run.
-* Set `cdm_source.source_release_date` and, where needed, `etl.timezone` (see "A first real
-  project", step 3), and read the new failed checks in the report: the build now reports what it
-  could not read, what it merged and what it moved.
+CI builds both images and runs the demo in them, but does not start the pinned llama.cpp image or a
+real model. After changing the model server, run `llm-check`.
 
 ## Troubleshooting
+
+Three of these causes were not reproduced in the bundle, so their log text can differ: unreadable model
+files, a kill for lack of memory, and the "Sign-in unavailable" page.
 
 * **`429 Too Many Requests` from Docker Hub.** Set
   `PYTHON_IMAGE=mirror.gcr.io/library/python:3.12-slim` and
@@ -390,13 +375,11 @@ approved. Things to check after an update:
   `docker compose --profile llm up -d --wait`, not `up -d llm`: the app has to be recreated too, to
   receive the new key. Another cause: the files in `models/` must be readable by the model
   container's user (root, without the capability that bypasses file permissions): `chmod a+r
-  models/*.gguf` (every part of a split model) and `chmod a+rx models` (Not run: the log then names
-  "Permission denied"). A third: the log restarts in the middle of loading with no error, which is a
+  models/*.gguf` (every part of a split model) and `chmod a+rx models`. The log names "Permission
+  denied" when this is the cause. A third: the log restarts in the middle of loading with no error, which is a
   kill for lack of memory (the model needs about its file size in free RAM, besides the context):
   `docker inspect --format '{{.State.OOMKilled}}' <container>` says true for a limit set on the
-  container (Run: it printed false for a healthy container), and for a kill by the host `dmesg` or
-  `journalctl -k` holds an "Out of memory" line (Not run in this bundle; seen in a session that loaded a
-  model larger than the free memory).
+  container, and for a kill by the host `dmesg` or `journalctl -k` holds an "Out of memory" line.
 * **"cannot reach the model server" from a project on the `llm` service.** Check
   `docker compose logs llm` first: while that container is restarting its name does not resolve, and
   the cause is in its own log, not in the project's configuration. A "refused the credentials"
@@ -406,7 +389,8 @@ approved. Things to check after an update:
   `OMOP_AGENT_GID` in `.env` to the folders' owner, or `chown` the folders to 10001:10001.
 * **The `app` container keeps restarting.** `docker compose logs app` says why. When it names the
   session key file, delete `data/secret_key` (a new key is generated, which signs everyone out), or
-  write a key into it as the README describes under "Upgrading".
+  write a key into it as the app's account, in `data/`:
+  `(umask 077; openssl rand -hex 32 > secret_key)`.
 * **Every page says "Sign-in unavailable"** (HTTP 503). The accounts file `data/users.json` cannot
   be read, went missing after accounts were seen, or holds something this program does not write: an
   empty file, a missing field, a value of another type, or an account name `omop-agent users add`
@@ -418,8 +402,7 @@ approved. Things to check after an update:
   offers it a sign-out meanwhile. `/healthz`, which the container's health check reads, reports only
   that the app answers, so the container stays healthy during this. When the file cannot be read at
   start, the app does not start: the container keeps restarting and its log gives the same reason. A
-  missing file at start is a first run: the app starts with no accounts. (Not run in this bundle; the
-  page and the log lines were seen with `omop-agent serve` outside Docker.)
+  missing file at start is a first run: the app starts with no accounts.
 * **"The vocabulary database cannot be reached"** on the mappings page. Check
   `docker compose ps` and `docker compose logs db`.
 * **`init` scripts did not run** (no `omop` role). They only run when the database volume is

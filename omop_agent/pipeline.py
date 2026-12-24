@@ -711,7 +711,7 @@ class Pipeline:
             behaviours = upgrade_notice(self.ws)
             if behaviours:  # the first build since the update: say once what builds now do
                 self.log("  note: the first build of this project with the new version, which changes the CDM it "
-                         f"builds: {'; '.join(behaviours)} (README.md, \"Upgrading\")")
+                         f"builds: {'; '.join(behaviours)} (docs/upgrading.md)")
                 self.ws.audit("upgrade_notice", notice=UPGRADE_NOTICE, behaviours=behaviours)
             result = run_etl(self.conn, self.schemas, valid, self.cfg, self.ws)
             derived, moved = result.rows_derived(), result.rows_moved()

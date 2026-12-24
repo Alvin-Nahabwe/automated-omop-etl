@@ -325,7 +325,7 @@ def test_web_approval_is_refused_when_the_design_cannot_be_checked(tmp_path):
     assert gate_state(ws, "design").approval is None
 
 
-# ---- review fixes ----------------------------------------------------------------------
+# ---- changes made while the check or the approver is at work ---------------------------
 
 
 def _good_edit(ws: Workspace) -> None:
@@ -348,7 +348,7 @@ def _open(opened: list):
 
 @pytest.mark.postgres
 def test_a_spec_edited_during_the_terminal_prompt_is_not_approved(designed, monkeypatch):
-    """F1: the reviewer edits etl_spec.yaml while `omop-agent run` waits at the prompt and answers
+    """The reviewer edits etl_spec.yaml while `omop-agent run` waits at the prompt and answers
     yes. The broken spec is not approved and the mapping stage never reads it."""
     import typer
 
@@ -371,7 +371,7 @@ def test_a_spec_edited_during_the_terminal_prompt_is_not_approved(designed, monk
 
 @pytest.mark.postgres
 def test_the_gate_checks_a_spec_changed_during_review_again(designed):
-    """F1, other approvers: a change made while the approver was asked is checked again before the
+    """A change made while the approver was asked is checked again before the
     run goes on; a spec that keeps changing stops the run."""
     cfg = load_config(designed)
     ws = Workspace(cfg.workdir)
@@ -413,7 +413,7 @@ def test_the_gate_checks_a_spec_changed_during_review_again(designed):
 
 @pytest.mark.postgres
 def test_approvals_are_refused_while_a_run_is_in_progress(designed, tmp_path):
-    """F2: the check does not run beside a pipeline run (it could make the run fail on a deadlock)."""
+    """The check does not run beside a pipeline run (it could make the run fail on a deadlock)."""
     from omop_agent.runlock import run_lock
     from omop_agent.web.jobs import JobStore
 
@@ -444,7 +444,7 @@ def test_approvals_are_refused_while_a_run_is_in_progress(designed, tmp_path):
 @pytest.mark.postgres
 @pytest.mark.parametrize("locked", ["src.lab_results", "vocab.concept"])
 def test_the_check_stops_at_the_first_lock_wait(designed, monkeypatch, locked):
-    """F2/N3: a table another session holds makes the check stop at the first lock wait that times
+    """A table another session holds makes the check stop at the first lock wait that times
     out, with one blocking "busy" problem: it does not go on waiting, statement after statement."""
     import time
 
@@ -500,7 +500,7 @@ def _rewrite_during_check(monkeypatch, ws: Workspace, text: str) -> None:
 
 @pytest.mark.postgres
 def test_web_approval_records_only_the_spec_it_checked(designed, tmp_path, monkeypatch):
-    """F4 (web): the page showed a broken spec; it was fixed before the check and broken again
+    """The page showed a broken spec; it was fixed before the check and broken again
     during it. The broken spec is not approved."""
     ws = Workspace(load_config(designed).workdir)
     client = _web(designed.parent.parent, tmp_path / "data")
@@ -518,7 +518,7 @@ def test_web_approval_records_only_the_spec_it_checked(designed, tmp_path, monke
 
 @pytest.mark.postgres
 def test_web_approval_is_of_the_spec_the_reviewer_saw(designed, tmp_path):
-    """F4 (web): the spec was edited (without errors) after the reviewer opened the page; the
+    """The spec was edited (without errors) after the reviewer opened the page; the
     edit the reviewer did not see is not approved."""
     ws = Workspace(load_config(designed).workdir)
     client = _web(designed.parent.parent, tmp_path / "data")
@@ -533,7 +533,7 @@ def test_web_approval_is_of_the_spec_the_reviewer_saw(designed, tmp_path):
 
 @pytest.mark.postgres
 def test_cli_approval_records_only_the_spec_it_checked(designed, monkeypatch):
-    """F4 (command line): the spec is broken while it is being checked; it is not approved."""
+    """The spec is broken while it is being checked; it is not approved."""
     ws = Workspace(load_config(designed).workdir)
     good = ws.spec_yaml.read_text()
     _break(ws)
@@ -547,7 +547,7 @@ def test_cli_approval_records_only_the_spec_it_checked(designed, monkeypatch):
 
 @pytest.mark.postgres
 def test_an_unsafe_key_is_never_sent_to_explain(designed, monkeypatch):
-    """F5: a key expression sqlguard refuses is reported, and no statement built from it reaches
+    """A key expression sqlguard refuses is reported, and no statement built from it reaches
     the database, not even under EXPLAIN."""
     from omop_agent.db import Schemas
     from omop_agent.design import gate, validate
@@ -607,7 +607,7 @@ def _with_issues(tmp_path, monkeypatch, issues, passes: bool):
 
 @pytest.mark.parametrize("name", ["CONCEPTS_UNCHECKED", "VOCABULARIES_UNCHECKED"])
 def test_a_concept_check_that_could_not_run_blocks(tmp_path, monkeypatch, name):
-    """F6: the validator's 'could not check concept ids / vocabularies' warnings block."""
+    """The validator's 'could not check concept ids / vocabularies' warnings block."""
     from omop_agent.design import validate
 
     prefix = getattr(validate, name)
@@ -616,7 +616,7 @@ def test_a_concept_check_that_could_not_run_blocks(tmp_path, monkeypatch, name):
 
 
 def test_any_failure_of_the_check_blocks_without_a_traceback(tmp_path, monkeypatch):
-    """F7: a spec that is not UTF-8, and any exception from the validator, block (the stage is
+    """A spec that is not UTF-8, and any exception from the validator, block (the stage is
     marked failed; only the exception's type is reported)."""
     cfg = _offline(tmp_path)
     ws = Workspace(cfg.workdir)
@@ -632,7 +632,7 @@ def test_any_failure_of_the_check_blocks_without_a_traceback(tmp_path, monkeypat
 
 @pytest.mark.postgres
 def test_map_stops_on_a_spec_with_errors(designed):
-    """Deferred row 2: `omop-agent map` on its own checks the spec too, and stops without a traceback."""
+    """`omop-agent map` on its own checks the spec too, and stops without a traceback."""
     ws = Workspace(load_config(designed).workdir)
     _break(ws)
     r = CliRunner().invoke(app, ["map", "-c", str(designed)])
@@ -642,7 +642,7 @@ def test_map_stops_on_a_spec_with_errors(designed):
 
 
 def test_build_prints_a_spec_error_without_markup_trouble(tmp_path, monkeypatch):
-    """Deferred row 3: a message holding text rich reads as markup is printed as it is."""
+    """A message holding text rich reads as markup is printed as it is."""
     cfg = _offline(tmp_path)
     cfg_path = tmp_path / "omop_agent.yaml"
     cfg_path.write_text(yaml.safe_dump(cfg.model_dump(mode="json")))
@@ -655,11 +655,11 @@ def test_build_prints_a_spec_error_without_markup_trouble(tmp_path, monkeypatch)
     assert r.exit_code == 1 and "bad [/x] close" in r.output, r.output
 
 
-# ---- second review ---------------------------------------------------------------------
+# ---- what the check records and how often it runs --------------------------------------
 
 
 def test_a_failure_of_the_check_keeps_its_traceback(tmp_path, monkeypatch, capsys):
-    """N1: the operator sees only the exception's type, but the traceback is kept for whoever has
+    """The operator sees only the exception's type, but the traceback is kept for whoever has
     to find the cause: on stderr and in the audit log (not on the web app's audit page)."""
     from omop_agent.web.app import AUDIT_HIDDEN
 
@@ -699,10 +699,10 @@ def test_a_failure_of_the_check_keeps_the_sql_out_of_stderr(tmp_path, monkeypatc
 
 @pytest.mark.postgres
 def test_a_run_checks_the_design_once(designed, monkeypatch):
-    """N2: run_all checks the spec at the design gate and maps the spec it checked: one check, one
+    """Run_all checks the spec at the design gate and maps the spec it checked: one check, one
     design_issues.json, its warnings logged once by the design and mapping stages (`omop-agent map` on
     its own still checks, see test_map_stops_on_a_spec_with_errors). The build's own validation
-    (Pipeline.validated_spec) runs after the mapping and logs the warnings again: docs/deferred.md."""
+    (Pipeline.validated_spec) runs after the mapping and logs the warnings again: docs/known-issues.md, KI-012."""
     from omop_agent import pipeline as pipeline_module
     from omop_agent.design import gate
 
@@ -725,7 +725,7 @@ def test_a_run_checks_the_design_once(designed, monkeypatch):
 
 @pytest.mark.postgres
 def test_a_lock_wait_outside_the_gate_is_reported_without_a_traceback(designed, monkeypatch):
-    """N1 R1: a lock_timeout set for the role or the server (not by the gate) makes the build's own
+    """A lock_timeout set for the role or the server (not by the gate) makes the build's own
     validation stop at a lock wait; the command says it is not a spec problem and exits 1."""
     from omop_agent.db import Schemas
 
