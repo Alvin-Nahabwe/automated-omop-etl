@@ -1001,7 +1001,7 @@ def test_a_memory_path_reached_through_a_symlink_is_the_same_location(tmp_path):
     assert _shared(memory) == {key: [("AL", 1)]}
 
 
-# ---- review 4 / silent-failure pass on row 57: every early return of a record leaves nothing shared --
+# ---- every early return of a record leaves nothing shared -------------------------------------------
 def _fail_save(monkeypatch, memory_module, cfg_path):
     monkeypatch.setattr(memory_module, "save_location", lambda *a, **k: (_ for _ in ()).throw(OSError(28, "No space left on device")))
 

@@ -55,19 +55,6 @@ EVENT_DATE_FIELDS = {
     "note": ("note_date", None),
 }
 
-# The OMOP domain each event table's main concept field is expected to belong to.
-TABLE_DOMAIN = {
-    "visit_occurrence": "Visit",
-    "visit_detail": "Visit",
-    "condition_occurrence": "Condition",
-    "drug_exposure": "Drug",
-    "procedure_occurrence": "Procedure",
-    "device_exposure": "Device",
-    "measurement": "Measurement",
-    "observation": "Observation",
-    "specimen": "Specimen",
-}
-
 # The era tables the build derives (``ETLSpec.derive_eras``, ``etl.compiler.derived_era_tables``)
 # and the event table each is derived from.
 DERIVED_ERAS = {"condition_era": "condition_occurrence", "drug_era": "drug_exposure"}
@@ -211,10 +198,6 @@ class CdmTable:
     @property
     def primary_key(self) -> str | None:
         return next((f.name for f in self.fields if f.is_pk), None)
-
-    @property
-    def field_names(self) -> list[str]:
-        return [f.name for f in self.fields]
 
 
 class CdmSpec:

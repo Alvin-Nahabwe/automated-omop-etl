@@ -143,7 +143,6 @@ class LLMClient(ABC):
 
     def __init__(self, workspace: Workspace | None = None):
         self.workspace = workspace
-        self._call_no = 0
 
     @property
     def available(self) -> bool:
@@ -189,8 +188,7 @@ class LLMClient(ABC):
     ) -> None:
         if self.workspace is None:
             return
-        self._call_no += 1
-        calls_dir = self.workspace.root / "llm_calls"
+        calls_dir = self.workspace.llm_calls_dir
         calls_dir.mkdir(exist_ok=True)
         record = {
             "provider": self.provider,

@@ -75,14 +75,14 @@ Sizes are relative. They are the author's judgement from reading the code and no
 
 **Verify.** Fixture tests over the captured request bodies, a browser check in each role, the full suite, the demo, and an independent Opus review.
 **Risk.** Withholding more may weaken designs. Compare the design and mapping results on the demo before and after, and report the difference.
-**Done when** the README's privacy section describes the new rule and the fixture is part of the suite.
+**Done when** `docs/privacy.md` describes the new rule and the fixture is part of the suite.
 
 ---
 
 ## S2. The result page says what happened. Size M to L
 
 **User problem.** An OMOP lead sees "passed" and cannot tell that every diagnosis was filtered out. That the design changed after approval is only in a separate label.
-**Closes.** `ETL-1`, `ETL-2` (naming and first detectors), `ETL-3`, `ETL-10`, `ETL-11` (large losses), `APP-1` (labels), `APP-2`, `MAP-2`, `DOC-1`. **Decisions** A2 (labels), A7 (counts), A13. **Requirements** REQ-17, REQ-23, REQ-25 (counts), REQ-26 (warnings).
+**Closes.** `ETL-1`, `ETL-2` (naming and first detectors), `ETL-3`, `ETL-10`, `ETL-11` (large losses), `APP-1` (labels), `APP-2`, `MAP-2`. **Decisions** A2 (labels), A7 (counts), A13. **Requirements** REQ-17, REQ-23, REQ-25 (counts), REQ-26 (warnings).
 
 **Scope**
 1. For each mapping, the report counts the rows of its main source table before filters and joins, and says how many were used, merged into another record or excluded, by reason. Those three must add up to the rows read, or the difference shows as "unexplained". Records produced are a separate number, since one row can give several. Rows that no mapping uses are listed per table.

@@ -154,7 +154,7 @@ def test_derive_eras_off_and_overrides():
     late = spec.model_copy(deep=True)
     late.custom_sql = [CustomSQL(name="eras", target_table="metadata", sql="INSERT INTO cdm.drug_era SELECT 1")]
     assert labels(compile_spec(late, S))[-3:] == ["condition_era", "custom_eras", "cdm_source"]
-    # the validator says that spec SQL replaces the era step (the README advised adding eras so)
+    # the validator says that spec SQL replaces the era step (specs written before the build derived eras add them so)
     warned = [i for i in validate_spec(early, link_columns={}) if "era step" in i.message]
     assert [(i.severity, i.target_table) for i in warned] == [("warning", "drug_era")]
     assert "remove that mapping or custom SQL to let the build derive drug_era" in warned[0].message

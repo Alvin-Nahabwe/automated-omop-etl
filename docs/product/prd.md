@@ -247,7 +247,7 @@ The prototype has been checked by its author in a browser. **It has not been tes
 
 ## 14. The owner's requirements, one by one
 
-Numbers are those of the [audit of 2026-12-08](../audit/2026-12-08-phase1-audit.md), which took them from the owner's recording. They are unrelated to the `REQ` numbers above.
+Numbers are those of the [audit of 2026-12-08](https://github.com/Alvin-Nahabwe/automated-omop-etl/blob/51dfa98fc257b484e87668405ec910ad8e7347ee/docs/audit/2026-12-08-phase1-audit.md), which took them from the owner's recording. They are unrelated to the `REQ` numbers above.
 
 | Asked for | Answer | Where |
 |---|---|---|

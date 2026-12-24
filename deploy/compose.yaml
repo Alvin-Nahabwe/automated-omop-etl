@@ -2,7 +2,7 @@
 #
 #   cd deploy
 #   cp .env.example .env        # then set the passwords and keys in .env
-#   mkdir -p projects data athena source
+#   mkdir -p projects data athena source models
 #   docker compose up -d --build
 #   docker compose run --rm app users add YOUR-NAME --role operator
 #
@@ -15,9 +15,8 @@ name: omop-agent
 
 services:
   db:
-    # Pinned by digest to the postgres:16 image index read from Docker Hub on 2026-12-14, so every
-    # install runs the same server until it chooses to move; POSTGRES_IMAGE in .env overrides it
-    # (docs/deploy.md, "Updating").
+    # Pinned by digest to the postgres:16 image index, so every install runs the
+    # same server until it chooses to move; POSTGRES_IMAGE in .env overrides it (docs/deploy.md, "Updating").
     image: ${POSTGRES_IMAGE:-postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a}
     restart: unless-stopped
     # The postgres image starts as root and drops to its own user, so it keeps its default

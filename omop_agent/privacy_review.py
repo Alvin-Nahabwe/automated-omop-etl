@@ -182,7 +182,7 @@ def build_review(cfg: ProjectConfig, ws: Workspace) -> dict[str, Any] | None:
 def digest_payload(review: dict[str, Any]) -> dict[str, Any]:
     """The part of the review an approval covers. Later labels only withhold more; the destination
     is shown to the reviewer but left out, so that adding it did not withdraw existing approvals
-    (a moved ``base_url`` is therefore not caught by the digest: docs/deferred.md)."""
+    (a moved ``base_url`` is therefore not caught by the digest: docs/known-issues.md, KI-014)."""
     return {k: v for k, v in review.items() if k not in ("also_withheld", "destination")}
 
 

@@ -777,7 +777,7 @@ def test_llm_check_fails_when_the_server_accepts_a_request_without_the_key(monke
         if 200 <= without_key < 300:
             assert "accepts requests without a key" in first.detail
         else:  # an answer that says nothing about the key is not "open"
-            assert "accepts" not in first.detail and f"could not tell" in first.detail and f"HTTP {without_key}" in first.detail
+            assert "accepts" not in first.detail and "could not tell" in first.detail and f"HTTP {without_key}" in first.detail
             assert "expected 401" in first.detail and "503 means the model is still loading" in first.detail
 
 
@@ -1078,7 +1078,7 @@ def test_a_refusal_shows_the_json_error_code_when_there_is_no_message(monkeypatc
     assert "403 Forbidden: model_not_allowed" in str(e.value) and _b1_leaks(str(e.value)) == []
 
 
-# ---- what an error shows of the server's answer (review 3: B1-P, B1-E, N8) -------------------------
+# ---- what an error shows of the server's answer --------------------------------------------------
 SHORT_PASSWORD = "Ab3/x9z"  # a short password in llm.base_url (written there URL-encoded)
 _B64 = base64.b64encode
 PATHS = {401: "refusal", 403: "refusal", 400: "error", 500: "error", 200: "unexpected"}
@@ -1222,7 +1222,7 @@ def test_a_credential_after_bearer_or_basic_is_masked_whether_or_not_it_is_confi
     assert token not in str(e.value) and f"{scheme} *** rejected" in str(e.value)
 
 
-# ---- review 4: an unusable answer names its defect; list-root errors; short secrets ---------------
+# ---- an unusable answer names its defect; list-root errors; short secrets -------------------------
 @pytest.mark.parametrize("body,ctype,defect", [
     ('{"choices": []}', "application/json", "`choices` is empty"),
     ('{"id": "x", "object": "chat.completion"}', "application/json", "no `choices`"),

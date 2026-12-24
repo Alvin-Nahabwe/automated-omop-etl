@@ -1,6 +1,6 @@
 # Proposed target architecture
 
-Status: **proposed**, 2026-12-23. [docs/architecture.md](../architecture.md) describes what exists and stays the record of decisions. When the owner approves a decision below and it is built, its entry moves there.
+Status: **proposed**, 2026-12-23. [docs/architecture.md](../architecture.md) describes what exists, and [docs/decisions/](../decisions/README.md) records why. When the owner approves a decision below and it is built, its entry moves to a decision record.
 
 ## 1. Direction
 
@@ -79,14 +79,14 @@ Browser ─▶ web app ─┬─ projects, members, permissions ─▶ app schem
 - **Recommendation: (c), in two steps.** Members and mapping decisions first, because they need concurrent edits and history. Approvals and activity follow. Specs, SQL, reports and prompts stay as files, since people read and version them.
 - **Counterargument.** Files are easy to inspect, copy and repair, and (a) may do. If slice S4 reaches its response target with files, step one can wait until membership needs it.
 - **Condition.** The SQL that a design runs must not be able to write approvals. Today a separate database role for that SQL is optional and off in a new project (`omop_agent/cli.py`), and each project names its own database. Before approvals move, that role becomes required and the application schema gets its own server-wide connection setting. Until both are true, approvals stay in files.
-- **Migration.** Import once, keep the old files read-only, and export back to the same CSV and JSON. This is an expensive-to-reverse choice under `CLAUDE.md` and needs its own approval.
+- **Migration.** Import once, keep the old files read-only, and export back to the same CSV and JSON. This is an expensive-to-reverse choice under `CONTRIBUTING.md`, "What installed sites depend on", and needs its own approval.
 
 ### A6. Disclosure counts people
 
 - **Problem.** A value counts as common once it appears in five rows, so one patient with twelve visits can put their own name above the limit.
 - **Recommendation.** Count distinct people wherever a table links to the person key. Where it does not, withhold values until the data owner says that the table does not describe people (a facility list, for example). Never list exact birth dates.
 - **Consequence.** The person key is found today by the annotation step, *after* the profile the model reads. The rule needs it before, so the owner confirms the person key and links first. On a first run this adds one question.
-- **Counterargument.** More values are withheld, so proposals may get worse, and people already review the text before it is sent. The review is a person reading long lists. The rule is what the README promises.
+- **Counterargument.** More values are withheld, so proposals may get worse, and people already review the text before it is sent. The review is a person reading long lists. The rule is what `docs/privacy.md` promises.
 - **Compatibility.** The text to approve changes, so a project that has a privacy approval asks for it once more. That is intended.
 
 ### A7. Every row can be accounted for and found

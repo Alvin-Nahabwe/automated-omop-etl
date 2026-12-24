@@ -29,7 +29,7 @@ This repository is public. Entries on access and approvals describe the weakness
 **ETL-1. A mapping can lose every row and the build still passes.** *Reproduced, run twice.*
 - **Who:** everyone who relies on the verdict.
 - **Now:** source rows are counted after a rule's filter and joins, and a step that reads 0 rows gets no loss check. A one-word filter typo on the demo loaded 0 of 4,183 diagnoses. The build printed `PASS`, exited 0, and the report said "Verdict: PASSED".
-- **Effect:** a whole clinical domain can go missing. The README says "A PASS means the data is there".
+- **Effect:** a whole clinical domain can go missing. At `51dfa98` the README said "A PASS means the data is there".
 - **Should be:** count the source table before filters. Fail when a mapping loses more than half of its rows, unless a person accepted that.
 - **Counterargument:** filters are often right, and the report prints the filter's text. It gives no count, so a reader cannot tell a good filter from a typo.
 - **Accept when:** the typo fails and says "4,183 of 4,183 rows excluded by the filter".
@@ -38,7 +38,7 @@ This repository is public. Entries on access and approvals describe the weakness
 - **Who:** patients in any table with several rows per person.
 - **Now:** a value may be shown once it occurs in five rows. One patient with enough visits passes alone. Names, ID numbers, exact birth dates and a rare diagnosis of single synthetic patients reached the text prepared for the model, because the column names gave no hint.
 - **Cause:** `_top_values` in `omop_agent/profiling/profiler.py` uses `count(*)`; the code mapper applies the same rule. The person key is identified later than the profile.
-- **Effect:** the README's promise about values "seen fewer than 5 times" is literally kept and does not protect a person.
+- **Effect:** `docs/privacy.md`'s promise about values "seen fewer than 5 times" is literally kept and does not protect a person.
 - **Should be:** count distinct people, and withhold where rows cannot be linked to people (A6 in [architecture.md](architecture.md)).
 - **Counterargument:** the default model runs on site, and the privacy review shows this exact text. But that review is skipped when the model is declared on-premises, and prompts are kept on disk.
 - **Accept when:** a visit-level fixture leaks none of the four kinds of value into any prompt, viewer page or shareable report.
@@ -96,13 +96,13 @@ This repository is public. Entries on access and approvals describe the weakness
 
 **MAP-7. A model outage during mapping is quiet and is not made up later.** *Reproduced.* With the model returning errors, `map` exited 0 with string matches loaded and no word about the model. The next run kept all of it and sent no request. *Counterargument:* each code's rationale does say "No LLM review". *Accept when* the stage says how many codes the model never judged, and the next run asks about only those.
 
-**MAP-8. `--remap` discards reviewers' decisions.** *Reproduced; known, register row 10.* Two reviewed codes and their notes were gone afterwards, with no warning or backup. *Accept when* a person's decision survives unless they discard it.
+**MAP-8. `--remap` discards reviewers' decisions.** *Reproduced; known, `KI-010`.* Two reviewed codes and their notes were gone afterwards, with no warning or backup. *Accept when* a person's decision survives unless they discard it.
 
 **PRIV-2. Viewers can read the text prepared for the model.** *Reproduced.* The Privacy page needs only the viewer role. With PRIV-1, that includes identifiers. This was a recorded decision that rested on the small-cell rule. *Accept when* no response to a viewer contains the privacy text, or a source value held by fewer than five people.
 
-**PRIV-3. A privacy approval survives a change of model server.** *Reproduced; known, register row 14.* *Accept when* a changed address asks again.
+**PRIV-3. A privacy approval survives a change of model server.** *Reproduced; known, `KI-014`.* *Accept when* a changed address asks again.
 
-**PRIV-4. Mapping memory crosses projects without consent.** *Reproduced; partly known, register row 9.* `init` turns on a memory shared by all projects on the server. A wrong decision for "RBS" in one project was loaded in another as haemoglobin for 916 glucose results, and the quality check passed. The other project's name was shown too. *Should be:* sharing is the owner's choice, and a remembered concept is a candidate until confirmed. *Counterargument:* it is marked for review and saves real work. *Accept when* a new project shares nothing by default, and the same test loads no wrong row.
+**PRIV-4. Mapping memory crosses projects without consent.** *Reproduced; partly known, `KI-009`.* `init` turns on a memory shared by all projects on the server. A wrong decision for "RBS" in one project was loaded in another as haemoglobin for 916 glucose results, and the quality check passed. The other project's name was shown too. *Should be:* sharing is the owner's choice, and a remembered concept is a candidate until confirmed. *Counterargument:* it is marked for review and saves real work. *Accept when* a new project shares nothing by default, and the same test loads no wrong row.
 
 **ACC-1. Every account sees and acts on every project.** *Reproduced.* P0 before anyone outside the institution gets an account. There are three server-wide roles and no project owner or member. *Should be:* A4. *Until then:* one installation per group. *Counterargument:* the documents describe an internal tool for one team, and for that it is enough. *Accept when* roadmap S7's route test passes.
 
@@ -117,7 +117,7 @@ This repository is public. Entries on access and approvals describe the weakness
 | ID | P | Finding and evidence | Effect, and who | What to do; the case against | Accept when |
 |---|---|---|---|---|---|
 | ETL-6 | 2 | Tables and columns that nothing reads are not listed. The demo drops `village`, `hh_id` and others without a word. *Reproduced* | Data owners find out after loading | List them and ask why. Long lists: group by table | Every unread column has a decision |
-| ETL-7 | 2 | The value part of "Maps to value" is lost and not counted (Z82.4, R73.9). *Reproduced; the README lists it* | "Family history of" what, is unknown | Fill `value_as_concept_id`, or count the loss | Z82.4 carries its value |
+| ETL-7 | 2 | The value part of "Maps to value" is lost and not counted (Z82.4, R73.9). *Reproduced; `docs/limitations.md` lists it* | "Family history of" what, is unknown | Fill `value_as_concept_id`, or count the loss | Z82.4 carries its value |
 | ETL-8 | 2 | −99 and 999 load as results. `<5` becomes empty without its operator. *Reproduced* | Wrong averages; censored results lost | Split operator and number; ask about sentinels. An empty value is safer than a guess, so keep strict reading | `<5` loads as 5 with "<" |
 | ETL-9 | 2 | A plain rerun ignores changed source files. *Reproduced* | An old extract is taken for the new one | Compare fingerprints and say so. Keep the reuse | A changed file gives a warning |
 | ETL-11 | 2 | Half of a table may be lost before the build fails, and no reason for 50% is recorded. Keys that differ only by case or zeros look like unknown patients. *Reproduced* | Large losses under a pass | Show every loss above 5% beside the verdict. Poor linkage is common, so do not block at 5% | The two kinds of lost key have separate counts |
@@ -127,19 +127,19 @@ This repository is public. Entries on access and approvals describe the weakness
 | MAP-12 | 2 | Text in the data can address the model. It reached a prompt; whether a real model obeys is a *hypothesis* | A concept chosen by the data | Say in the prompt that values are data. APP-2 removes most of the harm | Such a term never loads without a person |
 | PRIV-5 | 2 | No way to delete a project. Its schemas and memory entries stay. *Reproduced* | Retention promises cannot be kept | A guarded delete that lists what it removes. Manual steps exist | A search finds nothing afterwards |
 | PRIV-6 | 2 | The CDM keeps source patient IDs and full birth dates, as OMOP allows. *Reproduced* | A shared backup identifies people | A sharing export without them, if sharing is ever approved | The export holds neither |
-| PRIV-7 | 2 | The repair agent's counting tool can narrow down small groups. *Reproduced; documented in the README* | A model could learn about one person | Apply PRIV-1's rule here; A2 lowers the need | The known patterns are refused |
-| PRIV-8 | 2 | Prompts and profiles are readable by other accounts on the server. *Reproduced; register row 3* | Patient data seen by other server users | Restrict new files. A dedicated server may have one account | New files are private |
+| PRIV-7 | 2 | The repair agent's counting tool can narrow down small groups. *Reproduced; documented in `docs/limitations.md`* | A model could learn about one person | Apply PRIV-1's rule here; A2 lowers the need | The known patterns are refused |
+| PRIV-8 | 2 | Prompts and profiles are readable by other accounts on the server. *Reproduced; `KI-003`* | Patient data seen by other server users | Restrict new files. A dedicated server may have one account | New files are private |
 | ACC-2 | 2 | Page views are not recorded, weak passwords are accepted, and people cannot change their own. *Reproduced* | Little to show after an incident | Log views by account and project; refuse common passwords | S7's criteria |
-| AUD-1 | 2 | The approval record cannot prove who approved to someone who doubts the server's administrators. *Reproduced; partly accepted, register row 66.* P1 if approvals must serve as evidence | Auditors | Link approvals and log entries so that changes show. File access already gives full control | A changed record is flagged |
+| AUD-1 | 2 | The approval record cannot prove who approved to someone who doubts the server's administrators. *Reproduced; partly accepted by the owner on 2026-12-14, see [usage.md](../usage.md#the-mapping-memory).* P1 if approvals must serve as evidence | Auditors | Link approvals and log entries so that changes show. File access already gives full control | A changed record is flagged |
 | UX-4 | 2 | The report leaves the app and runs to 13,721 px; the activity page shows raw JSON; design and report miss contrast in 4 places each. *Reproduced* | Readers lose their place | Results page (S3), then fix contrast | axe finds nothing |
-| UX-5 | 2 | A damaged approvals or status file in one project breaks the projects page for everyone. A damaged configuration file does not. *Reproduced; related to register row 120* | All users | Show that project as unreadable | Other projects still open |
+| UX-5 | 2 | A damaged approvals or status file in one project breaks the projects page for everyone. A damaged configuration file does not. *Reproduced; related to `KI-120`* | All users | Show that project as unreadable | Other projects still open |
 | OPS-1 | 2 | Accounts are created and changed only on the server. *Read* | Administrators | A page in S7 | No shell for routine changes |
 | OPS-2 | 2 | No restore instructions, releases or lock file; `/healthz` is constant. Two builds of one commit can differ. *Reproduced in part* | Administrators | Tag releases, lock versions, document a tested restore. Unpinned versions do bring security fixes | A restore on a clean server is shown |
 | OPS-3 | 2 | A build step has no time limit. *Read* | One bad rule can occupy the shared database | A generous limit per step. Stop exists | The limit ends a runaway step |
 | OPS-4 | 2 | `check` during a build writes a false result. One database role serves all projects. Each project loads its own vocabulary, about 11 GB (*estimate*). *First: reproduced; others: read* | Operators | Take the run lock; a role per project with S7; allow one versioned vocabulary | `check` refuses during a build |
 | ATL-1 | 2 | ATLAS is reached only by instructions, and Achilles only through the optional R image. *Read.* P1 for the owner's aim of "up to ATLAS" | Researchers | A9, when a user needs it | A release appears in the named ATLAS version |
 | ETL-12 | 3 | Condition, drug and measurement IDs can change between identical builds. *Reproduced; one trigger not found* | Anyone who stores those IDs | Order by source row, or say so | Two builds are identical |
-| DOC-1 | 3 | `CLAUDE.md` says the suite prints 650 passed in 3 minutes; it is 2,195 now. The README's "A PASS means the data is there" is wrong (ETL-1). `docs/local-llm.md` cites a mapping measurement that was not found | Contributors | Correct with S1 and S2 | They match a run |
+| DOC-1 | 3 | `CLAUDE.md` says the suite prints 650 passed in 3 minutes; it is 2,195 now. The README's "A PASS means the data is there" is wrong (ETL-1). `docs/local-llm.md` cites a mapping measurement that was not found. *Corrected since `51dfa98`: none of the three statements is in the documents now* | Contributors | None | Done |
 
 ## 3. Coverage register
 
@@ -267,10 +267,10 @@ These worked when tested, often under attack. Changes must not lose them.
 - **Domain routing** keeps numbers and units when it moves a result.
 - **Approvals bound to content.** Changing what was approved cancels the approval, and a stale page cannot save over someone else's change.
 - **Model limits in code.** Invented concept IDs cannot load (28 of 28 blocked). The model never writes to the CDM directly, and every prompt and answer is kept.
-- **Text that admits limits.** "Not fully reviewed", "INCOMPLETE" and the README's limits section.
+- **Text that admits limits.** "Not fully reviewed", "INCOMPLETE" and `docs/limitations.md`.
 - **Access controls.** A role check and form protection on every route, sessions that end at once when an account is disabled, sign-in throttling, and containment of project paths.
 - **Operations.** A locked-down Docker setup, a run lock that survives crashes, pages that work without JavaScript, and a demo that runs offline in 10 seconds.
-- **The tests and the Deferred register.**
+- **The tests and the register of known issues.**
 
 ## 6. Measurements
 
@@ -280,7 +280,7 @@ These worked when tested, often under attack. Changes must not lose them.
 | about 100,000 | 5.7 s | 1.7 s | 3.8 s | 2.4 s | 1.2 s |
 | about 1,000,000 | 30.5 s | 2.1 s | 18.0 s | 17.2 s | 2.4 s |
 
-4 CPUs, 78-concept vocabulary, no model. A real vocabulary and a real model dominate: earlier project records give about an hour of candidate search per 1,000 terms (`docs/architecture.md`) and 3 h 18 min for one design on 4 cores (register row 30). We measured neither. A code list with 3,019 codes loads in 1.5 s.
+4 CPUs, 78-concept vocabulary, no model. A real vocabulary and a real model dominate: earlier project records give about an hour of candidate search per 1,000 terms (`docs/architecture.md`) and 3 h 18 min for one design on 4 cores (`docs/local-llm.md`). We measured neither. A code list with 3,019 codes loads in 1.5 s.
 
 ## 7. Where a person must leave the application
 
@@ -302,6 +302,6 @@ We claim no compliance with any law. Before real data, the owner needs answers o
 
 ## 9. Compared with the audit of 2026-12-08
 
-[That audit](../audit/2026-12-08-phase1-audit.md) reached the same overall view: strong engine, missing product. It was read after our first conclusions, but the authors are alike, so this is weak confirmation. Its main gaps are still open (dictionary, project setup, members, versions, mapping evaluation).
+[That audit](https://github.com/Alvin-Nahabwe/automated-omop-etl/blob/51dfa98fc257b484e87668405ec910ad8e7347ee/docs/audit/2026-12-08-phase1-audit.md) reached the same overall view: strong engine, missing product. It was read after our first conclusions, but the authors are alike, so this is weak confirmation. Its main gaps are still open (dictionary, project setup, members, versions, mapping evaluation).
 
 New here: ETL-1, ETL-3, ETL-4, ETL-5, ETL-10, PRIV-1, the cross-project result of PRIV-4, MAP-6, MAP-7, the comparison with Data2Evidence's source code, and the corrected ATLAS facts.

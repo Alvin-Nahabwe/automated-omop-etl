@@ -1,11 +1,11 @@
 # Running omop-agent on a self-hosted open-weight model (CPU)
 
 omop-agent needs an LLM for four things: interpreting the source profile, drafting the ETL design,
-choosing standard concepts for source codes, and the repair agent's tool loop. Since this version
-the default is a **self-hosted open-weight model** served on your own machine through an
-OpenAI-compatible API (`llm.provider: openai_compatible`). Prompts need never leave your
-infrastructure. Once you declare that with `llm.on_premises: true`, no data goes to a third
-party and the privacy review gate is not required (see "Privacy" below).
+choosing standard concepts for source codes, and the repair agent's tool loop. It uses a
+**self-hosted open-weight model** served through an OpenAI-compatible API
+(`llm.provider: openai_compatible`). When the model runs on your own machines, prompts never leave
+your infrastructure. Declare that with `llm.on_premises: true`, and the privacy review is not required
+(see [privacy.md](privacy.md#where-prompts-go)).
 
 ## Choosing a model for a CPU-only server
 
@@ -42,12 +42,9 @@ llama-server -m /models/gpt-oss-120b-MXFP4.gguf \
   --jinja -c 32768 -np 1 -t 32 --cache-ram 0 --host 127.0.0.1 --port 8080
 ```
 
-Run on 2026-12-08 with gpt-oss-20b (`-t 4`) on a 4-core, 15 GB machine: `/health` answered
-`{"status":"ok"}` and `omop-agent llm-check` passed 6 of 6 checks. Not run with the 120b.
-Run again the same day on `llama-server` built from tag b13043 (commit 6606b17, the source
-revision of the pinned image), on amd64, with gpt-oss-20b, `--jinja -c 32768 -np 1 -t 4`,
-`LLAMA_ARG_CACHE_RAM=0` and `reasoning_effort: medium`: `llm-check` passed 6 of 6. The image
-itself was not pulled or run here.
+These settings were tested with gpt-oss-20b on a 4-core, 15 GB machine, on a `llama-server` built from
+tag b13043 (`omop-agent llm-check` passed 6 of 6 checks). The 120b model and the container image have
+not been tested.
 
 * `--jinja` uses the model's own chat template. It is required: without it llama-server does not
   return tool calls, and the repair agent cannot work.
@@ -56,9 +53,9 @@ itself was not pulled or run here.
   gets the whole context.
 * `-t` is the number of threads: the number of physical cores (not hyper-threads).
 * `--cache-ram 0` turns off llama-server's extra prompt cache in RAM, which defaults to 8 GB on
-  top of the model. On a machine sized for the model it can run the server out of memory: in a
-  2026-12-08 run, gpt-oss-20b (12 GB) on a 15 GB machine was killed by the kernel during the design
-  stage with the default, and stayed at 13.6 GB for four hours with `--cache-ram 0`. The prefix
+  top of the model. On a machine sized for the model it can run the server out of memory:
+  gpt-oss-20b (12 GB) on a 15 GB machine was killed by the kernel during the design stage with the
+  default, and stayed at 13.6 GB for four hours with `--cache-ram 0`. The prefix
   cache in the next point still works without it. Raise it only if RAM is well beyond the model's
   size.
 * Keep the server on `127.0.0.1` (or a private address) and do not expose it to the internet. To
@@ -152,16 +149,20 @@ needed. Compare `demo-local/work/mappings/*.csv` and `etl_spec.yaml` with a repl
 ## Speed
 
 A rough guide for gpt-oss-120b on a recent two-socket Xeon or EPYC server (llama.cpp, 4-bit): about
-15-20 generated tokens per second, and 100-250 prompt tokens per second. A project of the size of
-the Nairobi HDSS needs on the order of 30-80 model calls (one annotation, one plan, one design
+15-20 generated tokens per second, and 100-250 prompt tokens per second. A project the size of
+a large HDSS needs on the order of 30-80 model calls (one annotation, one plan, one design
 call per CDM table, one mapping call per 20-30 codes, and a few repair turns), so expect the
 LLM-driven stages to take one to several hours on a CPU. That is fine for an ETL that is designed
 once and reviewed by people, and the build, the checks and re-runs do not call the model.
 
-The calls are independent of each other's timing, so a slow server only makes the stages slower.
-Raise `timeout_seconds` if a single call (a large design table) times out.
+A small server is much slower. gpt-oss-20b on 4 cores generated 3.5 to 5 tokens per second and took
+3 h 18 min for the demo's design. At that speed an answer of `max_tokens: 16384` does not fit in
+`timeout_seconds: 3600`.
 
-When the server fails during a call:
+A slow server only makes the stages slower. Raise `timeout_seconds` if a single call (a large design
+table) times out.
+
+### When the server fails during a call
 
 * **Short blips are retried.** The same request is sent again after a refused connection, or a
   connection that dropped or an HTTP 429, 502, 503 (llama-server answers 503 "Loading model" while
@@ -191,29 +192,7 @@ When the server fails during a call:
   unset. After changing those, start over with `omop-agent run --redesign` (or `--fresh`), which
   discards the kept answers.
 
-## Privacy
-
-With `provider: openai_compatible`, whether the privacy review gate applies depends on what the
-operator declares, not on the server's address:
-
-* `llm.on_premises: true`: the model runs on infrastructure you control, so prompts stay there.
-  No review is required, and the mapping memory's remembered descriptions from other projects
-  may go into prompts.
-* unset or `false`: the review is required, and the remembered descriptions are
-  left out of prompts. This holds whatever `base_url` is.
-
-A local address does not prove the model is local. `127.0.0.1` can be an SSH tunnel to a rented
-GPU; a private or dotless name can be a gateway or VPN to a hosted API. An Ollama cloud model
-(a model name ending in `:cloud` or `-cloud`) runs in Ollama's cloud while being served through
-the local Ollama API. Set `on_premises: true` only when the model itself runs on your machines.
-`omop-agent status`, `llm-check` and the pipeline log print a warning (and never change the gate)
-when a declared server has a public host or a cloud model name. They also say how to declare
-it when the setting is missing.
-
-The data-minimisation rules apply whatever the model: no patient rows, small-cell suppression,
-identifier columns withheld, and the repair agent can only count.
-
-## Improving quality: retrieval (RAG)
+## What is looked up instead of asked
 
 A smaller open model knows less than a frontier model, but much of what these tasks need is
 looked up, not reasoned. omop-agent retrieves where it matters most:
@@ -223,37 +202,10 @@ looked up, not reasoned. omop-agent retrieves where it matters most:
   re-search with better terms. It cannot invent a concept id.
 * **The CDM conventions** for each target table (the field-level ETL conventions of the OMOP CDM
   v5.4 specification) are put into each design prompt.
-* **The mapping memory** (`mapping.memory_path`) keeps every mapping a person approved, across
-  projects. `omop-agent init` sets it to `~/.omop-agent/mapping_memory.sqlite` (in the Docker
-  deployment `/srv/data/mapping_memory.sqlite`, shared by all projects), or to
-  `$OMOP_AGENT_MAPPING_MEMORY`.
-  * A term whose description reviewers already mapped (the same text after normalising case,
-    spacing and punctuation; in the same source vocabulary; every reviewer chose the same
-    concept; the concept is still a valid standard concept of a domain the field accepts) takes
-    that concept with no model call. The decision says who approved it in which project, and it
-    is UNCHECKED (method `memory`, confidence = the similarity of the term to the concept's name) for a reviewer to
-    confirm; it is loaded into the ETL meanwhile when `mapping.use_unchecked_in_etl` is true.
-    Set `mapping.memory_auto_approve: true` to approve such decisions without a reviewer.
-  * For the other terms, the concepts reviewers chose for the three most similar remembered terms
-    (in any source vocabulary) join the candidates, and the prompt lists them as reviewed
-    examples; a line from another source vocabulary says so. They are a hint the model weighs. If
-    it picks a concept that the memory offered and the term's own search does not score strongly,
-    the mapping is UNCHECKED unless
-    `mapping.memory_auto_approve` is true.
-  * Local codes without a word of three or more letters ("1", "M") are never matched: they mean
-    different things in different sources.
-  * Only decisions a person approved are kept (a reviewer's own concept, or a suggestion approved
-    in the web app), only for terms seen at least `privacy.min_cell_count` times, and each
-    project's entries are replaced whenever its mappings are written, so a corrected mapping
-    replaces the old one. With a model not declared on premises (no
-    `llm.on_premises: true`), the remembered concepts are still offered but other projects'
-    term descriptions are not put into prompts.
-  * The memory is written by `map`, `apply-mappings` and `run`; `omop-agent mapping-memory` records
-    the current project's reviewed mappings and shows the memory's size.
-* **Planned**: semantic concept search (a small local embedding model and `pgvector`) so that
-  candidates are found by meaning as well as spelling; approved designs from earlier projects
-  retrieved as examples for the design stage; and the data-quality check descriptions and known
-  fixes retrieved for the repair agent.
+* **The mapping memory** adds what reviewers decided before, across projects
+  ([usage.md](usage.md#the-mapping-memory)).
+
+Candidates are found by spelling, not by meaning: there is no semantic (embedding) search yet.
 
 Retrieved text lengthens prompts, and on a CPU prompt processing is the slow part, so each
-addition is measured against the demo and the HDSS test set before it is enabled by default.
+addition has to be measured against the demo and the HDSS test set before it is enabled by default.

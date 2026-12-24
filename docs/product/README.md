@@ -143,5 +143,5 @@ Everything after S2 depends on it.
 | Done | Phases A to D of the review. A separate AI reviewer then attacked the package, which changed the release design (A1), the scope of S1 and S2, the MVP boundary and the order of validation. A second one checked the facts and found 19 errors, now corrected. Both are AI agents, so this is not outside validation |
 | Not started | Any implementation |
 | Next action | The owner answers decisions 1 to 3. Then: run `what-if-oracle` on the privacy digest change and write the S1 implementation plan |
-| Where work is recorded | Slice status in roadmap.md; finished decisions move to [docs/architecture.md](../architecture.md); deferrals in [docs/deferred.md](../deferred.md) |
-| To rerun the checks | The commands in `CLAUDE.md`, "Verification commands" |
+| Where work is recorded | Slice status in roadmap.md; finished decisions move to [docs/decisions/](../decisions/README.md); deferrals in [docs/known-issues.md](../known-issues.md) |
+| To rerun the checks | The commands in [CONTRIBUTING.md](../../CONTRIBUTING.md#checking-a-change), "Checking a change" |

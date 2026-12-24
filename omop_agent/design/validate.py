@@ -1376,7 +1376,7 @@ def _static_spec(spec: ETLSpec, cat: _SourceCatalog) -> list[SpecIssue]:
             )
         )
     if spec.derive_eras:
-        # spec SQL for an era table (the README's advice before the build derived eras) replaces the step
+        # spec SQL for an era table (as specs written before the build derived eras have) replaces the step
         issues += [SpecIssue(severity="warning", target_table=era, message=(
             f"the spec loads {era} itself, which replaces the build's OHDSI era step (derive_eras): remove that "
             f"mapping or custom SQL to let the build derive {era} from the {DERIVED_ERAS[era]} records"))

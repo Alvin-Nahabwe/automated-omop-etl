@@ -818,7 +818,7 @@ class OpenAICompatibleLLM(LLMClient):
             error_type=type(error).__name__ if error else None,
         )
         if isinstance(error, AgentStopped):
-            # a stop is never lost: a log that cannot be written does not take its place (row 101)
+            # a stop is never lost: a log that cannot be written does not take its place
             self._log_ended_call(error, **logged)
             raise error
         if error is not None:
