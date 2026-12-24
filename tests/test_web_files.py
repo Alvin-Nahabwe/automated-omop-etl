@@ -365,7 +365,7 @@ def test_a_sign_in_that_raises_leaves_no_attempt_counted(tmp_path, monkeypatch):
         assert r.status_code == 500  # never 429: an attempt that raised is not counted as in flight
 
 
-# ---- silent-failure follow-ups ---------------------------------------------------------
+# ---- refusals and failures that must be told apart, logged or warned about --------------
 
 
 def test_a_refusal_caused_only_by_checks_in_flight_is_told_apart_from_a_lockout():
@@ -513,7 +513,7 @@ def test_a_file_widened_again_after_a_failed_narrowing_is_warned_about_again(tmp
     assert caplog.text.count("chmod 600") == 2
 
 
-# ---- third silent-failure pass ---------------------------------------------------------
+# ---- advice for data files that cannot be narrowed, and links, pipes and other owners ---
 
 
 def test_the_message_for_a_file_of_another_owner_advises_chown_to_the_running_uid(tmp_path, caplog, monkeypatch):
@@ -850,7 +850,7 @@ def test_a_file_of_another_owner_whose_mode_cannot_change_gets_chown_advice_even
     assert "chown" in caplog.text
 
 
-# ---- third review round ----------------------------------------------------------------
+# ---- unreadable accounts files and logs, link targets, unknown hash schemes -------------
 
 
 def _login_client(tmp_path, **kw):

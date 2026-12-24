@@ -123,6 +123,14 @@ def _decide(client, ws, code, action, concept_id=None, note="", expected=None):
 # ---- accounts ------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("name, shown", [("olive", "Olive O."), ("vera", "vera")])
+def test_every_page_names_the_signed_in_user(site, name, shown):
+    """The full name, or the account's name when it has none."""
+    client, *_ = site
+    login(client, name)
+    assert re.search(rf'<span class="who">\s*<span>{re.escape(shown)} ', client.get("/").text)
+
+
 def test_user_store(tmp_path):
     users = UserStore(tmp_path)
     u = users.add("Alice", "long-enough-pw", "reviewer", "Alice N.")
@@ -225,7 +233,6 @@ def test_an_audit_value_that_is_not_text_does_not_break_its_readers(site):
     field is written as U+FFFD: the activity page and every later report still render, rather
     than failing on each read of the append-only log."""
     from omop_agent.report.inspection import build_report
-    from omop_agent.workspace import utcnow
 
     client, ws, *_ = site
     ws.audit("repair", iteration=1, summary="could not fix it \ud800 sorry", key="k\udcff")
@@ -851,11 +858,9 @@ def test_a_passed_run_says_what_failed_without_failing_it(site, monkeypatch):
 
 @pytest.mark.postgres
 def test_a_run_stopped_by_a_lock_wait_says_so(site, monkeypatch):
-    """N1 R1: a lock_timeout from the role or the server ends the run with the server's hint, not
+    """A lock_timeout from the role or the server ends the run with the server's hint, not
     with the exception's class name."""
     from datetime import datetime, timezone
-
-    import psycopg
 
     from omop_agent.pipeline import Pipeline
     from omop_agent.web import projects, worker
@@ -1118,7 +1123,7 @@ def test_review_cycle_with_recorded_approvals(tmp_path):
         _drop(prefix)
 
 
-# ---- fixes from review ---------------------------------------------------------------
+# ---- broken specs, shared schemas, other runs, sign-in limits -------------------------
 
 
 def test_a_broken_spec_file_does_not_break_the_pages(site):

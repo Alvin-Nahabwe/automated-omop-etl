@@ -153,28 +153,6 @@ def rollback_only(conn: psycopg.Connection, timeout_ms: int = 60_000) -> Iterato
         yield conn
 
 
-def dry_run(conn: psycopg.Connection, sql: str, timeout_ms: int = 60_000) -> tuple[int | None, str | None]:
-    """Execute ``sql`` and roll back. Returns (rowcount, error)."""
-    try:
-        with rollback_only(conn, timeout_ms):
-            n = execute(conn, sql)
-        return n, None
-    except psycopg.Error as e:
-        return None, short_error(e)
-
-
-def readonly_query(
-    conn: psycopg.Connection, sql: str, limit: int = 50, timeout_ms: int = 30_000
-) -> list[dict]:
-    """Run a query in a READ ONLY transaction that is rolled back, returning at most ``limit`` rows."""
-    with conn.transaction(force_rollback=True):
-        execute(conn, "SET TRANSACTION READ ONLY")
-        execute(conn, f"SET LOCAL statement_timeout = {int(timeout_ms)}")
-        with conn.cursor() as cur:
-            cur.execute(sql)  # type: ignore[arg-type]
-            return list(cur.fetchmany(limit)) if cur.description else []
-
-
 def error_trace(e: BaseException) -> str:
     """The traceback of ``e`` and the exceptions it was raised from or during, as Python prints it,
     with each exception's line given by short_error: a database error's str() carries the statement

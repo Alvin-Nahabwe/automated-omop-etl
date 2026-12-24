@@ -17,7 +17,6 @@ from ..db import Schemas, ensure_schema, execute, fetch_all, qi, scalar, short_e
 from .spec import RESOURCE_PKG, load_cdm_spec
 
 _CREATE = re.compile(r"CREATE TABLE @cdmDatabaseSchema\.(\w+)\s*\((.*?)\);", re.S | re.I)
-_PK = re.compile(r"ALTER TABLE @cdmDatabaseSchema\.(\w+)\s+ADD CONSTRAINT (\w+) PRIMARY KEY \((\w+)\);", re.I)
 
 
 def _ddl_text(name: str) -> str:
@@ -64,24 +63,6 @@ def create_cdm_tables(
             execute(conn, stmt)
             created.append(table)
     return created
-
-
-def add_primary_keys(conn: psycopg.Connection, schemas: Schemas, tables: list[str] | None = None) -> None:
-    """Add the official primary keys (after loading; duplicate keys raise)."""
-    for m in _PK.finditer(_ddl_text("OMOPCDM_postgresql_5.4_primary_keys.sql")):
-        table, cname, col = m.group(1).lower(), m.group(2), m.group(3)
-        if tables is not None and table not in tables:
-            continue
-        schema = schema_for(table, schemas)
-        exists = scalar(
-            conn,
-            "SELECT 1 FROM pg_constraint c JOIN pg_namespace n ON n.oid = c.connamespace "
-            "WHERE n.nspname = %s AND c.conname = %s",
-            (schema, cname),
-        )
-        if exists:
-            continue
-        execute(conn, f"ALTER TABLE {qi(schema)}.{qi(table)} ADD CONSTRAINT {qi(cname)} PRIMARY KEY ({qi(col)})")
 
 
 # The id maps give each source key its CDM id. A key that did not become a row is moved to the

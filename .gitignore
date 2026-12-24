@@ -12,10 +12,12 @@ venv/
 
 # Project workspaces hold patient-level data and generated artifacts: never commit them.
 /workspace/
-/work/
+work/
 *.workspace/
-examples/demo/work/
 examples/demo/data/
+# The demo projects the documentation creates in the checkout.
+/omop-demo/
+/demo-local/
 
 # Athena vocabulary downloads are large and licensed per user.
 /vocab/

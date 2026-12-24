@@ -2683,7 +2683,7 @@ def test_every_link_predicate_is_the_link_test():
 
 
 # --------------------------------------------------------------------------------------
-# a database that cannot run the scope check is not a defect of the spec (row 57)
+# a database that cannot run the scope check is not a defect of the spec
 # --------------------------------------------------------------------------------------
 
 

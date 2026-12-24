@@ -1,4 +1,4 @@
-"""The repair agent's answers during its run, and the counts that run once after it (register row 86).
+"""The repair agent's answers during its run, and the counts that run once after it.
 
 While the agent runs, every answer it gets is independent of record values: the edit tools answer
 with fixed texts from checks that read no record (and invoke no planner), and ``count_records``
@@ -1853,7 +1853,7 @@ def test_a_database_that_cannot_run_a_check_after_the_repair_stopped_stops_the_w
     monkeypatch.setattr(repair, "build_repair_tools", build)
     model = _Model([VISIT_END, ("t", {})])
     expected = repair.RepairStopped if raises == "SyntaxError" else ToolStopped
-    with pytest.raises(expected) as stop:
+    with pytest.raises(expected):
         _repair(state, ws, model)
     assert [a["reverted"] for a in json.loads(ws.repairs_json.read_text())] == [True]
     assert not ws.spec_yaml.exists()

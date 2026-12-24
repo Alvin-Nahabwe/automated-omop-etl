@@ -3,3 +3,7 @@ projects/
 data/
 athena/
 source/
+models/
+# Database dumps and file archives (docs/deploy.md, "Backups") hold patient data and secrets.
+*.dump
+*.tgz

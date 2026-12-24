@@ -351,8 +351,3 @@ def na_marker_count(entry: dict[str, Any], column: str | None = None) -> int:
         for c in entry.get("columns", [])
         if column is None or c.get("name") == column
     )
-
-
-def load_manifest(ws: Workspace) -> dict[str, Any] | None:
-    p = ws.root / MANIFEST
-    return json.loads(p.read_text()) if p.exists() else None

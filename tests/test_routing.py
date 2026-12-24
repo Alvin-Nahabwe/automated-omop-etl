@@ -443,7 +443,7 @@ def test_vocabulary_shared_by_tables_of_different_domains(tmp_path):
 
 
 def test_import_review_refreshes_domains_first(tmp_path, monkeypatch):
-    """DA9: a reviewer's concept is checked against the domains the current spec accepts."""
+    """A reviewer's concept is checked against the domains the current spec accepts."""
     from omop_agent.models import ConceptCandidate
     ws = Workspace(tmp_path / "work")
     d = MappingDecision(source_vocabulary_id="SRC_LAB", source_code="MRDT", source_name="MRDT", frequency=50,
@@ -537,7 +537,7 @@ def test_a_reviewers_confirmation_of_the_suggested_concept_stays_approved(tmp_pa
 
 
 def test_reapplied_review_edits_use_the_current_spec(tmp_path, monkeypatch):
-    """DA9: ``apply_reviewed_mappings`` hands import_review the domains of the spec as it is now."""
+    """``apply_reviewed_mappings`` hands import_review the domains of the spec as it is now."""
     import shutil
 
     from omop_agent.pipeline import Pipeline
@@ -952,7 +952,7 @@ def test_routing_moves_records(cdm, indexed):
 
 @pytest.mark.postgres
 def test_non_event_domain_stays(cdm, tmp_path):
-    """DA3: a concept of a domain without an event table (Meas Value, Unit) is a mapping error: the
+    """A concept of a domain without an event table (Meas Value, Unit) is a mapping error: the
     record stays, so fkDomain keeps reporting it."""
     conn, schemas = cdm
     insert(conn, schemas, "condition_occurrence", [cond(1, 107), cond(2, 108), cond(3, 101)])
@@ -977,7 +977,7 @@ def test_non_event_domain_stays(cdm, tmp_path):
 
 @pytest.mark.postgres
 def test_no_id_reuse_across_route_steps(cdm):
-    """DA4: condition 15 moves to observation, then a drug record moves to condition: it gets 16,
+    """Condition 15 moves to observation, then a drug record moves to condition: it gets 16,
     not the 15 the first move freed."""
     conn, schemas = cdm
     insert(conn, schemas, "condition_occurrence", [cond(i, 101) for i in range(1, 15)] + [cond(15, 102)])
@@ -997,7 +997,7 @@ def test_no_id_reuse_across_route_steps(cdm):
 
 @pytest.mark.postgres
 def test_nan_and_overflow_quantity(cdm):
-    """DA6: a quantity that is not an integer (a fraction, NaN, out of range) becomes NULL in the
+    """A quantity that is not an integer (a fraction, NaN, out of range) becomes NULL in the
     integer quantity of procedure_occurrence and is counted; the step does not fail."""
     conn, schemas = cdm
     rows = []
