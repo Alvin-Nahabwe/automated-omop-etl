@@ -29,6 +29,10 @@ fixed are in [known-issues.md](known-issues.md).
 * Not read or written: a data dictionary of the source, and mappings made in Usagi. The registration of
   the CDM in ATLAS/WebAPI is listed in the report and done by hand.
 * The ETL design is reviewed in the browser but edited on the server (`etl_spec.yaml`).
+* **A review gate's approval has no withdraw action**, in the browser or on the command line. It stops
+  counting while what was approved is changed, and counts again if the change is undone.
+* **Nothing in the bundle schedules backups or sends alerts.** Docker restarts a container that exits, not
+  one that is only unhealthy. Failed stages are in `audit.jsonl`.
 * The demo vocabulary and the recorded model answers are synthetic and hand-written. Never load the
   fixture vocabulary into a real CDM.
 
