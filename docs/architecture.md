@@ -743,7 +743,7 @@ carry the step's label, so a second mapping into a table gets its own key
 | Check | What it counts | Severity, threshold | Given to the repair agent |
 |---|---|---|---|
 | `etlStepError` | a step that failed | fatal; convention for a route or era step | only for a step that runs spec SQL (a mapping, custom SQL, or an id map of a mapping's keys) and did not fail for a missing privilege |
-| `etlRecordRetention` | source rows of a mapping not kept after the person and visit joins and the required-field rules | convention, 5% | yes |
+| `etlRecordRetention` | source rows of a mapping not kept after the person and visit joins and the required-field rules; rows its own filter or inner joins leave out are not counted, except those the filter could not decide | convention, 5% | yes |
 | `etlRecordLoss` | the same, when more than 100 - `quality.min_record_retention_pct` percent are lost (default: half) | fatal | yes |
 | `etlInvalidValue` | values a conversion could not read, per field and for the `WHERE` | convention, 5%, for date and required fields; characterization for other fields (convention when more than half are unreadable), for a required field whose expression gave every row a value, and for the `WHERE` | yes |
 | `etlPartialDate` | dates with an unknown day or month, completed or left NULL | characterization, never failed | no |
@@ -767,9 +767,10 @@ carry the step's label, so a second mapping into a table gets its own key
 The run passes when no blocking ETL step errored (the route and era steps are not blocking), no
 check with a blocking severity (default `fatal`) fails, and no check listed in
 `quality.blocking_checks` fails (by default `measurePersonCompleteness` on `observation_period`,
-because analyses in ATLAS need every person to have one). So a build that silently drops most
-records cannot pass (`etlRecordLoss`). Otherwise the repair agent gets the failures and a set of
-tools:
+because analyses in ATLAS need every person to have one). So a build in which a mapping loses
+most of the rows left by its own filter and joins cannot pass (`etlRecordLoss`). That check does not
+count the rows a mapping's own filter or inner join wrongly leaves out, except those the filter could
+not decide. When the run does not pass, the repair agent gets the failures and a set of tools:
 
 * `get_table_mapping`, `get_cdm_table`, `get_source_profile`: read context;
 * `count_records`: counts only. The tool builds `SELECT g…, COUNT(*) AS n FROM <table>

@@ -172,6 +172,21 @@ Security-relevant entries whose details are withheld are in the
 * `KI-134` The model server's entrypoint does not check that the model files can be read; its log should
   then name "Permission denied" (not reproduced). *Pick up:* a restart loop caused by file modes.
 
+## Product direction
+
+* `KI-123` **The product review in [docs/product/](product/README.md) is a proposal.** None of its slices or
+  its decisions A1 to A13 is approved or built, and its findings ([findings.md](product/findings.md),
+  section 2) are open, except `DOC-1`. Two are rated P0: a mapping that loses every row still passes (`ETL-1`), and the
+  small-cell rule counts rows and not people (`PRIV-1`). *Pick up:* the owner's answers to decisions 1 to
+  3 in the review, or real patient data being loaded before then, whichever comes first.
+* `KI-124` **What that review did not verify:** the design and mapping quality of a live model;
+  DataQualityDashboard and Achilles on real data (CI runs both on the demo); any ATLAS or WebAPI; a full
+  Athena vocabulary; Data2Evidence running (its source was read at `384217e`); and the design with any
+  user. Each needs a model server, a larger host, licensed vocabulary files or people. *Pick up:*
+  validation steps V1 (Data2Evidence), V2 (users) and V3 (the model) in
+  [roadmap.md](product/roadmap.md); for R on real data and for ATLAS, the start of slice S8; for the
+  vocabulary, the first site with an Athena download.
+
 ## Tests
 
 * `KI-045` `tests/test_design.py::test_only_the_builds_helpers_and_pg_trgm_may_be_called` creates a

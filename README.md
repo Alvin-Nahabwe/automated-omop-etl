@@ -87,6 +87,7 @@ rule-based, so that review matters. Read [docs/privacy.md](docs/privacy.md) and
 | [docs/upgrading.md](docs/upgrading.md) | what to do when updating an existing install |
 | [docs/architecture.md](docs/architecture.md), [docs/decisions/](docs/decisions/README.md) | how it works inside, and why |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | setting up, testing and changing the code |
+| [docs/product/](docs/product/README.md) | a proposal for where the product should go next, not yet approved |
 
 ## Attribution
 
