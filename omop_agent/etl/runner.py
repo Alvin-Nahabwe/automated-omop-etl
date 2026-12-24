@@ -104,7 +104,7 @@ def _previous_tables(ws: Workspace | None) -> set[str]:
 
 
 # The behaviours a build of an older version did not have, announced once per project by its first
-# build after the update (an ``upgrade_notice`` audit event and one log line; README.md, "Upgrading").
+# build after the update (an ``upgrade_notice`` audit event and one log line; docs/upgrading.md).
 UPGRADE_NOTICE = "hdss-correct-output"
 UPGRADE_BEHAVIOURS = (
     "person, death and visit_occurrence keep one row per key, and every person and visit mapping adds its keys "
@@ -364,7 +364,7 @@ def _privilege_hint(cfg: ProjectConfig | None) -> str:
         f"grant it: GRANT USAGE ON SCHEMA {names(t.staging_schema, t.vocab_schema, t.cdm_schema, t.etl_schema)} "
         f"TO {to}; GRANT SELECT ON ALL TABLES IN SCHEMA {names(t.staging_schema, t.vocab_schema)} TO {to}; "
         f"GRANT SELECT, INSERT, DELETE ON ALL TABLES IN SCHEMA {names(t.cdm_schema, t.etl_schema)} TO {to} "
-        "(see README.md, 'Privacy and safety')."
+        "(see docs/privacy.md, 'The build role')."
     )
 
 
@@ -396,7 +396,7 @@ def _refuse_out_of_scope(conn: psycopg.Connection, schemas: Schemas, steps: list
             continue
         for origin in s.origins:
             if not isinstance(origin, (TableMapping, KeySpec)):
-                continue  # custom SQL is a person's, and is warned about (README, "Privacy and safety")
+                continue  # custom SQL is a person's, and is warned about (docs/privacy.md)
             if id(origin) not in verdicts:
                 try:
                     if isinstance(origin, TableMapping):

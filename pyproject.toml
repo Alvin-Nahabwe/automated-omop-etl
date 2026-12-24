@@ -28,7 +28,7 @@ web = [
     "itsdangerous>=2.1",
     "python-multipart>=0.0.9",
 ]
-dev = ["pytest>=8", "httpx>=0.27", "omop-agent[web]"]
+dev = ["pytest>=8", "omop-agent[web]"]
 
 [project.scripts]
 omop-agent = "omop_agent.cli:app"
