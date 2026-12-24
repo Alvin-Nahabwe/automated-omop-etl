@@ -14,7 +14,8 @@ Then read every section with that date or a later one, in the new version's copy
 you update, `git fetch origin main` and `git show FETCH_HEAD:docs/upgrading.md` show it.
 
 In the Docker bundle, `omop-agent <command>` is
-`docker compose run --rm app <command> -c /srv/projects/<name>/omop_agent.yaml`.
+`docker compose run --rm app <command> -c /srv/projects/<name>/omop_agent.yaml`; leave out `-c ...`
+for the `users` commands.
 
 What holds for every update so far:
 

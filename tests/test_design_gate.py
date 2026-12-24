@@ -699,7 +699,7 @@ def test_a_failure_of_the_check_keeps_the_sql_out_of_stderr(tmp_path, monkeypatc
 
 @pytest.mark.postgres
 def test_a_run_checks_the_design_once(designed, monkeypatch):
-    """Run_all checks the spec at the design gate and maps the spec it checked: one check, one
+    """``run_all`` checks the spec at the design gate and maps the spec it checked: one check, one
     design_issues.json, its warnings logged once by the design and mapping stages (`omop-agent map` on
     its own still checks, see test_map_stops_on_a_spec_with_errors). The build's own validation
     (Pipeline.validated_spec) runs after the mapping and logs the warnings again: docs/known-issues.md, KI-012."""

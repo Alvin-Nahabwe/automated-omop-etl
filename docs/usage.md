@@ -31,7 +31,7 @@ review, before anything is sent ([privacy.md](privacy.md#the-privacy-review)).
 
 | Exit code | Meaning |
 |---|---|
-| 0 | done; for `run`, `build` and `check`, the quality gate passed (`build --no-repair` runs no checks, so it means that every step succeeded) |
+| 0 | done; for `run`, `build` and `check`, the quality gate passed (`build --no-repair` runs no checks, so it means that no blocking step failed; the log lists the others) |
 | 1 | an error, a design with errors, or a failed quality gate |
 | 2 | the run stopped at a review gate, or the command line was wrong |
 | 3 | another run of the project is in progress |

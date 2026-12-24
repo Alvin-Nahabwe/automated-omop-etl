@@ -76,11 +76,11 @@ def test_known_issues_have_one_entry_each_and_references_name_one():
     entries = [int(n) for n in re.findall(r"^(?:\*|\|) `KI-(\d+)`", text, flags=re.M)]
     following = int(re.search(r"Next number: KI-(\d+)", text)[1])
     assert len(entries) == len(set(entries)) and max(entries) < following
-    known = {*entries, following}
+    known = set(entries)
     gone = {
         f"{p.relative_to(ROOT)}: KI-{n}"
         for p in [*SOURCES, *PAGES]
-        for n in re.findall(r"KI-(\d+)", p.read_text(encoding="utf-8"))
+        for n in re.findall(r"(?<!Next number: )KI-(\d+)", p.read_text(encoding="utf-8"))
         if int(n) not in known
     }
     assert not gone

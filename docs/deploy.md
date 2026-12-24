@@ -296,7 +296,7 @@ need a new privilege or setting. Read what changed before you install it:
    git show FETCH_HEAD:docs/upgrading.md
    ```
 
-2. Make a backup (above).
+2. Make a backup (above), and make the changes the notes ask for in `.env`, `data/` and `models/`.
 3. Install it:
 
    ```bash

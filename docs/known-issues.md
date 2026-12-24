@@ -135,8 +135,8 @@ Security-relevant entries whose details are withheld are in the
 * `KI-135` **The vocabulary download accepts any kind of address and has no size limit**
   (`omop_agent/vocab/download.py`). The operator supplies the link. *Pick up:* the link comes from anyone
   else, such as a form in the web app.
-* `KI-136` **Raising `privacy.min_cell_count` does not re-check the ranges in an existing profile**
-  (`_range_reveals_rare_value`, `omop_agent/privacy.py`). Run `omop-agent profile` again after raising it.
+* `KI-136` **Raising `privacy.min_cell_count` does not re-check the ranges of text columns in an
+  existing profile** (`omop_agent/privacy.py`). Run `omop-agent profile` again after raising it.
   *Pick up:* the next change to how a profile is filtered.
 * `KI-003` **`work/llm_calls/` follows the process umask**, so other accounts on the server can usually
   read it. Restrict the project folder itself where that matters.
@@ -169,8 +169,8 @@ Security-relevant entries whose details are withheld are in the
 * `KI-133` The Privacy page splits the prose of `not_needed_reason` instead of being given the setting,
   and the report names scroll regions with `aria-label` where the heading above could name them. *Pick
   up:* the next change to that markup.
-* `KI-134` The model server's entrypoint does not check that the model files can be read; its log names
-  "Permission denied". *Pick up:* a restart loop caused by file modes.
+* `KI-134` The model server's entrypoint does not check that the model files can be read; its log should
+  then name "Permission denied" (not reproduced). *Pick up:* a restart loop caused by file modes.
 
 ## Tests
 
@@ -193,19 +193,19 @@ that someone has to choose between options before anything is built.
 | `KI-051` | the key grammar and error redaction | `design/validate.py`, `quality/repair.py` | the next change to the key rules or to `redact_error`; decision |
 | `KI-055` | the messages of the scope check | `pii_reads.py` | the next change to those messages or to `redact_error` |
 | `KI-056` | file modes under `work/` | `workspace.py` | the next change to those modes, with `KI-003` |
-| `KI-064` | batch statements in the output of the R checks | `quality/repair.py` (`_withhold_batch_statements`) | a statement the rule misreads; a change of the R image's driver or Java options |
-| `KI-073` | what the repair agent learns from a build step or a count | `quality/repair.py` | the next change to what it is told about them; decision |
+| `KI-064` | batch statements in the output of the R checks | `quality/repair.py` (`_withhold_batch_statements`) | a statement the rule misreads; a change of the R image's driver or Java options; the next change to this function |
+| `KI-073` | what the repair agent learns from a build step or a count | `quality/repair.py` | the next change to what it is told about them; the next change to the dry-run guards' counts; decision |
 | `KI-074` | what `count_records` tells the model | `quality/repair.py` | the next change to `count_records`; decision |
 | `KI-077` | small repairs that are not undone | `pipeline.py` | the next change to the build history or the repair loop; decision |
 | `KI-078` | the check that a required field gets no value of its own | `quality/repair.py` (`_filled_issue`) | the next change to the edit checks; decision |
 | `KI-082` | the scope check in some schema layouts | `pii_reads.py` | the next change to the scope check or the schema layout; decision |
-| `KI-087` | what decides whether a repair is kept | `pipeline.py` (`build_check_repair`) | the next change to undo-and-stop; decision |
-| `KI-092` | a mapping memory that cannot be written | `vocab/memory.py` | a site that mounts the memory read-only for some accounts |
+| `KI-087` | what decides whether a repair is kept | `pipeline.py` (`build_check_repair`) | the next change to undo-and-stop; the next change to how the build runs a repaired mapping; decision |
+| `KI-092` | a mapping memory that cannot be written | `vocab/memory.py` | a site that mounts the memory read-only for some accounts; a design that lets readers check the recording project's current settings |
 | `KI-094` | a changed location of the mapping memory | `vocab/memory.py`, `pipeline.py` (`remember_mappings`) | the next change to how the location is kept; a report of entries still offered; decision |
 | `KI-096` | what is kept of a model server's errors | `llm/openai_compatible.py` | the next change to how they are reported; a site that finds more of a request than expected in its files |
 | `KI-098` | masking of credentials in a model server's errors | `llm/openai_compatible.py` (`_mask`) | the next change to `_mask`; part of a credential found in a log |
 | `KI-107` | what the design validator sends back to the model | `design/validate.py`, `design/designer.py` (`_revision_prompt`) | **before the design stage runs on a live model at a site**, or the next change to either |
-| `KI-117` | how the shareable report recognises model errors | `pipeline.py` (`_error_kind`), `report/inspection.py` | the next stage, audit event or report reader that shows text from an error |
+| `KI-117` | how the shareable report recognises model errors | `pipeline.py` (`_error_kind`), `report/inspection.py` | the next stage, audit event or report reader that shows text from an error; the first test that lists from disk what the report reads |
 | `KI-119` | rationales edited in the review spreadsheet | `vocab/review.py` (`import_review`) | the next change to how reviewers edit a rationale; decision |
 
 Paths are under `omop_agent/`.
