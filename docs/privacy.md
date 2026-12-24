@@ -118,7 +118,7 @@ from SQL, never from the model. Among the fatal checks:
 
 | Check | Fails when |
 |---|---|
-| `etlRecordLoss` | a mapping keeps less than `quality.min_record_retention_pct` (default 50%) of its source rows |
+| `etlRecordLoss` | a mapping keeps less than `quality.min_record_retention_pct` (default 50%) of the source rows left by its own filter and joins, for example because the person key has no match. Rows the filter or an inner join leaves out are not counted, except those the filter could not decide because a value was unreadable. So a wrong filter can empty a table and still pass |
 | `fkVisitPerson` | a record's visit belongs to another person |
 | `measureDuplicateDeaths` | a person has more than one death |
 | `etlVisitLinkLoss` | more than 100 - `min_record_retention_pct` percent of a mapping's records with a visit key name a key that no visit mapping reads |
