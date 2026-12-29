@@ -16,7 +16,7 @@ First pass 2026-12-23 at commit `51dfa98`. Second pass, done from scratch and th
 
 **The engine is worth building on. The product around it does not exist yet, and its verdict cannot be trusted.** The second pass agrees with the first on this and adds one point: **the tool handles a first load far better than a second one.**
 
-The conversion engine did well against answers worked out by hand, in two separate test sources. All 2,231 tests passed, one of them only when run again on a quieter machine. A reviewed design compiles to the SQL that runs, dates and identities are handled strictly, and invented concepts cannot load. For the first time its output was opened in ATLAS: a malaria cohort counted 740 people, the same as the source files.
+The conversion engine did well against answers worked out by hand, in two separate test sources. All 2,232 tests passed, one of them only when run again on a quieter machine. A reviewed design compiles to the SQL that runs, dates and identities are handled strictly, and invented concepts cannot load. For the first time its output was opened in ATLAS: a malaria cohort counted 740 people, the same as the source files.
 
 Four things stand between that and a tool an institution can use:
 
@@ -160,7 +160,7 @@ Recommended: name the dataset and the person for the comparison now, and the res
 
 - **Whether anyone needs this rather than Data2Evidence.** We compared code and parts of it running, not use.
 - **Whether tooling is what holds sites back.** The best published evidence names staff availability and data access behind many of the slowest conversions.
-- **How good the AI proposals are.** One small local model (Qwen3-4B, on a CPU) agreed with the demo's recorded answers on 23 of 28 codes. The five it got wrong or left open were local names such as `MRDT` and `TLD`, which are the codes a site has most of. Twenty-eight mostly easy codes say little about a real list, so V3 measures one.
+- **How good the AI proposals are.** One small local model (Qwen3-4B, on a CPU) agreed with the demo's recorded answers on 23 of 28 codes. The five it got wrong or left open were local names such as `MRDT` and `TLD`, which are the codes a site has most of. Twenty-eight mostly easy codes say little about a real list, so V3 measures one. The same model did not finish even the outline of a design in 20 minutes on four CPU cores.
 - **Behaviour at real scale with a full Athena vocabulary.** Not tested, and neither were DataQualityDashboard, Achilles or ATLAS on anything larger than the demo.
 - **Whether the new design works for people.** Only its author has used the prototype.
 
