@@ -160,7 +160,7 @@ Recommended: name the dataset and the person for the comparison now, and the res
 
 - **Whether anyone needs this rather than Data2Evidence.** We compared code and parts of it running, not use.
 - **Whether tooling is what holds sites back.** The best published evidence names staff availability and data access behind many of the slowest conversions.
-- **How good the AI proposals are.** One small local model (Qwen3-4B, on a CPU) agreed with the demo's recorded answers on 23 of 28 codes. The five it got wrong or left open included local names such as `MRDT` and `TLD`. Twenty-eight mostly easy codes say little about a real list, so V3 measures one. On four CPU cores the same model took over 20 minutes for the outline of a design, and left deaths out of it.
+- **How good the AI proposals are.** One small local model (Qwen3-4B, on a CPU) agreed with the demo's recorded answers on 23 of 28 codes. The five it got wrong or left open included local names such as `MRDT` and `TLD`. Twenty-eight mostly easy codes say little about a real list, so V3 measures one. On four CPU cores a larger one, gpt-oss-20b, chose the recorded source file for all seven recorded tables but produced no valid design in 90 minutes, partly because of a fault in the product (`AI-2`).
 - **Behaviour at real scale with a full Athena vocabulary.** Not tested, and neither were DataQualityDashboard, Achilles or ATLAS on anything larger than the demo.
 - **Whether the new design works for people.** Only its author has used the prototype.
 

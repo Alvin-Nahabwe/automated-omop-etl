@@ -4,7 +4,7 @@ Open defects, accepted risks and parked decisions, with what should prompt picki
 of the product's scope are in [limitations.md](limitations.md).
 
 An entry is added when a change knowingly leaves something undone, and removed by the change that
-resolves it. Its number is permanent and never reused. **Next number: KI-148**; raise it with each entry you
+resolves it. Its number is permanent and never reused. **Next number: KI-149**; raise it with each entry you
 add. The list is what the maintainers know of, not a complete audit.
 Security-relevant entries whose details are withheld are in the
 [last section](#entries-with-withheld-details).
@@ -185,6 +185,15 @@ Security-relevant entries whose details are withheld are in the
 * `KI-144` **A PostgreSQL database that is not UTF-8 fails with an error that does not name the cause**
   ("cannot use a string pattern on a bytes-like object"). The bundle's own database is UTF-8. *Pick up:* the
   first site that brings its own PostgreSQL server.
+
+## Designing with a model
+
+* `KI-148` **A visit key that a correction supplies is not used.** When the model's plan names no visit key,
+  the design step works it out from the `visit_occurrence` mapping, once, before it sends tables back for
+  correction (`design/designer.py`). If only the corrected mapping holds the key, every table that links to a
+  visit keeps failing. Until this is fixed, edit `etl_spec.yaml` by hand: set
+  `visit_key`, give `visit_occurrence_id` the kind `visit_id` with that key, and remove any `visit_key` field
+  from the mapping. *Pick up:* slice S2 of the [roadmap](product/roadmap.md), before check V3.
 
 ## Product direction
 

@@ -41,7 +41,7 @@ Sizes are relative. They are the author's judgement from reading the code and no
 |---|---|---|---|
 | V1, before S3 | Convert one synthetic or public source to a checked CDM in an installed Data2Evidence, in Auto-OMOP, and with White Rabbit, Usagi and hand-written SQL. Do it for a first extract and a second one. Log person-hours, hand-written steps, wrong rows found by a separate check, and hardware. Then have a second person rerun it. The second pass ran parts of Data2Evidence and could not download the rest ([README.md](README.md), section 3) | One person with a Docker host that can reach GitHub's image store | H1 |
 | V2, before S5 | Six to eight interviews and the prototype tasks in prd.md, section 12 | Owner arranges; needs consent | H2, H5, H6, H7. The owner can answer H7 for the first site now |
-| V3, before S4 | Mapping benchmark: 200 codes from a real local list, two reviewers, the site's model against string search alone, and against Lettuce or OHDSI's trexsql agent on the same codes. If one of those is as good, use it and build only the review page. Sixty of the codes are decided on paper, half with column, unit and dictionary line and half without. Also one design drafted by that model on the site's server: hours taken, errors, and tables an OMOP lead would keep | Two reviewers and an OMOP lead | H3, H4, and how much of S6 must work by hand (`AI-1`). Counted by hand; S4a turns the count into a command (`MAP-5`) |
+| V3, before S4 | Mapping benchmark: 200 codes from a real local list, two reviewers, the site's model against string search alone, and against Lettuce or OHDSI's trexsql agent on the same codes. If one of those is as good, use it and build only the review page. Sixty of the codes are decided on paper, half with column, unit and dictionary line and half without. Also, once S2 has fixed `AI-2`, one design drafted by that model on the site's server: hours taken, errors, and tables an OMOP lead would keep | Two reviewers and an OMOP lead | H3, H4, and how much of S6 must work by hand (`AI-1`). Counted by hand; S4a turns the count into a command (`MAP-5`) |
 
 The rule is written down before V1 starts, because we already know that Data2Evidence needs some hand-written steps. Proposed, for the owner to change:
 
@@ -98,7 +98,7 @@ V1 can also show that White Rabbit, Usagi and hand-written SQL beat both. That i
 ## S2. The result page says what happened. Size M to L
 
 **User problem.** An OMOP lead sees "passed" and cannot tell that every diagnosis was filtered out. That the design changed after approval is only in a separate label.
-**Closes.** `ETL-1`, `ETL-2` in part (see below), `ETL-3`, `ETL-9`, `ETL-10`, `ETL-11` (large losses), `ETL-13`, `ETL-14`, `APP-1` (labels), `APP-2`, `APP-4`, `MAP-2`, and `KI-138`, `KI-141` and `KI-145` (details withheld). **Decisions** A2 (labels), A7 (counts), A12 (the record of a build), A13. **Requirements** REQ-17, REQ-23, REQ-25 (counts), REQ-26 (warnings), REQ-32. **Register entries to settle** `KI-127`, `KI-128`, `KI-129`, `KI-143`.
+**Closes.** `ETL-1`, `ETL-2` in part (see below), `ETL-3`, `ETL-9`, `ETL-10`, `ETL-11` (large losses), `ETL-13`, `ETL-14`, `APP-1` (labels), `APP-2`, `APP-4`, `MAP-2`, `AI-2`, and `KI-138`, `KI-141` and `KI-145` (details withheld). **Decisions** A2 (labels), A7 (counts), A12 (the record of a build), A13. **Requirements** REQ-17, REQ-23, REQ-25 (counts), REQ-26 (warnings), REQ-32. **Register entries to settle** `KI-127`, `KI-128`, `KI-129`, `KI-143`, `KI-148`.
 
 This is two pull requests if one is too large to review: items 1, 2 and 10 to 13 first (what was read and what was lost), then the rest (what the pages say).
 
@@ -118,6 +118,7 @@ This is two pull requests if one is too large to review: items 1, 2 and 10 to 13
 11. Each build records what it was made from: source fingerprints, design, codes and vocabulary, and the points held privately under `KI-138` and `KI-145`. The result page names anything that has changed since.
 12. The result page shows people, and rows per table, beside the last accepted build. The build is refused unless a person accepts it when: more than 10% of the earlier *people*, found by their keys, are gone, however many new ones came; a table the design needs is empty or lost more than 10% of its rows; or a value map meets values it does not know in more than 5% of rows. Each unknown value is counted. It is named if it is common by S1's rule. The limits are starting guesses, to be revised on real refreshes.
 13. A column that the design needs and the new file lacks stops the run by name. A new column is listed as unread.
+14. The design step works out the visit key again after each correction (`AI-2`). It is a small fix with nothing to do with the result page. It is here because check V3 needs it.
 
 **Not in scope.** Row-level links, a candidate schema, other new limits.
 **Compatibility.** Some builds that pass today will fail. The message names the mapping and how to accept it. A schema that holds data but has no recorded owner is accepted only if this project's own log shows that it built it. Otherwise someone confirms the takeover with a command. `dq_results.json` gains fields and loses none.
@@ -138,6 +139,7 @@ This is two pull requests if one is too large to review: items 1, 2 and 10 to 13
 - After a source file, the design, a code or the vocabulary changes, the old result names the change.
 - On the demo, rows read equal rows used + merged + excluded for every mapping, checked by a separate query. The same holds on a fixture where one row feeds two mappings and one code gives two records.
 - No page shows a bare "passed" for a CDM whose design or codes no person approved.
+- A plan without a visit key, followed by a corrected visit table that holds one, gives a design with the key set.
 - Two builds made under different conditions say so (`APP-4`), and the owner's private criteria for `KI-138`, `KI-141` and `KI-145` pass.
 
 **What stays open in `ETL-2`.** Swapped sexes, a wrong drug that a reviewer accepts and one wrong unit used throughout still pass. S4 puts evidence beside each code and S6 shows examples before approval; neither can prove meaning.
