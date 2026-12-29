@@ -92,6 +92,9 @@ def _snapshot_path(ws: Workspace, stage: str) -> Path:
     return ws.root / "approvals" / (f"{stage}.yaml" if stage == "design" else f"{stage}.json")
 
 
+NO_COPY = "The copy of what was approved ({}) cannot be read ({}), so the changes since cannot be shown."
+
+
 class UnreadableReview(ValueError):
     """A file that says what is reviewed, or what was approved, cannot be read."""
 
@@ -113,14 +116,13 @@ def _lapse_reasons(ws: Workspace, stage: str, now: Any) -> list[str]:
     from . import codes_review, people_review, privacy_review
 
     modules = {"people": people_review, "privacy": privacy_review, "codes": codes_review}
-    snap = approved_snapshot(ws, stage)
-    if stage not in modules or snap is None:
+    if stage not in modules:
         return []
     try:
-        before = json.loads(snap)
-    except ValueError:
+        snap = approved_snapshot(ws, stage)
+        return [] if snap is None else modules[stage].changes(json.loads(snap), now)
+    except (ValueError, KeyError, TypeError, AttributeError):
         return ["the copy of what was approved cannot be read"]
-    return modules[stage].changes(before, now)
 
 
 def _check_stage(stage: str) -> None:
@@ -317,14 +319,20 @@ def approved_snapshot(ws: Workspace, stage: str) -> str | None:
     """The text of what was last approved (YAML for the design, JSON rows for mappings)."""
     _check_stage(stage)
     snap = _snapshot_path(ws, stage)
-    return snap.read_text() if snap.exists() else None
+    try:
+        return snap.read_text() if snap.exists() else None
+    except (OSError, UnicodeDecodeError) as e:
+        raise UnreadableReview(NO_COPY.format(snap.name, type(e).__name__)) from e
 
 
 def mapping_changes(ws: Workspace) -> list[dict[str, Any]]:
     """Mappings added, removed or changed since the last approval of ``vocab_map``."""
     snap = approved_snapshot(ws, "vocab_map")
     now = _mapping_rows(ws) or []
-    before = {(r[0], r[1]): r for r in json.loads(snap)} if snap else {}
+    try:
+        before = {(v, c): [v, c, concept, status] for v, c, concept, status in json.loads(snap or "[]")}
+    except (ValueError, TypeError) as e:
+        raise UnreadableReview(NO_COPY.format(_snapshot_path(ws, "vocab_map").name, type(e).__name__)) from e
     after = {(r[0], r[1]): r for r in now}
     out: list[dict[str, Any]] = []
     for key in sorted(before.keys() | after.keys()):

@@ -6,7 +6,7 @@
 {%- endmacro %}
 
 {% macro reasons(gate) %}
-{% if gate.reasons %}<div class="callout">This needs a new approval, because:
+{% if gate.reasons %}<div class="callout{{ ' bad' if gate.unreadable }}">{{ 'This cannot be reviewed now:' if gate.unreadable else 'This needs a new approval, because:' }}
   <ul>{% for r in gate.reasons %}<li>{{ r }}</li>{% endfor %}</ul></div>{% endif %}
 {% endmacro %}
 

@@ -1461,6 +1461,27 @@ def test_record_approval_refuses_a_stale_digest(site):
     assert gate_state(ws, "vocab_map").current and a.by == "rita"
 
 
+@pytest.mark.parametrize("damage", [b"\xff\xfe\x00", b"{", b"[1, 2]", b'[["a"]]'])
+@pytest.mark.parametrize("stage", ["design", "vocab_map"])
+def test_a_damaged_copy_of_an_approval_is_named_and_breaks_no_page(site, stage, damage):
+    from omop_agent.vocab.review import update_review_row
+
+    client, ws, *_ = site
+    login(client, "rita")
+    record_approval(ws, stage, "rita")
+    ws.spec_yaml.write_text(ws.spec_yaml.read_text().replace("Sex code 9", "Sex code 9 (edited)"))
+    update_review_row(ws, "SRC_DRUG", "TLD (TDF/3TC/DTG)", {"status": "FLAGGED"})
+    [copy] = (ws.root / "approvals").iterdir()
+    copy.write_bytes(damage)
+    for page in ("/", "/p/demo", "/p/demo/spec", "/p/demo/mappings"):
+        assert client.get(page).status_code == 200, page
+    assert not gate_state(ws, stage).current
+    if stage == "vocab_map":
+        assert "The copy of what was approved (vocab_map.json) cannot be read" in client.get("/p/demo/mappings").text
+    elif damage == b"\xff\xfe\x00":  # any other text shows as a change
+        assert "The copy of what was approved (design.yaml) cannot be read" in client.get("/p/demo/spec").text
+
+
 def test_privacy_review_page(site):
     from omop_agent.models import ColumnProfile, SourceProfile, TableProfile, ValueFreq
     from omop_agent.workspace import utcnow

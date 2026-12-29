@@ -1,5 +1,5 @@
 {% extends "base.html.j2" %}
-{% from "_macros.html.j2" import badge, gate_line, approve_form %}
+{% from "_macros.html.j2" import badge, gate_line, approve_form, reasons %}
 {% block title %}Code mappings · {{ project.name }}{% endblock %}
 {% macro concept(c, current=false) -%}
 <span><strong>{{ c.concept_id }}</strong> {{ c.concept_name }}{% if current %} <span class="badge b-muted">current</span>{% endif %}<br>
@@ -9,6 +9,9 @@
 <h1>Code mappings</h1>
 <p class="sub">Each local code, how often it occurs, and the standard concept the model proposed (the Usagi step). Approve it, pick another concept, flag it for discussion, or reject it. Your name and note are saved with every change.</p>
 
+{% if gate.unreadable %}{{ reasons(gate) }}{% endif %}
+{% for problem in file_problems or [] %}<div class="callout bad">{{ problem }}</div>
+{% endfor %}
 {% if decisions is none %}
 <div class="card"><p class="muted">There are no mappings yet. A pipeline run maps the codes once the ETL design is approved.</p>
   {% if codes_gate.ready %}<p><a href="/p/{{ project.id }}/codes">Codes sent to the model for mapping</a> {{ badge(codes_gate.label) }}</p>{% endif %}</div>

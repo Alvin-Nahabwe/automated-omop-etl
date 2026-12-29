@@ -40,6 +40,7 @@ from ..approvals import (
     GATE_PHRASES,
     GATES,
     ApprovalConflict,
+    UnreadableReview,
     WarningsNotAccepted,
     approved_snapshot,
     gate_state,
@@ -773,10 +774,11 @@ def create_app(
         ctx: dict[str, Any] = {"project": proj, "gate": gate_state(ws, "design"), "spec": None, "sees": sees, "spec_error": None,
                                "key_sources": {"person": [], "visit": []}, "rules": [],
                                "tables": {"mapped": [], "derived": [], "moved": []}, "file_problems": []}
-        if ctx["gate"].unreadable and ws.spec_yaml.exists():
-            ctx["spec_error"] = " ".join(ctx["gate"].reasons)
-        elif ws.spec_yaml.exists():
-            text = ws.spec_yaml.read_text()
+        try:
+            text = ws.spec_yaml.read_text() if ws.spec_yaml.exists() else None
+        except (OSError, UnicodeDecodeError):  # the gate says so
+            text = None
+        if text is not None:
             ctx["spec_text"] = text if sees else None
             try:
                 spec = ETLSpec.model_validate(yaml.safe_load(text))
@@ -791,7 +793,11 @@ def create_app(
                 }
                 ctx["rules"] = build_rules(ctx["spec"])  # one row per key, periods, routing, eras
                 ctx["tables"] = tables_filled(ctx["spec"])
-            approved = approved_snapshot(ws, "design")
+            try:
+                approved = approved_snapshot(ws, "design")
+            except UnreadableReview as e:
+                approved = None
+                ctx["file_problems"].append(str(e))
             ctx["changed"] = approved is not None and not ctx["gate"].current
             if ctx["changed"] and sees:
                 # lines that only write a field this version added at its default are not a change
@@ -880,6 +886,7 @@ def create_app(
         ws = proj.ws
         if not ws.decisions_json.exists():
             return render(request, "mappings.html.j2", user=user, project=proj, decisions=None, tab="mappings",
+                          gate=gate_for_viewer(gate_state(ws, "vocab_map"), sees_run_text(user)),
                           codes_gate=gate_state(ws, "codes"))
         filter = filter if filter in MAPPING_FILTERS else "review"
         schemas = Schemas.from_config(proj.cfg.target)  # type: ignore[union-attr]
@@ -916,11 +923,17 @@ def create_app(
                     except Exception as e:  # e.g. the vocabulary is not loaded yet
                         search_error = f"Search failed: {type(e).__name__}"
         gate = gate_for_viewer(gate_state(ws, "vocab_map"), sees)
+        changes, file_problems = [], []
+        if gate.approval and not gate.current:
+            try:
+                changes = mapping_changes(ws)
+            except UnreadableReview as e:
+                file_problems.append(str(e))
         return render(
             request, "mappings.html.j2", user=user, project=proj, decisions=shown, total=len(rows), counts=counts,
             vocabs=vocabs, vocab=vocab, filter=filter, filters=MAPPING_FILTERS, page=page, pages=pages,
             open_term=open_term, q=q, search_results=search_results, search_error=search_error, gate=gate,
-            changes=mapping_changes(ws) if gate.approval and not gate.current else [], sees=sees, withheld=withheld,
+            changes=changes, file_problems=file_problems, sees=sees, withheld=withheld,
             codes_gate=gate_state(ws, "codes"), min_people=proj.cfg.privacy.min_cell_count,  # type: ignore[union-attr]
             busy=JobStore(ws).busy(),
             choices=lambda d: _choices(d, search_results if d is open_term else None),

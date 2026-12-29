@@ -378,6 +378,13 @@ def test_a_design_or_a_run_record_that_cannot_be_read_breaks_no_page(pg, tmp_pat
     for page in ("/", "/p/demo", "/p/demo/spec"):
         r = client.get(page)
         assert r.status_code == 200 and "cannot be read" in r.text, page
+        assert "There is no design yet" not in r.text
+    ws.spec_yaml.write_text("tables: []")
+    (ws.root / "approvals.json").write_text("{")
+    page = client.get("/p/demo/spec").text
+    assert "approvals.json cannot be read" in page and "etl_spec.yaml cannot be read" not in page
+    assert "approvals.json cannot be read" in client.get("/p/demo/mappings").text
+    (ws.root / "approvals.json").unlink()
     assert client.get("/p/demo/people").status_code == client.get("/p/demo/mappings").status_code == 200
     assert "20261229T155033-aa068b.json cannot be read" in caplog.text
 

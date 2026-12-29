@@ -1,5 +1,5 @@
 {% extends "base.html.j2" %}
-{% from "_macros.html.j2" import badge, gate_line, approve_form %}
+{% from "_macros.html.j2" import badge, gate_line, approve_form, reasons %}
 {% block title %}ETL design · {{ project.name }}{% endblock %}
 {% block content %}
 <h1>ETL design</h1>
@@ -15,7 +15,8 @@
     <pre class="diff" role="region" tabindex="0" aria-label="Changes to the ETL design since it was approved">{% for line in diff %}{% if line.startswith('@@') %}<span class="hunk">{{ line }}</span>{% elif line.startswith('+') and not line.startswith('+++') %}<span class="add">{{ line }}</span>{% elif line.startswith('-') and not line.startswith('---') %}<span class="del">{{ line }}</span>{% else %}{{ line }}
 {% endif %}{% endfor %}</pre>
   {% endif %}
-  {% if not gate.ready %}<p class="muted">There is no design yet: it is drafted by the first pipeline run.</p>
+  {% if gate.unreadable %}{{ reasons(gate) }}
+  {% elif not gate.ready %}<p class="muted">There is no design yet: it is drafted by the first pipeline run.</p>
   {% else %}{{ approve_form('/p/' ~ project.id ~ '/spec/approve', gate, csrf, 'ETL design', user) }}{% endif %}
 </section>
 
