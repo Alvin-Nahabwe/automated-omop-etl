@@ -12,10 +12,23 @@ import typer
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
+from typer.core import TyperGroup
 
 from .config import load_config
+from .fsutil import UnreadableFile
+
+
+class _Commands(TyperGroup):
+    def invoke(self, ctx):
+        try:
+            return super().invoke(ctx)
+        except UnreadableFile as e:  # whichever command read it
+            console.print(str(e), style="red", highlight=False, markup=False)
+            raise typer.Exit(1) from None
+
 
 app = typer.Typer(
+    cls=_Commands,
     add_completion=False,
     pretty_exceptions_show_locals=False,  # a frame's locals can hold a key or a connection string
     no_args_is_help=True,
@@ -33,7 +46,7 @@ def _exclusive(p):
 
     from .etl.runner import server_error
     from .llm import LLMCredentialsRefused, ToolStopped
-    from .pipeline import PipelineStopped, StepNeeded, UnreadableProfile
+    from .pipeline import PipelineStopped, StepNeeded
     from .runlock import RunInProgress, run_lock
 
     stack = ExitStack()
@@ -54,7 +67,7 @@ def _exclusive(p):
             console.print(f"[red]{escape(server_error(e))}[/]", highlight=False)
             p.close()
             raise typer.Exit(1)
-        except (StepNeeded, UnreadableProfile) as e:
+        except (StepNeeded, UnreadableFile) as e:
             console.print(f"[red]{escape(str(e))}[/]", highlight=False)
             p.close()
             raise typer.Exit(1)
@@ -572,7 +585,7 @@ def old_prompts(
     ws = Workspace(cfg.workdir)
     files = find(ws)
     if files:
-        say(f"{len(files)} file(s) in {ws.root} written by a count of rows, not of people:")
+        say(f"{len(files)} file(s) in {ws.root} written by a count of rows, not of people, or unreadable:")
         for p in files:
             say(f"  {p.relative_to(ws.root)}")
     elif not not_looked_at(ws):
@@ -643,13 +656,12 @@ def approve(
         raise typer.BadParameter(f"stage must be one of: {', '.join(GATES)}")
     cfg = load_config(config)
     ws = Workspace(cfg.workdir)
-    if stage == "privacy":
-        if not sends_to_llm(cfg):
-            console.print(f"Not needed: {not_needed_reason(cfg)}.", highlight=False, markup=False)
-            return
-        if refresh(cfg, ws) is not None:
-            console.print(f"Approving {ws.root / REVIEW_MD} as it is now (rebuilt from the current profile and settings).")
+    if stage == "privacy" and not sends_to_llm(cfg):
+        console.print(f"Not needed: {not_needed_reason(cfg)}.", highlight=False, markup=False)
+        return
     try:
+        if stage == "privacy" and refresh(cfg, ws) is not None:
+            console.print(f"Approving {ws.root / REVIEW_MD} as it is now (rebuilt from the current profile and settings).")
         if stage == "people":
             people_review.refresh(cfg, ws)
         if stage == "design" and ws.spec_yaml.exists():  # a design with errors passes no review

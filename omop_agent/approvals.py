@@ -26,7 +26,7 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, ValidationError
 
-from .fsutil import atomic_write_text, file_lock
+from .fsutil import UnreadableFile, atomic_write_text, file_lock
 from .models import DIGEST_IGNORED_DEFAULTS, ETLSpec
 from .workspace import Workspace, utcnow
 
@@ -95,7 +95,7 @@ def _snapshot_path(ws: Workspace, stage: str) -> Path:
 NO_COPY = "The copy of what was approved ({}) cannot be read ({}), so the changes since cannot be shown."
 
 
-class UnreadableReview(ValueError):
+class UnreadableReview(UnreadableFile):
     """A file that says what is reviewed, or what was approved, cannot be read."""
 
 
@@ -305,10 +305,10 @@ def record_approval(
         if expected_digest is not None and expected_digest != digest:
             raise ApprovalConflict(f"the {GATE_PHRASES[stage]} changed after the page was loaded")
         approval = Approval(stage=stage, by=by, at=utcnow(), digest=digest, note=note.strip())
+        data = {k: v.model_dump(mode="json") for k, v in load_approvals(ws).items()}  # before the copy is replaced
         snap = _snapshot_path(ws, stage)
         snap.parent.mkdir(exist_ok=True)
         atomic_write_text(snap, text)
-        data = {k: v.model_dump(mode="json") for k, v in load_approvals(ws).items()}
         data[stage] = approval.model_dump(mode="json")
         atomic_write_text(_path(ws), json.dumps(data, indent=2) + "\n")
     ws.audit("review_approved", stage=stage, by=approval.by, digest=approval.digest, note=approval.note)
@@ -331,6 +331,8 @@ def mapping_changes(ws: Workspace) -> list[dict[str, Any]]:
     now = _mapping_rows(ws) or []
     try:
         before = {(v, c): [v, c, concept, status] for v, c, concept, status in json.loads(snap or "[]")}
+        if not all(isinstance(x, str) for key in before for x in key):
+            raise TypeError("a vocabulary or a code is not text")
     except (ValueError, TypeError) as e:
         raise UnreadableReview(NO_COPY.format(_snapshot_path(ws, "vocab_map").name, type(e).__name__)) from e
     after = {(r[0], r[1]): r for r in now}

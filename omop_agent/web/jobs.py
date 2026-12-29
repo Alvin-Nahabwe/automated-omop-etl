@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 from datetime import datetime, timedelta
+from itertools import islice
 from pathlib import Path
 from typing import Literal
 
@@ -110,7 +111,7 @@ class JobStore:
         if not self.dir.exists():
             return []
         names = sorted((p.stem for p in self.dir.glob("*.json") if JOB_ID.match(p.stem)), reverse=True)
-        return [j for j in (self.get(n) for n in names[:limit]) if j is not None]
+        return list(islice((j for j in map(self.get, names) if j is not None), limit))
 
     def running(self) -> bool:
         """True while anyone (a run from this app or the command line) holds the run lock."""

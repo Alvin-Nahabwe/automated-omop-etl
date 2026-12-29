@@ -11,7 +11,7 @@ from conftest import make_config
 from omop_agent import approvals, people_review
 from omop_agent.approvals import gate_state, record_approval, recorded_approver
 from omop_agent.people import (
-    ColumnFacts, PeopleFacts, PeopleLinks, PersonLink, TableFacts, link_warnings, load_links, save_links,
+    ColumnFacts, PeopleFacts, PeopleLinks, PersonLink, TableFacts, link_warnings, load_links, save_facts, save_links,
 )
 from omop_agent.pipeline import Pipeline, PipelineStopped, auto_approve
 from omop_agent.workspace import Workspace
@@ -105,6 +105,7 @@ def test_an_accepted_warning_covers_no_other_columns(kind, before, after):
             "weight": ColumnFacts(filled=100, distinct=40), "patient_no": ColumnFacts(filled=100, distinct=40)})})
         review = {k: None for k in ("rule", "min_cell_count", "links", "provider", "destination", "destination_id", "on_premises")}
         links = PeopleLinks(tables={"visits": PersonLink(link="person", column="no")})
+        review |= {"links": links.model_dump()["tables"], "columns": {"visits": facts.tables["visits"].columns}}
         review["warnings"] = [w.model_dump() | {"serious": w.serious} for w in link_warnings(links, facts)]
         assert [w["kind"] for w in review["warnings"]] == [kind]
         return people_review.digest_payload(review)["warnings"]
@@ -161,6 +162,7 @@ def test_a_damaged_links_file_stops(project, text):
 def _payload(cfg, tmp_path):
     ws = Workspace(tmp_path / "w")
     save_links(ws, people_review.PeopleLinks())
+    save_facts(ws, PeopleFacts())
     return people_review.refresh(cfg, ws), ws
 
 

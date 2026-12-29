@@ -143,6 +143,11 @@ class Cell:
         """Whether they count the same records by the same conditions, in any order."""
         return _plain(self.filters) == _plain(other.filters) and set(self.group) == set(other.group)
 
+    def said(self, earlier: Iterable["Cell"]) -> bool:
+        """Whether this answer was given before. After another build the same question can have another
+        answer, and later ones are held to both."""
+        return any(self.same(old) and self.people == old.people for old in earlier)
+
     def apart(self, other: "Cell") -> bool:
         """Whether they are groups of the same column with different values: no record is in both."""
         mine = {c[0]: c[1:] for c in self.group}

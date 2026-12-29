@@ -30,7 +30,7 @@ from .cdm.ddl import create_cdm_tables, create_etl_tables
 from .config import ProjectConfig
 from .db import Schemas, connect, short_error
 from .textclip import clip
-from .fsutil import atomic_write_text
+from .fsutil import UnreadableFile, atomic_write_text
 from .llm import LLMClient, make_llm
 from .llm.base import model_error_type
 from .models import (
@@ -63,11 +63,6 @@ def auto_approve(stage: str, message: str, paths: list[str]) -> bool:
 
 
 auto_approve.mode = "skip"  # type: ignore[attr-defined]
-
-
-class UnreadableProfile(RuntimeError, ValueError):
-    """profile.json is damaged. A ValueError like the one it stands for: a caller that can do without a
-    profile catches that."""
 
 
 class StepNeeded(RuntimeError):
@@ -219,9 +214,6 @@ class Pipeline:
             return self.ws.load_json(self.ws.profile_json, SourceProfile)
         except FileNotFoundError as e:
             raise NoProfile("Profile the source first (`omop-agent profile`).") from e
-        except ValueError as e:
-            raise UnreadableProfile(f"profile.json cannot be read ({type(e).__name__}). Write it again with "
-                                    "`omop-agent profile`.") from e
 
     def _annotations_are_current(self) -> bool:
         """Whether the model wrote annotations.json from a profile made as the present one."""
@@ -384,7 +376,7 @@ class Pipeline:
         except ValueError as e:
             from .people_review import RESTAGE
 
-            raise ValueError(f"{MANIFEST} cannot be read ({type(e).__name__}). Copy the source again: {RESTAGE}.") from e
+            raise UnreadableFile(f"{MANIFEST} cannot be read ({type(e).__name__}). Copy the source again: {RESTAGE}.") from e
         there = set(list_tables(self.conn, self.schemas.src))
         return manifest if manifest and set(manifest) <= there else None
 
@@ -393,13 +385,18 @@ class Pipeline:
 
         A run that stopped for the confirmation goes on with the tables it staged (``restage`` None);
         ``restage=False`` profiles the staged tables again whatever staged them, when they are there."""
-        from .people import load_links, update_links
+        from .people import FACTS_JSON, load_links, update_links
+        from .people_review import review_path
         from .quality.counting import HISTORY_JSON
         from .profiling.loader import stage_source
         from .profiling.profiler import profile_staging
         from .profiling.render import render_profile_md
 
         def stage() -> dict[str, Any]:
+            # until the statistics of the new tables are written, nothing confirmed for the old ones holds
+            self._done_pending("staged")
+            for path in (self.ws.root / FACTS_JSON, review_path(self.ws)):
+                path.unlink(missing_ok=True)
             manifest = stage_source(self.cfg, self.conn, self.schemas, self.ws, strict=not self.cfg.source.skip_ragged_rows)
             self.log(f"  staged {len(manifest)} tables into schema '{self.schemas.src}'")
             update_links(self.conn, self.schemas.src, self.ws)
@@ -508,7 +505,7 @@ class Pipeline:
                     n = 1
                     while (backup := self.ws.root / f"etl_spec.{n}.yaml").exists():
                         n += 1
-                    backup.write_text(self.ws.spec_yaml.read_text())
+                    backup.write_bytes(self.ws.spec_yaml.read_bytes())
                     self.log(f"  previous spec saved as {backup.name}")
                     self.ws.audit("spec_backup", path=backup.name)
                 try:
@@ -939,9 +936,9 @@ class Pipeline:
 
                         try:  # the profile only adds names the summary may keep
                             profile = self.load_profile() if self.ws.profile_json.exists() else None
-                        except (OSError, ValueError) as e:
+                        except (OSError, ValueError):
                             profile = None
-                            self.log(f"  note: {self.ws.profile_json.name} could not be read ({type(e).__name__}); "
+                            self.log(f"  note: {self.ws.profile_json.name} could not be read; "
                                      "the R summary keeps only CDM and ETL names")
                         known = known_identifiers(profile, self.schemas)
                         summary = r_failure_summary(
@@ -997,7 +994,7 @@ class Pipeline:
         if self.ws.repairs_json.exists():  # repairs.json describes this build session only
             self.ws.repairs_json.replace(self.ws.root / "repairs.previous.json")
         if self.ws.spec_yaml.exists():  # the spec exactly as reviewed, before any automatic repair
-            (self.ws.root / "etl_spec.before_repair.yaml").write_text(self.ws.spec_yaml.read_text())
+            (self.ws.root / "etl_spec.before_repair.yaml").write_bytes(self.ws.spec_yaml.read_bytes())
         spec = self.validated_spec()
         profile = self.load_profile()
         link_cols = self.link_columns()

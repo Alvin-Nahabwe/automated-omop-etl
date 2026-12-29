@@ -31,9 +31,9 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 import yaml
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
-from .fsutil import atomic_write_text
+from .fsutil import UnreadableFile, atomic_write_text
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -204,10 +204,19 @@ class Workspace:
         return atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
     def load_json(self, path: Path, cls: type[T]) -> T:
-        return cls.model_validate_json(path.read_text())
+        """Raises UnreadableFile for a damaged file, without its content and with the way to repair it."""
+        try:
+            return cls.model_validate_json(path.read_text())
+        except ValueError as e:
+            repair = {self.profile_json: ". Write it again with `omop-agent profile`",
+                      self.annotations_json: ". Delete it and run `omop-agent annotate`"}.get(path, "")
+            raise UnreadableFile(f"{path.name} cannot be read ({type(e).__name__}){repair}") from e
 
     def load_json_list(self, path: Path, cls: type[T]) -> list[T]:
-        return [cls.model_validate(x) for x in json.loads(path.read_text())]
+        try:
+            return [cls.model_validate(x) for x in json.loads(path.read_text())]
+        except (ValueError, TypeError) as e:
+            raise UnreadableFile(f"{path.name} cannot be read ({type(e).__name__})") from e
 
     def save_yaml(self, path: Path, model: BaseModel, header: str = "") -> Path:
         body = yaml.safe_dump(
@@ -219,7 +228,18 @@ class Workspace:
         return atomic_write_text(path, (header + "\n" if header else "") + body)
 
     def load_yaml(self, path: Path, cls: type[T]) -> T:
-        return cls.model_validate(yaml.safe_load(path.read_text()))
+        """Raises UnreadableFile for a file that is damaged or not valid, with the places to correct."""
+        try:
+            return cls.model_validate(yaml.safe_load(path.read_text()))
+        except yaml.YAMLError as e:
+            mark = getattr(e, "problem_mark", None)
+            why = f"it is not valid YAML{f' (line {mark.line + 1})' if mark is not None else ''}"
+        except ValidationError as e:
+            found = [f"{'.'.join(map(str, x['loc'])) or 'the file'}: {x['msg']}" for x in e.errors()]
+            why = "; ".join(found[:5]) + (f"; and {len(found) - 5} more" if len(found) > 5 else "")
+        except (ValueError, RecursionError) as e:
+            why = type(e).__name__
+        raise UnreadableFile(f"{path.name} cannot be read: {why}")
 
     # ---- audit trail -------------------------------------------------------------------
     def audit(self, event: str, **fields: Any) -> None:
@@ -249,9 +269,16 @@ class Workspace:
 
     # ---- stage state -------------------------------------------------------------------
     def state(self) -> dict[str, Any]:
-        if self.state_json.exists():
-            return json.loads(self.state_json.read_text())
-        return {"stages": {}}
+        if not self.state_json.exists():
+            return {"stages": {}}
+        try:
+            state = json.loads(self.state_json.read_text())
+            if not all(isinstance(x, dict) for x in (state["stages"], *state["stages"].values())):
+                raise TypeError("a stage is not a record")
+            return state
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            raise UnreadableFile(f"{self.state_json.name} cannot be read ({type(e).__name__}). Restore it from a backup, or "
+                                 "delete it: the next run writes it again") from e
 
     def mark(self, stage: str, status: str, **extra: Any) -> None:
         st = self.state()

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import ProjectConfig
-from .fsutil import atomic_write_text
+from .fsutil import UnreadableFile, atomic_write_text
 from .models import SourceAnnotations, SourceProfile
 from .privacy import apply_overrides, profile_prompt_text
 from .workspace import Workspace
@@ -280,8 +280,8 @@ def refresh(cfg: ProjectConfig, ws: Workspace) -> Path | None:
     except (OSError, ValueError) as e:  # nothing earlier may pass for the review
         for p in (path, ws.root / REVIEW_MD):
             p.unlink(missing_ok=True)
-        raise ValueError(f"the privacy review cannot be built from profile.json and annotations.json "
-                         f"({type(e).__name__}): profile the source again (`omop-agent profile`)") from e
+        why = e if isinstance(e, UnreadableFile) else type(e).__name__
+        raise UnreadableFile(f"the privacy review cannot be built: {why}") from e
     if review is None:
         for p in (path, ws.root / REVIEW_MD):
             p.unlink(missing_ok=True)

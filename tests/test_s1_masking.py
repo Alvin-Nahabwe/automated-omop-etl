@@ -7,7 +7,7 @@ import json
 import pytest
 
 from omop_agent.literals import Masks, mask_spec
-from omop_agent.models import ETLSpec
+from omop_agent.models import ETLSpec, JoinSpec
 from omop_agent.quality.repair import RepairState, build_repair_prompt, build_repair_tools, cdm_column_denial
 from test_quality import repair_env  # noqa: F401 (fixtures)
 
@@ -142,25 +142,35 @@ def test_a_spec_is_masked_in_every_part():
 
 
 @pytest.mark.postgres
-def test_a_repair_keeps_the_reasons_and_comments_it_was_not_shown(repair_env):  # noqa: F811
+@pytest.mark.parametrize("trimmed", [False, True])
+def test_a_repair_keeps_the_reasons_and_comments_it_was_not_shown(repair_env, trimmed):  # noqa: F811
     base, _ = repair_env
     spec = base.spec.model_copy(deep=True)
     tm = spec.mapping_for("visit_occurrence")
     tm.rationale, tm.where = "one row per visit", "v.visit_type IS NOT NULL -- told by the ward"
+    tm.joins = [JoinSpec(table="{src}.individuals", alias="i", on="i.individual_id = v.individual_id -- as the clinic says")]
+    kept = next(f for f in tm.fields if f.target_field == "visit_source_value")
+    kept.kind, kept.expression = "expression", "v.visit_type -- its own words"
     for f in tm.fields:
         f.rationale = f"why {f.target_field}"
     state = RepairState(spec=spec, conn=base.conn, schemas=base.schemas, cfg=base.cfg, profile=base.profile,
                         link_columns=base.link_columns, links=base.links)
     replace = {t.name: t.invoke for t in build_repair_tools(state)}["replace_table_mapping"]
     body = state.shown.mapping_for("visit_occurrence").model_dump(mode="json")
+    if trimmed:  # a model leaves out the spaces where a comment was
+        body["where"] = body["where"].strip()
+        body["joins"][0]["on"] = body["joins"][0]["on"].strip()
+        source_value = next(f for f in body["fields"] if f["target_field"] == "visit_source_value")
+        source_value["expression"] = source_value["expression"].strip()
     end = next(f for f in body["fields"] if f["target_field"] == "visit_end_date")
     end.update(kind="expression", expression="v.visit_date::date + 1")
     type_ = next(f for f in body["fields"] if f["target_field"] == "visit_type_concept_id")
     type_.update(expression="32818", rationale="a new reason")
     assert replace({"target_table": "visit_occurrence", "mapping_yaml": json.dumps(body), "rationale": "x"}).startswith("OK:")
     now = state.spec.mapping_for("visit_occurrence")
-    assert (now.rationale, now.where) == (tm.rationale, tm.where)
+    assert (now.rationale, now.where, now.joins) == (tm.rationale, tm.where, tm.joins)
     said = {f.target_field: f.rationale for f in now.fields}
+    assert next(f for f in now.fields if f.target_field == "visit_source_value").expression == "v.visit_type -- its own words"
     assert said.pop("visit_type_concept_id") == "a new reason" and said == {n: f"why {n}" for n in said}
     assert next(f for f in now.fields if f.target_field == "visit_end_date").expression == "v.visit_date::date + 1"
 

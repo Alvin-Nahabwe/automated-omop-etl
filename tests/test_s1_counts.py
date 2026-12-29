@@ -126,6 +126,27 @@ def test_two_counts_that_differ_by_one_person_are_not_both_answered(db):
     assert "MALARIA" not in out and "withheld" in out
 
 
+def test_a_question_asked_again_after_a_rebuild_is_held_to_its_new_answer(db):
+    conn, schemas, tmp = db
+    ws = Workspace(tmp / "work")
+    closed, malaria = [_where("closed", "=", "yes")], [_where("dx", "=", "MALARIA")]
+    _load(conn, schemas, [(f"H{i}", "TB", "A", "yes" if i < 200 else None) for i in range(230)])
+    assert "about 200" in _tool(conn, schemas, tmp, ws=ws)({"table": "src.visits", "filters": closed})
+    _load(conn, schemas, [(f"H{i}", "MALARIA", "A", "yes" if i < 44 else None) for i in range(45)]
+          + _people(30, "TB", start=50))
+    count = _tool(conn, schemas, tmp, ws=ws)
+    assert "about 40" in count({"table": "src.visits", "filters": closed})
+    assert "not shown" in count({"table": "src.visits", "filters": malaria})
+    _load(conn, schemas, _people(200, "MALARIA") + _people(30, "TB", start=300))  # and a group of a question about groups
+    ws = Workspace(tmp / "groups")
+    assert "about 200" in _tool(conn, schemas, tmp, ws=ws)({"table": "src.visits", "group_by": ["dx"]})
+    _load(conn, schemas, [(f"H{i}", "MALARIA", "A", "yes") for i in range(44)] + [("H44", "FLU", "A", "yes")]
+          + _people(30, "TB", start=50))
+    count = _tool(conn, schemas, tmp, ws=ws)
+    assert "about 40" in count({"table": "src.visits", "group_by": ["dx"]})
+    assert "not shown" in count({"table": "src.visits", "filters": closed})
+
+
 def test_groups_are_held_to_the_earlier_answers(db):
     conn, schemas, tmp = db
     rows = [(f"H{i}", "MALARIA", "A", "yes" if i < 38 else "no") for i in range(40)]

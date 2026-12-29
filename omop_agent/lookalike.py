@@ -90,13 +90,14 @@ laurent luc madeleine marc marcel marguerite marie mathieu michel monique nathal
 sebastien serge sylvie therese thierry valerie veronique yves joao joaquim paulo celeste domingos graca
 """.split())
 # Common given names in Arabic script, as ``_arabic`` writes them. Left out: names that are also everyday or
-# medical words (good, valid, cream, light).
+# medical words (good, valid, cream, light, newborn, areola).
 _GIVEN_ARABIC = frozenset("""
-محمد احمد محمود مصطفي علي عمر عثمان حسن حسين ابراهيم اسماعيل يوسف موسي عيسي خالد وليد طارق عبدالله عبدالرحمن عبدالعزيز
+محمد احمد محمود مصطفي علي عمر عثمان حسن حسين ابراهيم اسماعيل يوسف موسي عيسي خالد طارق عبدالله عبدالرحمن عبدالعزيز
 عبدالكريم عبدالقادر عبدالرحيم ادم بشير ياسر ياسين سعيد سعد سليمان داود هارون ادريس جعفر حمزه بلال زيد قاسم فيصل فهد سلطان
-عصام هشام جمال معاويه مامون الطيب بابكر مبارك فاطمه عائشه خديجه مريم زينب اميره حليمه اسماء سعاد سميه ليلي هاله رقيه امنه امينه
+عصام هشام جمال معاويه مامون الطيب بابكر مبارك فاطمه عائشه خديجه مريم زينب اميره حليمه اسماء سعاد سميه ليلي رقيه امنه امينه
 نفيسه حواء سلمي سميره نجلاء نجوي رحاب انتصار اشراق
 """.split())
+_ON = "على"  # the preposition "on", and one way to write the name Ali
 _THING_ARABIC = re.compile(r"\b(مستشفي|مركز|عياده|قسم|مرض|التهاب|حمي|سرطان|قريه|مدينه|محليه|ولايه|مدرسه|شارع|حي|وحده)\b")
 # A word that makes the value the name of a place, a service or an illness.
 _THING = re.compile(
@@ -138,8 +139,11 @@ def _arabic(word: str) -> str:
 
 
 def _has_given_name(words: Iterable[str]) -> bool:
-    return any(_plain(w) in _GIVEN or any(p in _GIVEN for p in _plain(w).split("-")) or _arabic(w) in _GIVEN_ARABIC
-               for w in words)
+    words = list(words)
+    if words[:1] == [_ON] and not "".join(words[1:2]).startswith("ال"):
+        return True  # "Ali K...", not "on the ..."
+    return any(_plain(w) in _GIVEN or any(p in _GIVEN for p in _plain(w).split("-"))
+               or (_arabic(w) in _GIVEN_ARABIC and w != _ON) for w in words)
 
 
 def _words(value: str) -> list[str]:

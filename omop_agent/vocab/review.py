@@ -26,7 +26,7 @@ import psycopg
 
 from ..db import Schemas
 from ..etl.routing import VocabularyDomains
-from ..fsutil import atomic_write_text, file_lock
+from ..fsutil import UnreadableFile, atomic_write_text, file_lock
 from ..models import Equivalence, MappingDecision, MappingStatus
 from ..workspace import Workspace
 from .mapper import MIXED_DOMAINS_NOTE, accepted_domains, check_concept
@@ -170,8 +170,12 @@ def update_review_row(ws: Workspace, source_vocabulary_id: str, source_code: str
 
 
 def _read_csv(path: Path) -> list[dict[str, str]]:
-    with path.open(newline="", encoding="utf-8-sig") as fh:  # tolerate a BOM from spreadsheet tools
-        return [{(k or "").strip(): (v or "") for k, v in r.items()} for r in csv.DictReader(fh)]
+    try:
+        with path.open(newline="", encoding="utf-8-sig") as fh:  # tolerate a BOM from spreadsheet tools
+            return [{(k or "").strip(): (v or "") for k, v in r.items()} for r in csv.DictReader(fh)]
+    except UnicodeDecodeError as e:
+        raise UnreadableFile(f"{path.name} cannot be read: it is not saved as UTF-8. In a spreadsheet program, save it "
+                             "again with the format 'CSV UTF-8'") from e
 
 
 def _parse_id(text: str) -> int | None:

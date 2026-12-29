@@ -28,7 +28,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .db import fetch_one, list_columns, list_tables, qi
-from .fsutil import atomic_write_text
+from .fsutil import UnreadableFile, atomic_write_text
 from .lookalike import looks_like
 from .workspace import Workspace
 
@@ -136,6 +136,8 @@ class ColumnFacts(BaseModel):
     distinct: int  # different keys, as person_key compares them
     # "table.column" of columns whose values these are (this one refers to them), with the matched share
     refers_to: dict[str, float] = Field(default_factory=dict)
+    # "table.column" of columns with this one's name that hold some of its values, also where they repeat
+    same_as: list[str] = Field(default_factory=list)
     # columns of this table that repeat over several of this column's keys, with the share of their
     # values that do: how one person's several cards or visits show
     several_per: dict[str, float] = Field(default_factory=dict)
@@ -291,6 +293,15 @@ def gather_facts(conn: psycopg.Connection, schema: str) -> PeopleFacts:
                 if share >= _MATCH and (not plain or _related(t, c, parent, column)):
                     k.refers_to[f"{parent}.{column}"] = round(share, 4)
 
+    # one name in two tables and values in common: enough to ask, where the other column identifies people.
+    # A column whose name says that it does needs no comparison (_numbers_people)
+    for t, f in facts.tables.items():
+        for c, k in f.keys.items():
+            if _named_as_a_person(c):
+                continue
+            k.same_as = [f"{o}.{d}" for o, g in facts.tables.items() if o != t for d in g.keys
+                         if d.lower() == c.lower() and _matched(conn, schema, (t, c), (o, d))[0] >= _REPEATS]
+
     # a column that repeats over several keys tells something only if it numbers people itself: it is
     # named so, refers to another table, or has nearly as many values (a weight or a village has few)
     for t, f in facts.tables.items():
@@ -312,6 +323,34 @@ def propose_links(conn: psycopg.Connection, schema: str) -> tuple[PeopleLinks, P
     return links_by(facts), facts
 
 
+def _named_as_a_person(column: str) -> bool:
+    return bool(_PERSON_NAME.search(column)) and not _GROUP_NAME.search(column)
+
+
+def _numbers_people(f: TableFacts) -> list[str]:
+    """The columns that could identify the person: by their names, or by the name of what they refer to."""
+    named = [c for c in f.keys if _named_as_a_person(c)]
+    return named + [c for c, k in f.keys.items() if c not in named and any(
+        _PERSON_NAME.search(ref.split(".", 1)[1]) for ref in k.refers_to)]
+
+
+def _same_name_as_a_person(facts: PeopleFacts, table: str, links: PeopleLinks) -> list[str]:
+    """The columns named as another table's person column that hold some of its values, or whose values were
+    not compared because one of the two does not look like a key."""
+    people = [(t, str(x.column)) for t, x in links.tables.items()
+              if t != table and x.link == "person" and t in facts.tables]
+    f = facts.tables[table]
+    return [c for c in f.columns if any(
+        c.lower() == p.lower() and (c not in f.keys or p not in facts.tables[t].keys or f"{t}.{p}" in f.keys[c].same_as)
+        for t, p in people)]
+
+
+def _refers_to_people(f: TableFacts, links: PeopleLinks) -> list[tuple[str, str]]:
+    """(column, "table.column" it refers to) wherever that table leads to a person."""
+    return [(c, ref) for c, k in f.keys.items() for ref in k.refers_to
+            if not _GROUP_NAME.search(c) and basis(links, ref.split(".", 1)[0]) == "people"]
+
+
 def links_by(facts: PeopleFacts) -> PeopleLinks:
     """The links the statistics speak for."""
     links = PeopleLinks(tables={t: PersonLink() for t in facts.tables})
@@ -321,17 +360,14 @@ def links_by(facts: PeopleFacts) -> PeopleLinks:
         return (not _several(facts, t, c), bool(_PERSON_NAME.search(c)), k.filled, -k.distinct, c)
 
     for t, f in facts.tables.items():
-        good = [c for c in f.keys if _PERSON_NAME.search(c) and not _GROUP_NAME.search(c)]
-        good += [c for c, k in f.keys.items() if c not in good and any(
-            _PERSON_NAME.search(ref.split(".", 1)[1]) for ref in k.refers_to)]
+        good = _numbers_people(f)
         if good:
             links.tables[t] = PersonLink(link="person", column=max(good, key=lambda c: score(t, c)))
     for _ in facts.tables:  # a table through one that is linked, then those through it
         for t, f in facts.tables.items():
             if links.tables[t].link != "undecided":
                 continue
-            options = [(k.filled, share, c, ref) for c, k in f.keys.items() for ref, share in k.refers_to.items()
-                       if not _GROUP_NAME.search(c) and basis(links, ref.split(".", 1)[0]) == "people"]
+            options = [(f.keys[c].filled, f.keys[c].refers_to[ref], c, ref) for c, ref in _refers_to_people(f, links)]
             if options:
                 _, _, c, ref = max(options)
                 parent, column = ref.split(".", 1)
@@ -392,14 +428,17 @@ def link_warnings(links: PeopleLinks, facts: PeopleFacts) -> list[LinkWarning]:
     def warn(table: str, kind: Any, text: str, about: str = "") -> None:
         out.append(LinkWarning(table=table, kind=kind, text=text, about=about))
 
-    proposed = links_by(facts).tables
+    proposed = links_by(facts)
     for t, chosen in links.tables.items():
         f = facts.tables.get(t)
-        if chosen.link == "not_people" and t in proposed and proposed[t].link != "undecided":
-            warn(t, "leads_to_people",
-                 f"{t} is set as not about people, but its column {proposed[t].column} seems to lead to one. Its rows "
-                 "would be counted instead of people, so a value that one person has on several rows would be shown.",
-                 proposed[t].column or "")
+        if chosen.link == "not_people" and f is not None:
+            leads = ", ".join(sorted({
+                *_numbers_people(f), *_same_name_as_a_person(facts, t, links),
+                *(c for by in (proposed, links) for c, _ in _refers_to_people(f, by))}))
+            if leads:
+                warn(t, "leads_to_people",
+                     f"{t} is set as not about people, but these columns seem to lead to a person: {leads}. Its rows would "
+                     "be counted instead of people, so a value that one person has on several rows would be shown.", leads)
         if f is None or not chosen.column or chosen.column not in f.columns:
             continue
         k = f.keys.get(chosen.column)
@@ -470,9 +509,9 @@ def load_links(at: Workspace | Path | str) -> PeopleLinks | None:
     try:
         return PeopleLinks.model_validate(yaml.safe_load(path.read_text()) or {})
     except yaml.YAMLError as e:
-        raise ValueError(f"{PEOPLE_YAML} cannot be read: it is not valid YAML ({type(e).__name__})") from e
+        raise UnreadableFile(f"{PEOPLE_YAML} cannot be read: it is not valid YAML ({type(e).__name__})") from e
     except ValueError as e:
-        raise ValueError(f"{PEOPLE_YAML} cannot be read: {e}") from e
+        raise UnreadableFile(f"{PEOPLE_YAML} cannot be read: {e}") from e
 
 
 def save_links(ws: Workspace, links: PeopleLinks) -> Path:
@@ -485,7 +524,7 @@ def load_facts(ws: Workspace) -> PeopleFacts:
     try:
         return PeopleFacts.model_validate_json(path.read_text()) if path.exists() else PeopleFacts()
     except ValueError as e:
-        raise ValueError(f"{FACTS_JSON} cannot be read ({type(e).__name__}). Copy the source again to write it: "
+        raise UnreadableFile(f"{FACTS_JSON} cannot be read ({type(e).__name__}). Copy the source again to write it: "
                          "`omop-agent profile --restage`") from e
 
 

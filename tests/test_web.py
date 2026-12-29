@@ -1461,7 +1461,20 @@ def test_record_approval_refuses_a_stale_digest(site):
     assert gate_state(ws, "vocab_map").current and a.by == "rita"
 
 
-@pytest.mark.parametrize("damage", [b"\xff\xfe\x00", b"{", b"[1, 2]", b'[["a"]]'])
+def test_a_damaged_run_record_does_not_hide_the_run_before_it(site):
+    from datetime import datetime, timezone
+
+    client, ws, *_ = site
+    login(client, "rita")
+    jobs = JobStore(ws)
+    jobs.save(Job(id="20260101T000000-aaaaaa", kind="continue", status="passed", by="olive", config_path="x",
+                  created_at=datetime(2026, 1, 1, tzinfo=timezone.utc)))
+    (jobs.dir / "20260102T000000-bbbbbb.json").write_text("{")
+    assert [j.id for j in jobs.list(limit=1)] == ["20260101T000000-aaaaaa"]
+    assert "never" not in client.get("/").text
+
+
+@pytest.mark.parametrize("damage", [b"\xff\xfe\x00", b"{", b"[1, 2]", b'[["a"]]', b'[[1, "a", 1, "x"]]'])
 @pytest.mark.parametrize("stage", ["design", "vocab_map"])
 def test_a_damaged_copy_of_an_approval_is_named_and_breaks_no_page(site, stage, damage):
     from omop_agent.vocab.review import update_review_row

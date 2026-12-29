@@ -511,8 +511,8 @@ def test_start_over_survives_a_privacy_stop(demo_project, monkeypatch):
 
 
 def test_cli_init(tmp_path, monkeypatch):
-    monkeypatch.delenv("PGUSER", raising=False)
-    monkeypatch.delenv("PGPASSWORD", raising=False)
+    for name in ("PGUSER", "PGPASSWORD", "OMOP_AGENT_DB_URL"):
+        monkeypatch.delenv(name, raising=False)
     result = CliRunner().invoke(app, ["init", str(tmp_path), "--name", "APHRC: Nairobi HDSS", "--source-type", "CSV"])
     assert result.exit_code == 0, result.output
     cfg = load_config(tmp_path / "omop_agent.yaml")

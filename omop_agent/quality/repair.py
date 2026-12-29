@@ -538,8 +538,17 @@ def _fm_text(fm: FieldMapping | None) -> str:
     return text
 
 
+def _trimmed(value: Any) -> Any:
+    """``value`` without the spaces around its texts: a masked comment leaves some, which a model may not repeat."""
+    if isinstance(value, BaseModel):
+        return {k: _trimmed(v) for k, v in value}
+    if isinstance(value, list):
+        return [_trimmed(v) for v in value]
+    return value.strip() if isinstance(value, str) else value
+
+
 def _same_logic(a: FieldMapping, b: FieldMapping) -> bool:
-    return a.model_dump(exclude={"rationale"}) == b.model_dump(exclude={"rationale"})
+    return _trimmed(a) | {"rationale": None} == _trimmed(b) | {"rationale": None}
 
 
 def _same_mapping_logic(a: TableMapping, b: TableMapping) -> bool:
@@ -570,7 +579,8 @@ def _with_what_was_not_shown(
         kept = before if _same_logic(shown, s) else f
         return kept.model_copy(update={"rationale": f.rationale or before.rationale})
 
-    same = {n: getattr(old, n) for n in ("where", "dedup_order", "joins") if getattr(seen, n) == getattr(old_seen, n)}
+    same = {n: getattr(old, n) for n in ("where", "dedup_order", "joins")
+            if _trimmed(getattr(seen, n)) == _trimmed(getattr(old_seen, n))}
     return new.model_copy(update={**same, "rationale": new.rationale or old.rationale,
                                   "fields": [field(f, s) for f, s in zip(new.fields, seen.fields)]})
 
@@ -976,7 +986,7 @@ def _count_people(state: RepairState, logical: str, physical: str, table: str, c
         cell = Cell(conditions, (), people)
         if people < k or min([*counter.left_out([cell])[0], *counter.differences([cell])[0], k]) < k:
             return refused
-        if not any(cell.same(c) for c in earlier):
+        if not cell.said(earlier):
             state.counted.add(name, conditions, group_by, [cell])
         return f"{label}: n = {about(n)}"
 
@@ -986,7 +996,7 @@ def _count_people(state: RepairState, logical: str, physical: str, table: str, c
     kept = [(c, n) for (c, n), counts in zip(groups, near)
             if not any(0 < x < k for x in counts) and not _reads_like_a_person(state, logical, table, c)]
     # a repeated question is held to every answer since, and a group that only now is shown is an answer too
-    new = [c for c, _ in kept if not any(c.same(old) for old in earlier)]
+    new = [c for c, _ in kept if not c.said(earlier)]
     if new or not asked:
         state.counted.add(name, conditions, group_by, new)
     n_name = "n" if "n" not in group_by else "n_records"
@@ -2665,7 +2675,7 @@ def build_repair_prompt(
             lines.append(f"{i}. step {s.step} (target table {s.target_table})")
             lines.append(f"   error: {masks.hide(redact_error(s.error, known=known))}")
             if s.source_rows is not None:
-                lines.append(f"   source rows: {'?' if s.source_rows is None else small_count(s.source_rows, k)}")
+                lines.append(f"   source rows: {small_count(s.source_rows, k)}")
             if s.sql:
                 lines.append("   failing SQL:\n```sql\n" + _clip_sql(masks.hide(s.sql), 4000) + "\n```")
     else:

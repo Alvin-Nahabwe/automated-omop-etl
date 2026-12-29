@@ -48,6 +48,7 @@ from ..approvals import (
     record_approval,
     without_default_lines,
 )
+from ..fsutil import UnreadableFile
 from ..db import Schemas, connect
 from ..textclip import clip
 from ..design.render import build_rules, tables_filled
@@ -581,9 +582,8 @@ def create_app(
         ws = proj.ws
         try:
             stages = ws.state()["stages"]
-            stages.items()
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
-            stages, out["problem"] = {}, f"{ws.state_json.name} cannot be read ({type(e).__name__})."
+        except (OSError, UnreadableFile) as e:
+            stages, out["problem"] = {}, f"{ws.state_json.name} cannot be read ({type(e.__cause__ or e).__name__})."
         out["stages"] = stages
         from ..privacy_review import refresh, sends_to_llm
 
@@ -751,8 +751,8 @@ def create_app(
         try:
             if sends and refresh(proj.cfg, ws) is not None:  # type: ignore[arg-type]
                 review = build_review(proj.cfg, ws)  # type: ignore[arg-type]
-        except (OSError, ValueError) as e:
-            problem = f"The profile or the annotations could not be read ({type(e).__name__}). Profile the source again."
+        except (OSError, ValueError):
+            problem = "The profile or the annotations could not be read. Profile the source again."
         return render(
             request, "privacy.html.j2", user=user, project=proj, tab="privacy", sends=sends, review=review,
             problem=problem, gate=gate_for_viewer(gate_state(ws, "privacy"), sees_run_text(user)),

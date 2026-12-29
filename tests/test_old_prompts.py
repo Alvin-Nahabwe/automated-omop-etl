@@ -17,7 +17,7 @@ from omop_agent.cli import app
 from omop_agent.llm.base import LLMClient
 from omop_agent.llm.replay import save_recording
 from omop_agent.llm.resume import AnswerJournal
-from omop_agent.old_prompts import find
+from omop_agent.old_prompts import find, notice
 from omop_agent.people import RULE
 from omop_agent.workspace import Workspace
 
@@ -141,6 +141,13 @@ def test_the_command_names_what_it_keeps_and_a_folder_others_can_read(tmp_path):
     ws.root.chmod(0o755)
     out = run(tmp_path).output
     assert "etl_spec.1.yaml" in out and "audit.jsonl" in out and f"chmod 700 {ws.root}" in out.replace("\n", "")
+
+
+def test_a_damaged_file_is_not_said_to_be_of_an_earlier_version(tmp_path):
+    ws = Workspace(tmp_path / "work")
+    ws.profile_json.write_text("{")
+    assert find(ws) == [ws.profile_json]  # it could be one
+    assert "or cannot be read" in notice(1)
 
 
 def test_a_link_is_not_followed(tmp_path):

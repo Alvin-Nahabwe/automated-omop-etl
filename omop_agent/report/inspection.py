@@ -274,7 +274,7 @@ def _read_audit(ws: Workspace, problems: list[str]) -> list[dict[str, Any]]:
         return []
     events: list[dict[str, Any]] = []
     bad = 0
-    for line in ws.audit_log.read_text(encoding="utf-8").splitlines():
+    for line in ws.audit_log.read_text(encoding="utf-8", errors="replace").splitlines():
         if not line.strip():
             continue
         try:
@@ -454,7 +454,9 @@ def _reviews(
         why_not = not_needed_reason(cfg) if stage in ("privacy", "codes") and not sends else None
         g = gate_state(ws, stage)
         if why_not is None and stage == "codes" and not g.ready and not g.unreadable:
-            if any(e.get("event") == "codes_review_not_needed" for e in audit):
+            asked = [e["event"] for e in audit if e.get("event") == "codes_review_not_needed"
+                     or (e.get("event") == "review_gate" and e.get("stage") == "codes")]
+            if asked and asked[-1] == "codes_review_not_needed":  # what the last run that mapped codes found
                 why_not = "every code sent for mapping was in the privacy review"
             elif decisions is None:
                 why_not = "no codes have been sent for mapping"

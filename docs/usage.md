@@ -47,7 +47,7 @@ omop-agent vocab-download   # fetch + unpack the bundle from the link in $ATHENA
 omop-agent vocab-load       # load Athena CSVs
 omop-agent design           # the LLM drafts etl_spec.yaml / etl_spec.md   <- review & edit
 omop-agent map              # evaluate vocabulary + map codes -> mappings/*.csv  <- review & edit
-omop-agent apply-mappings   # load your CSV edits into source_to_concept_map
+omop-agent apply-mappings   # load your CSV edits (saved as UTF-8) into source_to_concept_map
 omop-agent mapping-memory   # record the reviewed mappings in the shared memory (also done by map/apply-mappings)
 omop-agent build            # compile + load + DQ checks + repair loop
 omop-agent check            # DQ checks only

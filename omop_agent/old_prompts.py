@@ -75,5 +75,5 @@ def kept(ws: Workspace) -> list[Path]:
 
 
 def notice(n: int) -> str:
-    return (f"{n} file(s) of this project were written for the model by an earlier version, which counted rows and not "
-            "people: they can hold values of single people. `omop-agent old-prompts` lists and deletes them.")
+    return (f"{n} file(s) of this project come from an earlier version, which counted rows and not people, or cannot be "
+            "read: they can hold values of single people. `omop-agent old-prompts` lists and deletes them.")

@@ -993,7 +993,9 @@ A source value may be shown to the model, a viewer or a reader of the shareable 
   and leading zeros (`person_key`), or the key reached through other tables. A row that leads to several
   people counts for nobody.
 * **The gate** (`people_review.py`). Its digest covers the links, `min_cell_count`, the provider, the server's
-  address and `llm.on_premises`. `_people_gate` in `pipeline.py` accepts a recorded approval or an answer at
+  address, `llm.on_premises`, and the columns of each table that is not about people or whose warning was
+  accepted. The statistics it rests on are deleted when a copy of the source starts and written when it ends, so
+  an interrupted copy has no valid confirmation. `_people_gate` in `pipeline.py` accepts a recorded approval or an answer at
   the terminal, never `auto_approve`; only the demo passes `synthetic=True`. Serious warnings have to be
   accepted by name.
 * **The test** (`privacy.common`). Counts carry `people` beside `count` (`ValueFreq`, `SourceTerm`,

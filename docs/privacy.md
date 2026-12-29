@@ -67,8 +67,9 @@ It then needs you to say that the warning does not apply (`--accept-warnings`).
 
 Nothing skips this step, including `--yes`, an on-premises model and `llm.provider: none`. It is
 asked again when a link, `privacy.min_cell_count`, `llm.on_premises` or the model server's address
-changes, or when a new extract gives a new warning. If you correct the source files after a stop, copy them
-again with `omop-agent profile --restage`; a plain run goes on with the copy it made.
+changes, when a new extract gives a new warning, or when it adds or drops a column in a table marked
+`not_people` or in one whose warning you accepted. If you correct the source files after a stop, copy them again with
+`omop-agent profile --restage`; a plain run goes on with the copy it made.
 
 A person recorded under two numbers counts as two. Capitals, punctuation and leading zeros make no
 difference, but a prefix does: `P123` and `123` are two people. Rows whose key is empty, or leads to several

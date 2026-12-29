@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Any
 
 from .config import ProjectConfig
-from .fsutil import atomic_write_text
-from .people import RULE, PeopleLinks, link_errors, link_warnings, load_facts, load_links
+from .fsutil import UnreadableFile, atomic_write_text
+from .people import FACTS_JSON, RULE, PeopleLinks, link_errors, link_warnings, load_facts, load_links
 from .workspace import Workspace
 
 REVIEW_JSON = "people_review.json"
@@ -38,6 +38,9 @@ def build_review(cfg: ProjectConfig, ws: Workspace) -> dict[str, Any] | None:
     links = load_links(ws)
     if links is None:
         return None
+    if not (ws.root / FACTS_JSON).exists():  # removed when a copy starts, written when it ends
+        raise UnreadableFile(f"{FACTS_JSON} is missing: the source was not copied to the end. Copy it again: "
+                             f"{RESTAGE}, or \"Start over from the source data\" in the web app")
     facts = load_facts(ws)
     warnings = [{"table": w.table, "kind": w.kind, "about": w.about, "text": w.text, "serious": w.serious}
                 for w in link_warnings(links, facts)]
@@ -61,10 +64,15 @@ def build_review(cfg: ProjectConfig, ws: Workspace) -> dict[str, Any] | None:
 
 def digest_payload(review: dict[str, Any]) -> dict[str, Any]:
     """What a confirmation covers: the links, the serious warnings about them (which table and columns
-    and what kind, not the percentages, which every extract moves), and where the data goes."""
+    and what kind, not the percentages, which every extract moves), and where the data goes. Where only the
+    owner's word says what the rows count as (a table that is not about people, a warning that was accepted),
+    it covers the table's columns too: a new one could be about a person."""
+    by_word = {t for t, v in review["links"].items() if v["link"] == "not_people"}
+    by_word |= {w["table"] for w in review["warnings"] if w["serious"]}
     return {
         **{k: review[k] for k in ("rule", "min_cell_count", "links", "provider", "destination", "destination_id",
                                   "on_premises")},
+        "columns": {t: sorted(review["columns"][t]) for t in sorted(by_word & review["columns"].keys())},
         "warnings": sorted({f"{w['table']}: {w['kind']} ({w.get('about', '')})" for w in review["warnings"] if w["serious"]}),
     }
 
@@ -80,6 +88,11 @@ def changes(before: dict[str, Any], now: dict[str, Any]) -> list[str]:
         a, b = before.get("links") or {}, now["links"]
         tables = sorted(t for t in a.keys() | b.keys() if a.get(t) != b.get(t))
         out.append(f"the link to a person changed for: {', '.join(tables)}")
+    a, b = before.get("columns"), now["columns"]
+    if a is None:
+        out.append("this version also covers the columns of tables whose people cannot be told")
+    elif moved := sorted(t for t in a.keys() & b.keys() if a[t] != b[t]):
+        out.append(f"the columns changed of {', '.join(moved)}")
     new = sorted(set(now["warnings"]) - set(before.get("warnings") or []))
     if new:
         out.append(f"the staged data gives a new warning about: {', '.join(sorted({w.split(':')[0] for w in new}))}")

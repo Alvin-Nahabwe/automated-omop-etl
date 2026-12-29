@@ -9,7 +9,7 @@ from omop_agent.lookalike import birth_date_name, looks_like, mostly_names, plac
     "Zawadi Nyambura", "GRACE ACHIENG", "Otieno, James", "Mary W. Kamau", "Dr Otieno", "Sr. Agnes", "Mwangi Peter K",
     "Fatuma binti Said", "Priya Sharma", "John Smith", "Mrs. O'Brien", "zawadi.nyambura", "Nyambura/Zawadi",
     "Zawadi_Nyambura", "Zawadi Nyambura 34", "Otieno J.", "Mary W.Kamau", "Amina; Hassan", "Zawadi Nyambura (34)",
-    "محمد علي", "فاطمة أحمد",
+    "محمد علي", "فاطمة أحمد", "علي كرار", "على كرار", "محمد على",
 ])
 def test_names(value):
     assert looks_like(value) == "name"
@@ -21,6 +21,7 @@ def test_names(value):
     "Male", "Haemoglobin", "Grace", "Christian", "Dr", "Blood group", "Rose bengal test", "Abdominal pain",
     "Ferrous sulphate", "Amoxicillin", "Mental health", "Vitamin K", "Lake Victoria", "Rose 34", "I/V", "Q.D.",
     "Grace_Hospital", "Charity ward 3", "b/l", "P.V.", "ملاريا", "مستشفى محمد علي",
+    "ألم على البطن", "ضغط على الصدر", "وليد خديج", "هالة الثدي", "على الريق",
 ])
 def test_not_names(value):
     assert looks_like(value) != "name"

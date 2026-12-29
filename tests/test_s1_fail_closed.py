@@ -17,12 +17,24 @@ from omop_agent.approvals import gate_state, record_approval, recorded_approver
 from omop_agent.cli import app
 from omop_agent.config import PrivacyConfig
 from omop_agent.db import execute, qi
+from omop_agent.fsutil import UnreadableFile
 from omop_agent.literals import mask_spec
-from omop_agent.models import ETLSpec, SourceAnnotations
+from omop_agent.models import ETLSpec, MappingDecision, SourceAnnotations
 from omop_agent.outside import masks_for
-from omop_agent.people import PersonLink, link_errors, link_warnings, load_facts, load_links, save_links
+from omop_agent.people import (
+    PeopleFacts,
+    PeopleLinks,
+    PersonLink,
+    TableFacts,
+    link_errors,
+    link_warnings,
+    load_facts,
+    load_links,
+    save_links,
+)
 from omop_agent.pipeline import Pipeline, PipelineStopped
 from omop_agent.quality.counting import HISTORY_JSON, History
+from omop_agent.vocab.review import import_review
 from omop_agent.web.app import create_app
 from omop_agent.web.users import UserStore
 from omop_agent.workspace import Workspace
@@ -164,6 +176,133 @@ def test_a_table_that_leads_to_people_is_not_set_aside_without_a_warning(cfg, pi
     assert not link_warnings(links, facts)
     links.tables[table] = PersonLink(link="not_people")
     assert (table, "leads_to_people", True) in [(w.table, w.kind, w.serious) for w in link_warnings(links, facts)]
+
+
+def test_a_second_column_that_leads_to_people_asks_again(cfg, pipeline):
+    """The first one still speaks louder for being the person: the confirmation covered it alone."""
+    path = cfg.source.path / "clinics.csv"
+    path.write_text("client_no,place\n" + "".join(f"C{i % 20:03d},Kisumu\n" for i in range(60)))
+    p = pipeline(cfg, confirmed=False)
+    link(p, "clinics", link="not_people")
+    confirm(p, accept_warnings=True)
+    p.stage_and_profile()
+    path.write_text("client_no,place,patient_id,problem\n" + "".join(
+        f"C{i % 20:03d},Kisumu,{'P900' if i < 12 else f'P{i}'},{RARE if i < 12 else 'Malaria'}\n" for i in range(60)))
+    with pytest.raises(PipelineStopped):
+        p.stage_and_profile(restage=True)
+    [w] = [w for w in link_warnings(load_links(p.ws), load_facts(p.ws)) if w.kind == "leads_to_people"]
+    assert w.about == "client_no, patient_id" and "client_no, patient_id" in w.text
+
+
+def test_a_new_column_in_a_table_that_is_not_about_people_asks_again(cfg, pipeline):
+    """Nothing in its name or values has to say that it is about them."""
+    p = pipeline(cfg, confirmed=False)
+    link(p, "clinics", link="not_people")
+    confirm(p)
+    p.stage_and_profile()
+    path = cfg.source.path / "clinics.csv"
+    head, *rows = path.read_text().splitlines()
+    path.write_text("\n".join([f"{head},nombre", *[f"{r},{RARE}" for r in rows]]) + "\n")
+    with pytest.raises(PipelineStopped, match="columns changed of clinics"):
+        p.stage_and_profile(restage=True)
+
+
+def folio_tables(cfg, notes, visits: int = 1) -> None:
+    """A register whose person column only its owner knows, and notes that name the same people."""
+    (cfg.source.path / "register.csv").write_text("folio,sex\n" + "".join(f"F{i:03d},M\n" for i in range(60)) * visits)
+    (cfg.source.path / "notes.csv").write_text("folio,problem\n" + "".join(
+        f"{notes(0 if i < 12 else i)},{RARE if i < 12 else 'Malaria'}\n" for i in range(60)))
+
+
+@pytest.mark.parametrize("visits", [1, 2])
+def test_a_table_that_refers_to_a_table_only_the_owner_linked_leads_to_people(cfg, pipeline, visits):
+    folio_tables(cfg, lambda i: f"F{i:03d}", visits)
+    p = pipeline(cfg, confirmed=False)
+    assert load_links(p.ws).tables["register"].link == "undecided"
+    link(p, "register", link="person", column="folio")
+    link(p, "notes", link="not_people")
+    assert ("notes", "leads_to_people", "folio") in [
+        (w.table, w.kind, w.about) for w in link_warnings(load_links(p.ws), load_facts(p.ws))]
+    with pytest.raises(approvals.WarningsNotAccepted):
+        confirm(p)
+
+
+@pytest.mark.parametrize("visits", [1, 2])
+def test_a_column_that_comes_to_hold_the_numbers_of_linked_people_asks_again(cfg, pipeline, visits):
+    folio_tables(cfg, lambda i: f"Z{i + 500}", visits)
+    p = pipeline(cfg, confirmed=False)
+    link(p, "register", link="person", column="folio")
+    link(p, "notes", link="not_people")
+    confirm(p)
+    p.stage_and_profile()
+    folio_tables(cfg, lambda i: f"F{i:03d}", visits)
+    with pytest.raises(PipelineStopped, match="new warning about: notes"):
+        p.stage_and_profile(restage=True)
+
+
+@pytest.mark.parametrize("profiled", [False, True])
+def test_a_copy_that_was_interrupted_does_not_pass_under_the_old_confirmation(cfg, pipeline, monkeypatch, profiled):
+    p = pipeline(cfg, confirmed=False)
+    link(p, "clinics", link="not_people")
+    confirm(p)
+    if profiled:
+        p.stage_and_profile()
+    path = cfg.source.path / "clinics.csv"
+    head, *rows = path.read_text().splitlines()
+    path.write_text("\n".join([f"{head},patient_id", *[f"{r},P{i}" for i, r in enumerate(rows)]]) + "\n")
+
+    def stop(*_):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+        m.setattr("omop_agent.people.gather_facts", stop)
+        p.stage_and_profile(restage=True)
+    p.conn.rollback()
+    assert not gate_state(p.ws, "people").current
+    with pytest.raises(UnreadableFile, match="profile --restage"):
+        p.stage_and_profile(restage=False)
+    with pytest.raises(PipelineStopped, match="columns changed of clinics"):
+        p.stage_and_profile()
+
+
+def test_a_column_named_as_the_person_leads_to_people_where_its_values_were_not_compared():
+    facts = PeopleFacts(tables={"register": TableFacts(rows=9, columns=["alias"]), "notes": TableFacts(rows=9, columns=["Alias"])})
+    links = PeopleLinks(tables={"register": PersonLink(link="person", column="alias"), "notes": PersonLink(link="not_people")})
+    assert ("notes", "leads_to_people", "Alias") in [(w.table, w.kind, w.about) for w in link_warnings(links, facts)]
+
+
+def test_a_new_column_beside_a_doubtful_person_column_asks_again(cfg, pipeline):
+    """The warning about the number of a form was accepted for the columns the table had."""
+    path = cfg.source.path / "forms.csv"
+    path.write_text("form_no,problem\n" + "".join(f"R{i:03d},Malaria\n" for i in range(60)))
+    p = pipeline(cfg, confirmed=False)
+    link(p, "forms", link="person", column="form_no")
+    confirm(p, accept_warnings=True)
+    p.stage_and_profile()
+    path.write_text("form_no,problem,nombre\n" + "".join(f"R{i:03d},Malaria,N{i}x\n" for i in range(60)))
+    with pytest.raises(PipelineStopped, match="columns changed of forms"):
+        p.stage_and_profile(restage=True)
+
+
+def test_a_confirmation_by_an_earlier_version_says_why_it_lapsed(cfg, pipeline):
+    p = pipeline(cfg)
+    copy, record = p.ws.root / "approvals" / "people.json", p.ws.root / "approvals.json"
+    copy.write_text(json.dumps({k: v for k, v in json.loads(copy.read_text()).items() if k != "columns"}))
+    record.write_text(record.read_text().replace(json.loads(record.read_text())["people"]["digest"], "0"))
+    assert gate_state(p.ws, "people").reasons == ["this version also covers the columns of tables whose people cannot be told"]
+
+
+def test_what_is_said_about_damaged_annotations_repairs_them(remote, pipeline, tmp_path):
+    p = pipeline(remote)
+    p.close()
+    p.ws.annotations_json.write_text("{")
+    path = tmp_path / "omop_agent.yaml"
+    path.write_text(yaml.safe_dump(json.loads(remote.model_dump_json(exclude_none=True))))
+    approve = ["approve", "privacy", "--by", "Asha", "--config", str(path)]
+    said = " ".join(CliRunner().invoke(app, approve).output.split())
+    assert "annotations.json cannot be read" in said and "Delete it and run `omop-agent annotate`" in said
+    p.ws.annotations_json.unlink()
+    assert CliRunner().invoke(app, approve).exit_code == 0
 
 
 def test_a_reference_table_that_gains_patient_columns_asks_again(cfg, pipeline):
@@ -319,6 +458,72 @@ def test_a_command_that_needs_the_profile_says_so_in_a_sentence(cfg, pipeline, t
     r = CliRunner().invoke(app, ["annotate", "--config", str(path)])
     assert r.exit_code == 1 and isinstance(r.exception, SystemExit)
     assert said in " ".join(r.output.split()) and "Traceback" not in r.output
+
+
+@pytest.mark.parametrize("command,name", [(["annotate"], "people.yaml"), (["annotate"], "people_facts.json"),
+                                          (["approve", "privacy", "--by", "Asha"], "profile.json"),
+                                          (["status"], "annotations.json"), (["status"], "state.json"),
+                                          (["annotate"], "state.json"), (["show-spec"], "etl_spec.yaml")])
+def test_a_damaged_file_is_named_in_a_sentence(remote, pipeline, tmp_path, command, name):
+    p = pipeline(remote)
+    p.close()
+    (p.ws.root / name).write_text("{")
+    path = tmp_path / "omop_agent.yaml"
+    path.write_text(yaml.safe_dump(json.loads(remote.model_dump_json(exclude_none=True))))
+    r = CliRunner().invoke(app, [*command, "--config", str(path)])
+    assert r.exit_code == 1 and isinstance(r.exception, SystemExit), r.exception
+    assert name in " ".join(r.output.split()) and "Traceback" not in r.output
+
+
+def test_a_log_with_bytes_that_are_not_text_still_gives_a_report(cfg, pipeline):
+    p = pipeline(cfg)
+    with p.ws.audit_log.open("ab") as fh:
+        fh.write(b"\xff\xfe\n")
+    p.report()
+    assert "audit.jsonl: 1 unreadable line(s) skipped" in (p.ws.root / "report.md").read_text()
+
+
+def test_a_build_names_a_design_that_is_not_text(cfg, pipeline):
+    p = pipeline(cfg)
+    p.ws.spec_yaml.write_bytes(b"\xff\xfe\x00")
+    with pytest.raises(UnreadableFile, match="etl_spec.yaml cannot be read"):
+        p.build_check_repair()
+
+
+def test_a_mapping_file_saved_in_another_encoding_is_named(tmp_path):
+    """As a spreadsheet saves it with its own CSV format."""
+    ws = Workspace(tmp_path / "work")
+    ws.save_json(ws.decisions_json, [MappingDecision(source_vocabulary_id="SRC_DX", source_code="a", source_name="a",
+                                                         frequency=1)])
+    ws.mappings_dir.mkdir(exist_ok=True)
+    (ws.mappings_dir / "SRC_DX.csv").write_bytes("source_code\nfièvre\n".encode("cp1252"))
+    with pytest.raises(UnreadableFile, match="SRC_DX.csv cannot be read: it is not saved as UTF-8"):
+        import_review(ws)
+
+
+def test_a_refused_approval_keeps_the_copy_of_the_one_before(cfg, pipeline):
+    p = pipeline(cfg)
+    copy, record = p.ws.root / "approvals" / "people.json", p.ws.root / "approvals.json"
+    before, kept = copy.read_text(), record.read_text()
+    link(p, "clinics", link="not_people")
+    people_review.refresh(p.cfg, p.ws)
+    record.write_text("{")
+    with pytest.raises(ValueError, match="approvals.json"):
+        record_approval(p.ws, "people", "Asha", accept_warnings=True)
+    assert copy.read_text() == before
+    record.write_text(kept)
+    assert "clinics" in " ".join(gate_state(p.ws, "people").reasons)
+
+
+def test_the_report_does_not_say_that_no_code_needed_a_review_when_a_later_run_asked_for_one(remote, pipeline):
+    p = pipeline(remote)
+    p.ws.audit("codes_review_not_needed")
+    p.report()
+    note = "every code sent for mapping was in the privacy review"
+    assert note in (p.ws.root / "report.md").read_text()
+    p.ws.audit("review_gate", stage="codes", outcome="recorded")
+    p.report()
+    assert note not in (p.ws.root / "report.md").read_text()
 
 
 def test_a_new_extract_starts_the_record_of_counts_again(cfg, pipeline):
