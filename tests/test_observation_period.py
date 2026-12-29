@@ -714,7 +714,7 @@ def test_merge_checks(tmp_path):
             merged.num_denominator_rows, merged.step) == ("convention", 5.0, False, 2, 100, "observation_period_merge")
     assert repairable(merged.model_copy(update={"failed": True}), {"convention"})
     text = merged.description
-    for part in ("2 of 100 episodes", "Open episodes (no exit date): 10 of 100", "2023-12-31 (derived: the 5th latest exit",
+    for part in ("2 of 100 episodes", "Open episodes (no exit date): 10 of 100", "2023-12 (derived: the 5th latest exit",
                  "or at death (1 of 10)", "overlapping episodes: 3 of 80", "a later one: 1 of 80",
                  "Persons without a valid episode: 1 of 80", "7 of 9 persons"):
         assert part in text, part
@@ -821,7 +821,7 @@ def test_report_shows_the_merge():
                         rows_inserted=7, stats={"inserted": 7, "persons_without_period": 9})])
     steps = _etl_section(run)["steps"]
     assert steps[0]["periods"] == ("100 episodes → 90 periods (2 dropped: end before start; 10 open, closed at "
-                                   "2023-12-31 (derived) or at death (1); persons with overlapping episodes: 3, "
+                                   "2023-12 (derived) or at death (1); persons with overlapping episodes: 3, "
                                    "with an open episode followed by a later one: 1)")
     assert steps[1]["periods"] == "7 of 9 persons without a period got one from their events"
     shared = _etl_section(run, 5, shareable=True)["steps"]

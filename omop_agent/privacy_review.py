@@ -17,6 +17,7 @@ model and need none. Where the server's address points is not taken as evidence 
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -33,11 +34,13 @@ REVIEW_MD = "privacy_review.md"
 LATER_SENDS = [
     "The profile below (column statistics and frequent values), when the model interprets the source, "
     "drafts the ETL design and repairs it.",
-    "Source codes and labels of the fields being mapped to concepts, each seen at least "
-    "{k} times, with their counts and the units recorded with them.",
-    "Aggregate counts (never below {k}) that the repair agent asks for, and database error "
-    "messages with the values in them removed.",
-    "Never: patient rows, values of the withheld columns below, or values seen fewer than {k} times.",
+    "Source codes and labels of the fields being mapped to concepts, each held by at "
+    "least {k} people, with their counts and the units recorded with them. Those that are not in the profile "
+    "below are shown to a reviewer before they are sent.",
+    "Counts that the repair agent asks for, rounded to the nearest ten and never about fewer than {k} "
+    "people, and database error messages with the values in them removed.",
+    "Never: patient rows, dates of birth, values of the withheld columns below, or values that fewer than "
+    "{k} people have.",
 ]
 
 
@@ -96,6 +99,21 @@ def destination(cfg: ProjectConfig) -> str | None:
     if llm.provider != "openai_compatible":
         return None
     return safe_url(llm.base_url)
+
+
+def destination_id(cfg: ProjectConfig) -> str | None:
+    """A digest of the whole address prompts go to, its path included (two tenants of one gateway can
+    differ in nothing else), without the user, password and query. Shown nowhere as an address."""
+    from urllib.parse import urlsplit
+
+    if cfg.llm.provider != "openai_compatible":
+        return None
+    try:
+        u = urlsplit(cfg.llm.base_url or "")
+        plain = f"{u.scheme}://{u.hostname}:{u.port or ''}{u.path.rstrip('/')}"
+    except ValueError:  # a malformed address: compared as it is written
+        plain = cfg.llm.base_url or ""
+    return hashlib.sha256(plain.encode()).hexdigest()[:16]
 
 
 def on_premises_warnings(cfg: ProjectConfig) -> list[str]:
@@ -164,6 +182,8 @@ def build_review(cfg: ProjectConfig, ws: Workspace) -> dict[str, Any] | None:
         "provider": cfg.llm.provider,
         "model": cfg.llm.model,
         "destination": destination(cfg),
+        "destination_id": destination_id(cfg),
+        "rule": profile.rule,
         "settings": {
             "min_cell_count": k,
             "send_values_to_llm": cfg.privacy.send_values_to_llm,
@@ -180,10 +200,31 @@ def build_review(cfg: ProjectConfig, ws: Workspace) -> dict[str, Any] | None:
 
 
 def digest_payload(review: dict[str, Any]) -> dict[str, Any]:
-    """The part of the review an approval covers. Later labels only withhold more; the destination
-    is shown to the reviewer but left out, so that adding it did not withdraw existing approvals
-    (a moved ``base_url`` is therefore not caught by the digest: docs/known-issues.md, KI-014)."""
-    return {k: v for k, v in review.items() if k not in ("also_withheld", "destination")}
+    """The part of the review an approval covers: all of it but the later labels, which only withhold
+    more."""
+    return {k: v for k, v in review.items() if k != "also_withheld"}
+
+
+def changes(before: dict[str, Any], now: dict[str, Any]) -> list[str]:
+    """Why an approval of ``before`` no longer holds, for the person asked again."""
+    from .people_review import destination_changes
+
+    out = []
+    if before.get("rule") != now["rule"]:
+        out.append("values are now chosen by how many people have them, not by how many rows")
+    if "destination_id" not in before:
+        out.append("an approval now also covers the address of the model server")
+    else:
+        out += destination_changes(before, now)
+    if before.get("model") != now["model"]:
+        out.append("the model changed")
+    if before.get("settings") != now["settings"]:
+        out.append("the privacy settings changed")
+    if before.get("withheld") != now["withheld"]:
+        out.append("other columns are withheld")
+    if before.get("profile_text") != now["profile_text"]:
+        out.append("the profile changed")
+    return out
 
 
 def render_md(review: dict[str, Any]) -> str:
@@ -192,8 +233,8 @@ def render_md(review: dict[str, Any]) -> str:
         "# Privacy review: what this project sends to the language model",
         "",
         f"Provider `{review['provider']}`, model `{review['model']}`, sent to "
-        f"`{review.get('destination') or 'nowhere'}`. Values seen fewer than "
-        f"{s['min_cell_count']} times are never sent; values are sent: {'yes' if s['send_values_to_llm'] else 'no'}.",
+        f"`{review.get('destination') or 'nowhere'}`. Values that fewer than "
+        f"{s['min_cell_count']} people have are never sent; values are sent: {'yes' if s['send_values_to_llm'] else 'no'}.",
         "",
         "## What is sent, and when",
         "",
@@ -234,7 +275,13 @@ def refresh(cfg: ProjectConfig, ws: Workspace) -> Path | None:
     """Write the review files from the current profile and settings. Returns the JSON path, or None
     when there is no profile yet (or when the project does not send data to the model)."""
     path = review_path(ws)
-    review = build_review(cfg, ws) if sends_to_llm(cfg) else None
+    try:
+        review = build_review(cfg, ws) if sends_to_llm(cfg) else None
+    except (OSError, ValueError) as e:  # nothing earlier may pass for the review
+        for p in (path, ws.root / REVIEW_MD):
+            p.unlink(missing_ok=True)
+        raise ValueError(f"the privacy review cannot be built from profile.json and annotations.json "
+                         f"({type(e).__name__}): profile the source again (`omop-agent profile`)") from e
     if review is None:
         for p in (path, ws.root / REVIEW_MD):
             p.unlink(missing_ok=True)

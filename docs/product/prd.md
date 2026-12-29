@@ -1,6 +1,6 @@
 # Product requirements
 
-Status: **proposed**, 2026-12-23, revised 2026-12-29, for the owner's decision. Nothing here is approved or built unless it says so. Finding IDs (`PRIV-1`, `MAP-1`) are defined in [findings.md](findings.md); slices (`S1`) in [roadmap.md](roadmap.md).
+Status: **proposed**, 2026-12-23, revised 2026-12-29, for the owner's decision. Slices S1 and S2 of the [roadmap](roadmap.md) are approved and S1 (`REQ-9`) is built. Nothing else here is approved or built unless it says so. Finding IDs (`PRIV-1`, `MAP-1`) are defined in [findings.md](findings.md); slices (`S1`) in [roadmap.md](roadmap.md).
 
 ## 1. Purpose
 

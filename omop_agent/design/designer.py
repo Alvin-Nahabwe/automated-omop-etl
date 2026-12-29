@@ -75,8 +75,8 @@ and reviewed by people before it runs, so precision matters more than coverage.
 
 What you can see: an aggregate profile of the source (table and column names, types, counts, \
 ranges and frequent values), an interpretation of that profile, the CDM table definitions, \
-and reference concepts from the loaded vocabulary. You never see patient rows; values seen \
-fewer than the small-cell threshold and every value of identifying columns (names, phone \
+and reference concepts from the loaded vocabulary. You never see patient rows; values \
+that few people have and every value of identifying columns (names, phone \
 numbers, ids) are withheld. Do not guess at withheld values; design logic that works for any \
 value in the column.
 

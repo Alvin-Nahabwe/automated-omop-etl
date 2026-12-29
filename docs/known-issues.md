@@ -4,16 +4,17 @@ Open defects, accepted risks and parked decisions, with what should prompt picki
 of the product's scope are in [limitations.md](limitations.md).
 
 An entry is added when a change knowingly leaves something undone, and removed by the change that
-resolves it. Its number is permanent and never reused. **Next number: KI-149**; raise it with each entry you
+resolves it. Its number is permanent and never reused. **Next number: KI-150**; raise it with each entry you
 add. The list is what the maintainers know of, not a complete audit.
 Security-relevant entries whose details are withheld are in the
 [last section](#entries-with-withheld-details).
 
 ## Mapping memory
 
-* `KI-002` **Reuse runs before the small-cell check.** A term seen fewer than `privacy.min_cell_count`
-  times can take a remembered concept (`_VocabMapper._reuse`, `omop_agent/vocab/mapper.py`). The mapping
-  is UNCHECKED and nothing is sent to the model. *Pick up:* a change to the memory's privacy handling.
+* `KI-002` **Reuse runs before the privacy limit.** A term that fewer than `privacy.min_cell_count` people
+  have can take a remembered concept (`_VocabMapper._reuse`, `omop_agent/vocab/mapper.py`): this project's own,
+  or another's that enough people had there. The mapping is UNCHECKED and nothing is sent to the model.
+  *Pick up:* a change to the memory's privacy handling.
 * `KI-009` **The source vocabulary id is a label, not a code system.** Reuse across projects needs
   identical labels, and one label used for different code systems still matches. Fixing it needs a
   code-system identity the spec does not carry. *Pick up:* a report of missed or wrong reuse between
@@ -21,10 +22,11 @@ Security-relevant entries whose details are withheld are in the
 * `KI-010` **`--remap` sends a project's own reviewed mappings back to UNCHECKED.** Keeping them would
   change what `--remap` means. *Pick up:* a report of repeated review work, or the next change to
   `--remap`.
-* `KI-016` **One project's `llm.on_premises: true` releases every project's remembered descriptions** to
-  that project's model, because the memory is shared and the declaration is per project. A server-level
-  setting needs its own decision. *Pick up:* a site whose projects use different model servers and share
-  one memory.
+* `KI-016` **One project's `llm.on_premises: true` releases the remembered descriptions of every project that
+  shares its memory** to that project's model, within the conditions in
+  [privacy.md](privacy.md#the-mapping-memory). A new project shares a memory only when its owner sets
+  `mapping.memory_path`. A server-level setting needs its own decision. *Pick up:* a site whose projects use
+  different model servers and share one memory.
 * `KI-027` **Store faults.** A corrupt memory file aborts mapping, while a failed write only logs. The
   project key is the workspace's absolute path, so one project run from the host and from Docker counts
   twice. *Pick up:* the next change to `omop_agent/vocab/memory.py`, or a report of `database is locked`.
@@ -69,10 +71,6 @@ Security-relevant entries whose details are withheld are in the
   method and `reviewed_by` tell them apart. *Pick up:* the next change to the mappings page.
 * `KI-128` **The project page shows a green "passed" before review.** The badge gives the quality gate
   only; the report's verdict says "not fully reviewed". *Pick up:* the next change to that page.
-* `KI-014` **A privacy approval survives a change of `llm.base_url`.** The review shows the destination,
-  but its digest leaves it out. Adding it withdraws every existing approval, and it has to go into both
-  `digest_payload` (`privacy_review.py`) and `privacy_fingerprint` (`vocab/memory.py`) together. *Pick
-  up:* a decision to change the digest, or a site that moves an approved project.
 * `KI-012` **The build validates the spec with a weaker rule than the gate.** `Pipeline.validated_spec`
   stops on errors only, while the design gate also stops on a check that could not run. *Pick up:* the
   next change to `validated_spec`.
@@ -132,21 +130,22 @@ Security-relevant entries whose details are withheld are in the
 * `KI-106` A prepared statement can stay in the session when the lookup of its parameters fails. It holds
   no data and goes with the connection. *Pick up:* prepared statements seen piling up.
 
+* `KI-149` **Combined counts can still single out few people.** `count_records` compares each answer with
+  every earlier one about the same table, not with combinations of them or with counts of another table, so
+  several rounded answers may together tell a small group, and a group left out of an answer is known to be
+  small or to stand beside a small one (`omop_agent/quality/counting.py`). Accepted while the agent's prompts
+  are recorded and its counts are rounded; added noise would close it. *Pick up:* repairs as proposals (slice S3 of the
+  [roadmap](product/roadmap.md)), or a site whose model server is not its own.
+
 ## Files, reports and the web app
 
 * `KI-135` **The vocabulary download accepts any kind of address and has no size limit**
   (`omop_agent/vocab/download.py`). The operator supplies the link. *Pick up:* the link comes from anyone
   else, such as a form in the web app.
-* `KI-136` **Raising `privacy.min_cell_count` does not re-check the ranges of text columns in an
-  existing profile** (`omop_agent/privacy.py`). Run `omop-agent profile` again after raising it.
-  *Pick up:* the next change to how a profile is filtered.
-* `KI-003` **`work/llm_calls/` follows the process umask**, so other accounts on the server can usually
-  read it. Restrict the project folder itself where that matters.
-  *Pick up:* a deployment where one service account does not own the folder.
-* `KI-120` **Pages fail (500) or show nothing on a damaged file under `work/`**: `etl_spec.yaml`,
-  `approvals.json`, `state.json`, `dq_results.json`, `mappings/decisions.json`, the review CSVs and
-  `report.html`. Whether the files that decide a review gate should fail closed is a gate decision. *Pick
-  up:* the next change to a page that reads one.
+* `KI-120` **The web app does not say when a result file is damaged.** With a damaged `dq_results.json` the
+  project list says "not checked", and a damaged `report.html` is served as it is. The files that decide a
+  review are named when they cannot be read, and approve nothing. *Pick up:* slice S2, which changes how a
+  result is shown.
 * `KI-131` **`audit.jsonl` is written in the locale's encoding and read as UTF-8**, and the report and
   the activity page do not skip the same unreadable lines. A deleted file is shown as one never written.
   *Pick up:* the next change to `append_audit` or its readers.
@@ -176,11 +175,11 @@ Security-relevant entries whose details are withheld are in the
 
 ## Second extracts and database setup
 
-* `KI-143` **A file missing from a new extract is replaced by the one before it**, also with `--fresh`,
-  and an extract that is much smaller, empty in part or about other people passes. Staging replaces the tables it is given and leaves the others
-  (`profiling/loader.py`), and no build is compared with the last. Until this is fixed, rename or drop the
-  staging schema before a run with `--fresh`: the run then stops and names the missing table. Compare the
-  number of people, and of rows per table, yourself. *Pick up:* slice S2 of the
+* `KI-143` **A file missing from a new extract is replaced by the one before it**, also with `--fresh`, and an
+  extract that is much smaller, empty in part or about other people passes. Staging replaces the tables it is
+  given and leaves the others (`profiling/loader.py`), and no build is compared with the last. Until this is
+  fixed, rename or drop the staging schema before a run with `--fresh`: the run then stops and names the
+  missing table. Compare the number of people, and of rows per table, yourself. *Pick up:* slice S2 of the
   [roadmap](product/roadmap.md), or the first site that loads a second extract.
 * `KI-144` **A PostgreSQL database that is not UTF-8 fails with an error that does not name the cause**
   ("cannot use a string pattern on a bytes-like object"). The bundle's own database is UTF-8. *Pick up:* the
@@ -197,12 +196,13 @@ Security-relevant entries whose details are withheld are in the
 
 ## Product direction
 
-* `KI-123` **The product review in [docs/product/](product/README.md) is a proposal.** None of its slices or
-  its decisions A1 to A14 is approved or built, and its findings ([findings.md](product/findings.md),
-  section 2) are open, except `DOC-1`. Four are rated P0: a mapping that loses every row still passes
-  (`ETL-1`), a file missing from a new extract is silently replaced by the old one (`ETL-13`), a damaged or
-  partial extract passes (`ETL-14`), and the small-cell rule counts rows and not people (`PRIV-1`). *Pick
-  up:* the owner's answers to decisions 1 to 4 in the review, or real patient data being loaded before then, whichever comes first.
+* `KI-123` **Most of the product review in [docs/product/](product/README.md) is open.** Its direction and slices
+  S1 and S2 are approved ([decision 0015](decisions/0015-direction-and-first-slices.md)) and S1 is built. The
+  findings in [findings.md](product/findings.md), section 2, are open unless marked fixed. Three are rated
+  P0: a mapping that loses every row still passes (`ETL-1`), a file missing from a new extract is silently
+  replaced by the old one (`ETL-13`), and a damaged or partial extract passes (`ETL-14`). Do not load real
+  patient data before they are fixed. *Pick up:* slice S2, next. Slice S3 needs the comparison with
+  Data2Evidence and the names in decision 4 of the review.
 * `KI-124` **What that review did not verify:** the design and mapping quality of a live model on real
   codes; DataQualityDashboard, Achilles and ATLAS on real data or a CDM of real size (all three ran on the
   demo); a full Athena vocabulary; Data2Evidence installed as a whole (parts of it ran); and the design
@@ -231,10 +231,8 @@ that someone has to choose between options before anything is built.
 | `KI-046` | how the build rewrites spec SQL | `etl/tolerant.py`, `sqlguard.py` | the next change to `tolerant.py`; work on `KI-040` |
 | `KI-051` | the key grammar and error redaction | `design/validate.py`, `quality/repair.py` | the next change to the key rules or to `redact_error`; decision |
 | `KI-055` | the messages of the scope check | `pii_reads.py` | the next change to those messages or to `redact_error` |
-| `KI-056` | file modes under `work/` | `workspace.py` | the next change to those modes, with `KI-003` |
 | `KI-064` | batch statements in the output of the R checks | `quality/repair.py` (`_withhold_batch_statements`) | a statement the rule misreads; a change of the R image's driver or Java options; the next change to this function |
 | `KI-073` | what the repair agent learns from a build step or a count | `quality/repair.py` | the next change to what it is told about them; the next change to the dry-run guards' counts; decision |
-| `KI-074` | what `count_records` tells the model | `quality/repair.py` | the next change to `count_records`; decision |
 | `KI-077` | small repairs that are not undone | `pipeline.py` | the next change to the build history or the repair loop; decision |
 | `KI-078` | the check that a required field gets no value of its own | `quality/repair.py` (`_filled_issue`) | the next change to the edit checks; decision |
 | `KI-082` | the scope check in some schema layouts | `pii_reads.py` | the next change to the scope check or the schema layout; decision |
@@ -246,12 +244,10 @@ that someone has to choose between options before anything is built.
 | `KI-107` | what the design validator sends back to the model | `design/validate.py`, `design/designer.py` (`_revision_prompt`) | **before the design stage runs on a live model at a site**, or the next change to either |
 | `KI-117` | how the shareable report recognises model errors | `pipeline.py` (`_error_kind`), `report/inspection.py` | the next stage, audit event or report reader that shows text from an error; the first test that lists from disk what the report reads |
 | `KI-119` | rationales edited in the review spreadsheet | `vocab/review.py` (`import_review`) | the next change to how reviewers edit a rationale; decision |
-| `KI-137` | what the privacy approval covers | `privacy_review.py` | slice S1 of the [roadmap](product/roadmap.md), or the next change to this file |
 | `KI-138` | the link between an approved design and the build | `pipeline.py`, `report/inspection.py` | slice S2, or the next change to either file |
 | `KI-139` | hand-written SQL in a design | `design/validate.py`, `etl/runner.py` | the date given to the owner, or slice S7, whichever is first; decision |
 | `KI-140` | what an approval record says about its approver | `cli.py`, `approvals.py` | approvals needed as evidence, or slice S7; decision |
 | `KI-141` | the check for projects that share schemas | `web/projects.py` | slice S2 |
-| `KI-142` | what may be declared about the model server's location, with `KI-014` | `privacy_review.py`, `config.py` | slice S1; decision |
 | `KI-145` | what a report records about its build | `pipeline.py`, `report/inspection.py` | slice S2 |
 | `KI-146` | files written for use outside the application | `vocab/review.py`, `report/inspection.py` | the next change to the mapping export or the shareable report |
 | `KI-147` | sign-in limits | `web/security.py` | the next change to them |

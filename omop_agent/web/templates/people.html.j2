@@ -1,0 +1,90 @@
+{% extends "base.html.j2" %}
+{% from "_macros.html.j2" import badge, gate_line, approve_form, reasons %}
+{% block title %}People · {{ project.name }}{% endblock %}
+{% block content %}
+<h1>How each table leads to a person</h1>
+<p class="sub">The privacy limit counts different people, so the tool has to know whose each row is. A source value is shown to the model, to viewers and in the shareable report only when at least {{ project.cfg.privacy.min_cell_count }} different people have it. This is confirmed before the source is profiled, in every project.</p>
+
+{% if problem %}
+<div class="card"><div class="callout bad">{{ problem }}</div></div>
+{% elif review is none %}
+<div class="card"><p class="muted">The source has not been copied yet. The first pipeline run copies it, proposes how each table leads to a person, and stops here before any value is read out.</p></div>
+{% else %}
+{% set serious = review.warnings|selectattr('serious')|list %}
+<p class="small">{{ badge(gate.label) }}{% if not gate.current and user.can('reviewer') %} Check the links below, save any change, then <a href="#confirm">confirm them</a>.{% endif %}</p>
+
+<section class="card">
+  <h2 id="links-heading">Links</h2>
+  {% if user.can('reviewer') %}
+  <p class="small">Choose the column that numbers people. With the number of a card or a visit, one person would count several times and values only they have would be shown.</p>
+  <form method="post" action="/p/{{ project.id }}/people/save" aria-labelledby="links-heading">
+    <input type="hidden" name="csrf_token" value="{{ csrf }}">
+    <input type="hidden" name="expected_digest" value="{{ gate.digest }}">
+    {% for table, link in links.items() %}
+    {% set i = loop.index0 %}
+    <fieldset>
+      <legend><code>{{ table }}</code> <span class="muted small">{{ '{:,}'.format(review.rows.get(table, 0)) }} rows</span></legend>
+      <div class="fields">
+        <div>
+          <label for="link-{{ i }}">What leads to the person</label>
+          <select id="link-{{ i }}" name="link_{{ i }}">
+            {% for kind, label in kinds.items() %}<option value="{{ kind }}" {% if link.link == kind %}selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div>
+          <label for="column-{{ i }}">Column of this table</label>
+          <select id="column-{{ i }}" name="column_{{ i }}" aria-describedby="column-hint">
+            <option value="">none</option>
+            {% for c in review.columns.get(table, []) %}<option value="{{ c }}" {% if link.column == c %}selected{% endif %}>{{ c }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div>
+          <label for="target-{{ i }}">Refers to</label>
+          <select id="target-{{ i }}" name="target_{{ i }}" aria-describedby="target-hint">
+            <option value="">none</option>
+            {% for other in links if other != table %}
+            <optgroup label="{{ other }}">
+              {% for c in review.columns.get(other, []) %}<option value="{{ positions[other] }}:{{ c }}" {% if link.table == other and link.parent_column == c %}selected{% endif %}>{{ other }}.{{ c }}</option>
+              {% endfor %}
+            </optgroup>
+            {% endfor %}
+          </select>
+        </div>
+      </div>
+    </fieldset>
+    {% endfor %}
+    <p class="small muted" id="column-hint">The column counts only when a column identifies the person or refers to another table.</p>
+    <p class="small muted" id="target-hint">“Refers to” counts only when the column refers to another table: choose the matching column there.</p>
+    {% if busy %}<p class="muted">A pipeline run is in progress. The links can be changed when it has finished.</p>
+    {% else %}<button class="btn" type="submit">Save the links</button>{% endif %}
+  </form>
+  {% else %}
+  <div class="tw" role="region" tabindex="0" aria-label="How each table leads to a person"><table>
+    <thead><tr><th>Table</th><th>How it leads to a person</th></tr></thead>
+    <tbody>{% for table, link in links.items() %}<tr><td><code>{{ table }}</code></td><td>{{ link.describe() }}</td></tr>{% endfor %}</tbody>
+  </table></div>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2 id="confirm">Confirmation</h2>
+  <p>{{ gate_line(gate) }}</p>
+  {% if gate.approval and gate.approval.note %}<p class="small">“{{ gate.approval.note }}”</p>{% endif %}
+  {{ reasons(gate) }}
+  {% if not sees %}{% if review.warnings %}<p class="small">The tool gives {{ review.warnings|length }} warning{{ 's' if review.warnings|length != 1 }} about these links. Reviewers and operators can read {{ 'them' if review.warnings|length != 1 else 'it' }}.</p>{% endif %}
+  {% else %}
+  {% for e in review.errors %}<div class="callout bad"><strong>Error:</strong> {{ e }}</div>
+  {% endfor %}
+  {% for w in review.warnings %}<div class="callout{{ '' if w.serious else ' good' }}"><strong>{{ 'Warning' if w.serious else 'For information' }}:</strong> {{ w.text }}</div>
+  {% endfor %}
+  {% endif %}
+  <p class="small">{% if review.destination %}Prompts go to <code>{{ review.destination }}</code>, which is {{ 'declared on premises' if review.on_premises else 'not declared on premises' }} (<code>llm.on_premises</code>). The confirmation covers this address too.{% else %}No address prompts would be sent to is set.{% endif %}</p>
+  {% if not review.errors %}
+  {% if not gate.current and user.can('reviewer') %}<p class="small">This confirms the links as they were last saved.</p>{% endif %}
+  {{ approve_form('/p/' ~ project.id ~ '/people/approve', gate, csrf, 'links to people', user, 'Confirm', 'I have read the warnings and they do not apply to this source' if serious else none) }}
+  {% endif %}
+</section>
+{% endif %}
+{% endblock %}

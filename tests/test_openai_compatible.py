@@ -15,6 +15,7 @@ from omop_agent.config import LLMConfig
 from omop_agent.llm import AgentTool, LLMCredentialsRefused, LLMError, LLMUnavailable, make_llm
 from omop_agent.llm.openai_compatible import OpenAICompatibleLLM, endpoint_is_private, extract_json
 from omop_agent.workspace import Workspace
+from conftest import counted
 
 
 class Answer(BaseModel):
@@ -898,8 +899,8 @@ def test_refused_credentials_are_not_taken_for_a_missing_model_by_the_stages(mon
     vm = _VocabMapper(None, llm_for(server), cfg, "SRC")
     with pytest.raises(LLMCredentialsRefused):
         vm._call("batch:1", "prompt")
-    profile = SourceProfile(source_type="csv", generated_at="2026-12-14T00:00:00Z", min_cell_count=5, tables=[TableProfile(name="t", n_rows=10, columns=[ColumnProfile(
-        name="c", dtype="text", inferred_type="string", n_rows=10, n_null=0, n_distinct=2, pct_null=0.0, unique=False)])])
+    profile = counted(SourceProfile(source_type="csv", generated_at="2026-12-14T00:00:00Z", min_cell_count=5, tables=[TableProfile(name="t", n_rows=10, columns=[ColumnProfile(
+        name="c", dtype="text", inferred_type="string", n_rows=10, n_null=0, n_distinct=2, pct_null=0.0, unique=False)])]))
     with pytest.raises(LLMCredentialsRefused):
         annotate(profile, cfg, llm_for(EchoingRefusal()))
 
@@ -964,10 +965,10 @@ def test_the_annotation_falls_back_with_a_warning_when_no_model_answers(tmp_path
 
     cfg = ProjectConfig.model_validate({"name": "x", "source": {"type": "csv", "path": str(tmp_path)},
                                         "target": {"url": "postgresql://u@h/d"}})
-    profile = SourceProfile(source_type="csv", generated_at="2026-12-14T00:00:00Z", min_cell_count=5, tables=[
+    profile = counted(SourceProfile(source_type="csv", generated_at="2026-12-14T00:00:00Z", min_cell_count=5, tables=[
         TableProfile(name="t", n_rows=10, columns=[ColumnProfile(
             name="c", dtype="text", inferred_type="string", n_rows=10, n_null=0, n_distinct=2, pct_null=0.0,
-            unique=False, top_values=[{"value": "Nakato Sarah", "count": 9}])])])
+            unique=False, top_values=[{"value": "Nakato Sarah", "count": 9}])])]))
     with caplog.at_level("WARNING"):
         annotate(profile, cfg, NullLLM())
     [w] = [r for r in caplog.records if "heuristic" in r.getMessage()]

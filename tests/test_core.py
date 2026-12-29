@@ -12,6 +12,7 @@ from omop_agent.privacy import detect_pii, llm_view, profile_prompt_text
 from omop_agent.config import PrivacyConfig
 from omop_agent.models import ColumnProfile, SourceProfile, TableProfile, ValueFreq
 from omop_agent.workspace import Workspace
+from conftest import counted
 
 
 class Answer(BaseModel):
@@ -116,8 +117,8 @@ def test_new_spec_fields_default_to_the_new_behaviour():
     tm = TableMapping.model_validate({"target_table": "death", "source": {"table": "d", "alias": "d"}, "fields": []})
     assert tm.dedup_order is None
     assert "dedup_order" in TableMapping.model_json_schema()["properties"]
-    term = SourceTerm(source_vocabulary_id="V", source_code="c", source_name="c", frequency=1)
-    decision = MappingDecision(source_vocabulary_id="V", source_code="c", source_name="c", frequency=1)
+    term = SourceTerm(source_vocabulary_id="V", source_code="c", source_name="c", frequency=1, people=1)
+    decision = MappingDecision(source_vocabulary_id="V", source_code="c", source_name="c", frequency=1, people=1)
     assert term.accepted_domains == [] and decision.accepted_domains == []
 
 
@@ -191,13 +192,13 @@ def test_privacy_view():
     assert detect_pii("people", "first_name", [], cfg)
     assert detect_pii("people", "contact", ["0712345678"] * 6, cfg)
     assert detect_pii("people", "sex", ["1", "2"], cfg) is None
-    profile = SourceProfile(
+    profile = counted(SourceProfile(
         source_type="csv", generated_at="2026-01-01T00:00:00Z", min_cell_count=5,
         tables=[TableProfile(name="t", n_rows=100, columns=[
             _col("drug", [("Paracetamol", 50), ("Rare drug", 2)]),
             _col("phone", [("0712", 9)], is_pii=True, pii_reason="phone", min_value="0712"),
         ])],
-    )
+    ))
     view = llm_view(profile, cfg)
     drug, phone = view.tables[0].columns
     assert [v.value for v in drug.top_values] == ["Paracetamol"] and drug.n_suppressed_values == 1
@@ -218,10 +219,10 @@ def test_privacy_dates_are_not_phones_and_code_ranges_hide_rare_values():
         min_value="1", max_value="9",
         top_values=[ValueFreq(value="1", count=50), ValueFreq(value="2", count=48), ValueFreq(value="9", count=2)],
     )
-    profile = SourceProfile(
+    profile = counted(SourceProfile(
         source_type="csv", generated_at="2026-01-01T00:00:00Z", min_cell_count=5,
         tables=[TableProfile(name="people", n_rows=100, columns=[sex])],
-    )
+    ))
     view = llm_view(profile, cfg).tables[0].columns[0]
     assert view.min_value is None and view.max_value is None
     assert [v.value for v in view.top_values] == ["1", "2"]

@@ -6,6 +6,7 @@ edited by a human, re-run, and traced afterwards::
     work/
       state.json            stage status (lets `omop-agent run` resume)
       audit.jsonl           every LLM call, human approval, SQL error and repair
+      people.yaml           stage 1  - how each table leads to a person (human-editable)
       profile.json/.md      stage 1  - source scan (aggregates only)
       annotations.json      stage 1b - LLM interpretation of the scan
       etl_spec.yaml/.md     stage 2  - ETL design (human-editable)
@@ -36,7 +37,7 @@ from .fsutil import atomic_write_text
 
 T = TypeVar("T", bound=BaseModel)
 
-STAGES = ["profile", "annotate", "design", "vocab_map", "build", "quality", "report"]
+STAGES = ["staging", "profile", "annotate", "design", "vocab_map", "build", "quality", "report"]
 
 
 def utcnow() -> datetime:
@@ -86,7 +87,9 @@ def _audit_record(line: bytes) -> dict[str, Any] | None:
 class Workspace:
     def __init__(self, root: Path):
         self.root = Path(root)
-        self.root.mkdir(parents=True, exist_ok=True)
+        self.root.parent.mkdir(parents=True, exist_ok=True)
+        # a new project's files are its account's own; the mode of a folder that exists is left alone
+        self.root.mkdir(mode=0o700, exist_ok=True)
         (self.root / "mappings").mkdir(exist_ok=True)
         (self.root / "sql").mkdir(exist_ok=True)
         self._lock = threading.Lock()

@@ -107,6 +107,11 @@ label.inline { display: inline-flex; align-items: center; gap: 6px; margin: 0; c
 .stack > * + * { margin-top: 10px; }
 form.inline { display: inline; }
 
+fieldset { border: 1px solid var(--border); border-radius: 8px; padding: 4px 14px 14px; margin: 12px 0; min-width: 0; }
+legend { padding: 0 6px; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 4px 16px; }
+.fields select { width: 100%; }
+
 /* ---- login ---- */
 .login { max-width: 380px; margin: 8vh auto; }
 .login input { width: 100%; }

@@ -35,13 +35,13 @@ def decisions() -> list[MappingDecision]:
     return [
         MappingDecision(
             source_vocabulary_id="SRC_DRUG", source_code="Paracetamol 500mg", source_name="Paracetamol 500mg",
-            frequency=900, target_domain="Drug", target_concept_id=11, target_concept_name="acetaminophen 500 MG",
+            frequency=900, people=900, target_domain="Drug", target_concept_id=11, target_concept_name="acetaminophen 500 MG",
             equivalence="EQUAL", confidence=0.85, status="UNCHECKED", method="llm",
             candidates=[_candidate(11, "acetaminophen 500 MG"), _candidate(12, "acetaminophen 500 MG Oral Tablet")],
         ),
         MappingDecision(
             source_vocabulary_id="SRC_DRUG", source_code="TLD (TDF/3TC/DTG)", source_name="TLD (TDF/3TC/DTG)",
-            frequency=287, target_domain="Drug", status="UNCHECKED", method="llm",
+            frequency=287, people=287, target_domain="Drug", status="UNCHECKED", method="llm",
         ),
     ]
 

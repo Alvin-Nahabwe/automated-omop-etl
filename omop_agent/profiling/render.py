@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ..models import ColumnProfile, SourceProfile, ValueFreq
-from ..privacy import small_count, suppress_small_cells
+from ..privacy import small_count, suppress_small_cells, withheld_text
 
 TOP_VALUES_SHOWN = 8
 _MAX_VALUE_CHARS = 40
@@ -47,10 +47,12 @@ def _top(c: ColumnProfile, min_cell_count: int) -> str:
     parts = [f"{_value(v.value)}×{v.count}" for v in shown]
     if len(kept) > len(shown):
         parts.append(f"+{len(kept) - len(shown)} more listed")
-    hidden = c.n_suppressed_values + dropped
-    if hidden:
-        parts.append(f"{hidden} not shown")
-    return ", ".join(parts)
+    text = ", ".join(parts)
+    why = withheld_text(c, min_cell_count, len(c.top_values)) or (
+        f"{c.n_suppressed_values} others" if c.n_suppressed_values else "")
+    if dropped:
+        why = "; ".join(filter(None, [f"{dropped} held by fewer than {min_cell_count} people", why]))
+    return "; ".join(filter(None, [text, f"not listed: {why}" if why else ""]))
 
 
 def _freqs(values: list[ValueFreq], k: int) -> str:
@@ -92,9 +94,9 @@ def render_profile_md(profile: SourceProfile) -> str:
         f"Scan of {len(profile.tables)} {profile.source_type} source tables, generated "
         f"{profile.generated_at:%Y-%m-%d %H:%M} UTC. Every figure is an aggregate over the staged copy.",
         "",
-        f"> **Small-cell rule:** values seen fewer than {k} times are never listed; the *not shown* "
-        f"count says how many distinct values were left out (rare values, or beyond the top list). "
-        f"Text min/max are shown only when both values occur at least {k} times. "
+        f"> **Small-cell rule:** values that fewer than {k} people have are never listed; *not listed* "
+        f"says how many different values were left out, and why. "
+        f"Text min/max are shown only when at least {k} people have each of the two values. "
         f"Columns flagged **PII** ({n_pii} here) are direct identifiers: they show counts only, "
         "never values, ranges, means or shapes. A shape writes a value with 9 for each digit and a / A for "
         f"each letter; shapes and offsets follow the same rule, and counts below {k} are shown as <{k}.",

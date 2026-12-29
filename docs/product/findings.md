@@ -48,7 +48,7 @@ This repository is public. Entries on access and approvals describe the weakness
 - **Counterargument:** filters are often right, and the report prints the filter's text. It gives no count, so a reader cannot tell a good filter from a typo.
 - **Accept when:** the typo fails and says "4,183 of 4,183 rows excluded by the filter".
 
-**PRIV-1. The small-cell rule counts rows, not people.** *Reproduced, run twice.* P0 before any model outside the institution or any outside viewer; P1 on a closed site, because a person reviews the text first.
+**PRIV-1. The small-cell rule counts rows, not people.** *Reproduced, run twice. Fixed in S1, 2026-12-29.* P0 before any model outside the institution or any outside viewer; P1 on a closed site, because a person reviews the text first.
 - **Who:** patients in any table with several rows per person.
 - **Now:** a value may be shown once it occurs in five rows. One patient with enough visits passes alone. Names, ID numbers, exact birth dates and a rare diagnosis of single synthetic patients reached the text prepared for the model, because the column names gave no hint.
 - **Cause:** `_top_values` in `omop_agent/profiling/profiler.py` uses `count(*)`; the code mapper applies the same rule. The person key is identified later than the profile.
@@ -162,11 +162,11 @@ This repository is public. Entries on access and approvals describe the weakness
 
 **MAP-8. `--remap` discards reviewers' decisions.** *Reproduced; known, `KI-010`.* Two reviewed codes and their notes were gone afterwards, with no warning or backup. *Accept when* a person's decision survives unless they discard it.
 
-**PRIV-2. Viewers can read the text prepared for the model.** *Reproduced.* The Privacy page needs only the viewer role. With PRIV-1, that includes identifiers. This was a recorded decision that rested on the small-cell rule. *Accept when* no response to a viewer contains the privacy text, or a source value held by fewer than five people.
+**PRIV-2. Viewers can read the text prepared for the model.** *Reproduced. Fixed in S1.* The Privacy page needs only the viewer role. With PRIV-1, that includes identifiers. This was a recorded decision that rested on the small-cell rule. *Accept when* no response to a viewer contains the privacy text, or a source value held by fewer than five people.
 
-**PRIV-3. A privacy approval survives a change of model server.** *Reproduced; known, `KI-014`.* *Accept when* a changed address asks again.
+**PRIV-3. A privacy approval survives a change of model server.** *Reproduced. Fixed in S1.* *Accept when* a changed address asks again.
 
-**PRIV-4. Mapping memory crosses projects without consent.** *Reproduced; partly known, `KI-009`.* `init` turns on a memory shared by all projects on the server. A wrong decision for "RBS" in one project was loaded in another as haemoglobin for 916 glucose results, and the quality check passed. The other project's name was shown too. *Should be:* sharing is the owner's choice, and a remembered concept is a candidate until confirmed. *Counterargument:* it is marked for review and saves real work. *Accept when* a new project shares nothing by default, and the same test loads no wrong row.
+**PRIV-4. Mapping memory crosses projects without consent.** *Reproduced; partly known, `KI-009`. New projects share nothing since S1.* `init` turns on a memory shared by all projects on the server. A wrong decision for "RBS" in one project was loaded in another as haemoglobin for 916 glucose results, and the quality check passed. The other project's name was shown too. *Should be:* sharing is the owner's choice, and a remembered concept is a candidate until confirmed. *Counterargument:* it is marked for review and saves real work. *Accept when* a new project shares nothing by default, and the same test loads no wrong row.
 
 **ACC-1. Every account sees and acts on every project.** *Reproduced.* P0 before anyone outside the institution gets an account. There are three server-wide roles and no project owner or member. *Should be:* A4. *Until then:* one installation per group. *Counterargument:* the documents describe an internal tool for one team, and for that it is enough. *Accept when* roadmap S7's route test passes.
 
@@ -190,12 +190,12 @@ This repository is public. Entries on access and approvals describe the weakness
 | MAP-12 | 2 | Text in the data can address the model. It reached a prompt; whether a real model obeys is a *hypothesis*. In one try, Qwen3-4B noticed the planted instruction and refused it, but left the code unmatched | A concept chosen by the data | Say in the prompt that values are data. APP-2 removes most of the harm | Such a term never loads without a person |
 | PRIV-5 | 2 | No way to delete a project. Its schemas and memory entries stay. *Reproduced* | Retention promises cannot be kept | A guarded delete that lists what it removes. Manual steps exist | A search finds nothing afterwards |
 | PRIV-6 | 2 | The CDM keeps source patient IDs and full birth dates, as OMOP allows. *Reproduced* | A shared backup identifies people | A sharing export without them, if sharing is ever approved | The export holds neither |
-| PRIV-7 | 2 | The repair agent's counting tool can narrow down small groups. *Reproduced; documented in `docs/limitations.md`* | A model could learn about one person | Apply PRIV-1's rule here; A2 lowers the need | The known patterns are refused |
-| PRIV-8 | 2 | Prompts are readable by other accounts on the server. *Reproduced; `KI-003`* | Patient data seen by other server users | Restrict new files. A dedicated server may have one account | New files are private |
+| PRIV-7 | 2 | The repair agent's counting tool can narrow down small groups. *Reproduced. The known patterns are refused since S1; `KI-149` holds the rest* | A model could learn about one person | Apply PRIV-1's rule here; A2 lowers the need | The known patterns are refused |
+| PRIV-8 | 2 | Prompts are readable by other accounts on the server. *Reproduced. Fixed in S1 for new projects* | Patient data seen by other server users | Restrict new files. A dedicated server may have one account | New files are private |
 | ACC-2 | 2 | Page views are not recorded, weak passwords are accepted, and people cannot change their own. *Reproduced* | Little to show after an incident | Log views by account and project; refuse common passwords | S7's criteria |
 | AUD-1 | 2 | The approval record cannot prove who approved to someone who doubts the server's administrators. *Reproduced; partly accepted by the owner on 2026-12-14, see [usage.md](../usage.md#the-mapping-memory).* P1 if approvals must serve as evidence | Auditors | Link approvals and log entries so that changes show. File access already gives full control | A changed record is flagged |
 | UX-4 | 2 | The report leaves the app and runs to 13,721 px; the activity page shows raw JSON; design and report miss contrast in 4 places each. *Reproduced* | Readers lose their place | S2 and S3 move the result into the app; contrast in S8 | axe finds nothing |
-| UX-5 | 2 | A damaged approvals or status file in one project breaks the projects page for everyone. A damaged configuration file does not. *Reproduced; related to `KI-120`* | All users | Show that project as unreadable | Other projects still open |
+| UX-5 | 2 | A damaged approvals or status file in one project breaks the projects page for everyone. A damaged configuration file does not. *Reproduced. Fixed in S1* | All users | Show that project as unreadable | Other projects still open |
 | OPS-1 | 2 | Accounts are created and changed only on the server. *Read* | Administrators | A page in S7 | No shell for routine changes |
 | OPS-2 | 2 | No restore instructions, releases or lock file; `/healthz` is constant. Two builds of one commit can differ. *Reproduced in part* | Administrators | Tag releases, lock versions, document a tested restore. Unpinned versions do bring security fixes | A restore on a clean server is shown |
 | OPS-3 | 2 | A build step has no time limit. *Reproduced* | One bad rule can occupy the shared database | A generous limit per step. Stop exists | The limit ends a runaway step |
@@ -219,8 +219,8 @@ Evidence: **D** demo or fixture run, **B** browser, **C** code read, **T** exist
 | Read CSV files | Load an extract as it is | Encodings, bad rows, null words, one table per file | D T | Implemented and verified | Keep; add upload |
 | Read a source database | Connect once | Any SQLAlchemy URL in YAML | C T | Implemented, not verified by us | Keep; test in S5 |
 | Profile | See what is in the data | Thorough `profile.md`; no page | D B | Partially implemented | S5 |
-| Withhold identifiers | Know nothing personal leaves | By column name and pattern; counts rows | D | Implemented but unsuitable | S1 |
-| Privacy review | See and approve the exact text | Works, bound to the text shown | D B | Partially implemented | Keep; `PRIV-2`, `PRIV-3`, `KI-137` in S1 |
+| Withhold identifiers | Know nothing personal leaves | By column name and pattern; counts rows | D | Replaced in S1 | |
+| Privacy review | See and approve the exact text | Works, bound to the text shown | D B | Partially implemented | Keep. `PRIV-2`, `PRIV-3` fixed in S1 |
 | Data dictionary | Use what the site already knows | None | D C | Missing | S4, S5 |
 | Column meaning by model | A head start | Works; rules as fallback | D | Implemented and verified (replayed answers) | Keep |
 | Design draft by model | A first ETL design | Validated before review; no live model run here | D T | Implemented, not verified live | Keep; V3 |
@@ -239,7 +239,7 @@ Evidence: **D** demo or fixture run, **B** browser, **C** code read, **T** exist
 | DQD and Achilles in R | Standard results | Optional R image, built and run on the demo in both CI and the second pass; not on real data | D CI | Implemented and verified on the demo | Keep; tie to a release in S3 |
 | Automatic repair | Get unstuck | Works on the demo's planted faults | D B | Implemented but unsuitable | S3 |
 | Report | Understand the result | Accurate and complete; very long | B D | Implemented and verified | Results page |
-| Shareable report | Share without small cells | Hides small counts; inherits PRIV-1 | B D | Partially implemented | S1 |
+| Shareable report | Share without small cells | Hides small counts; inherited PRIV-1 until S1 | B D | Replaced in S1 | |
 | Accounts and roles | Control access | Three roles, checked on every route | B D | Implemented and verified; not enough | S7 |
 | Members per project | Share one project | None | B D | Missing | S7 |
 | Public projects | Show work to the community | None | C | Unnecessary now, and unsafe for patient data | Share designs and mappings as files |

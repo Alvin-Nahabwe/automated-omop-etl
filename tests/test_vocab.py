@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from conftest import complete_profile
+from conftest import complete_profile, row_terms
 from omop_agent.db import execute, fetch_all
 from omop_agent.llm import LLMClient, NullLLM, ReplayLLM
 from omop_agent.llm.replay import save_recording
@@ -33,7 +33,6 @@ from omop_agent.vocab.evaluate import evaluate_vocabulary, render_vocab_evaluati
 from omop_agent.vocab.mapper import build_prompt
 from omop_agent.vocab.mapper import (
     MAPPER_SYSTEM,
-    collect_terms,
     map_terms,
     mapping_summary,
     normalize,
@@ -45,6 +44,7 @@ from omop_agent.vocab.mapper import (
 )
 from omop_agent.vocab.review import REVIEW_COLUMNS, export_review, import_review
 from omop_agent.workspace import Workspace
+from conftest import counted, row_links
 
 SPEC_PATH = Path(__file__).parent / "fixtures" / "demo_etl_spec.yaml"
 RARE = ["Quinine inj 600mg", "Ceftriaxone 1g inj", "HIV/AIDS related death"]
@@ -113,18 +113,14 @@ def test_normalize():
     assert normalize("Hemoglobin A1c/Hemoglobin.total") == "hemoglobin a1c hemoglobin total"
 
 
-def test_a_model_failure_is_named_for_the_two_failures_and_found_anywhere_in_a_rationale():
+def test_a_model_failure_is_named_for_the_two_failures():
     from omop_agent.llm import LLMCredentialsRefused, LLMError, LLMUnavailable
-    from omop_agent.vocab.mapper import model_failed_review, model_failure
+    from omop_agent.vocab.mapper import model_failure
 
     assert model_failure(LLMUnavailable("down")) == "LLM unavailable: down"
     assert model_failure(LLMError("bad")) == "LLM answer unusable: bad"
     with pytest.raises(TypeError, match="LLMCredentialsRefused"):
         model_failure(LLMCredentialsRefused("refused"))
-    why = f"No LLM review ({model_failure(LLMError('x'))}). Best lexical match"
-    assert model_failed_review(why) and model_failed_review("A note first. " + why)
-    assert model_failed_review(f"Checked; it said {model_failure(LLMUnavailable('y'))}")  # without its opening
-    assert not model_failed_review("Strength matches.") and not model_failed_review(None)
 
 
 def test_text_score_prefers_the_clinical_drug_over_the_ingredient():
@@ -147,7 +143,7 @@ def test_mapping_summary():
             source_vocabulary_id="SRC_X",
             source_code=code,
             source_name=code,
-            frequency=freq,
+            frequency=freq, people=freq,
             status=status,
             target_concept_id=target,
         )
@@ -191,7 +187,7 @@ def test_mapping_summary():
 @pytest.mark.postgres
 def test_evaluate_vocabulary(staged):
     conn, schemas, cfg = staged
-    ev = evaluate_vocabulary(conn, schemas, load_spec(), cfg)
+    ev = evaluate_vocabulary(conn, schemas, load_spec(), cfg, row_links(conn, schemas))
 
     required = {r.vocabulary_id: r for r in ev.required}
     for vocab in ["ICD10", "RxNorm", "LOINC", "UCUM", "Gender", "Visit", "Type Concept"]:
@@ -235,7 +231,7 @@ def test_evaluate_vocabulary_reports_missing_vocabulary_and_bad_expression(stage
     drug = next(f for f in spec.mapping_for("drug_exposure").fields if f.target_field == "drug_concept_id")
     drug.target_domain = "Procedure"
 
-    ev = evaluate_vocabulary(conn, schemas, spec, cfg)
+    ev = evaluate_vocabulary(conn, schemas, spec, cfg, row_links(conn, schemas))
     required = {r.vocabulary_id: r for r in ev.required}
     assert not required["ICD10CM"].present
     assert required["SNOMED"].present
@@ -256,7 +252,7 @@ def test_evaluate_vocabulary_reports_missing_vocabulary_and_bad_expression(stage
 @pytest.mark.postgres
 def test_collect_terms(staged):
     conn, schemas, cfg = staged
-    terms = collect_terms(conn, schemas, load_spec())
+    terms = row_terms(conn, schemas, load_spec())
     assert terms == sorted(terms, key=lambda t: (t.source_vocabulary_id, -t.frequency, t.source_code))
 
     with (Path(cfg.source.path) / "prescriptions.csv").open() as fh:
@@ -289,7 +285,7 @@ def test_collect_terms_skips_identifier_reads_found_by_the_database(staged, tmp_
                      expression="(SELECT MIN(z.f) FROM {src}.individuals AS z(a, b, c, d, e, f) WHERE z.a = i.individual_id)",
                      vocabulary="SRC_NAME", target_domain="Race"))
     ws = Workspace(tmp_path / "work")
-    terms = collect_terms(conn, schemas, spec, None, cfg.privacy, ws)
+    terms = row_terms(conn, schemas, spec, None, cfg.privacy, ws)
     assert "SRC_NAME" not in {t.source_vocabulary_id for t in terms}
     with (Path(cfg.source.path) / "individuals.csv").open() as fh:
         names = {r["first_name"] for r in csv.DictReader(fh)}
@@ -314,7 +310,7 @@ def test_mapper_skips_fields_the_identifier_check_cannot_judge(staged):
     from omop_agent.profiling.profiler import profile_staging
 
     conn, schemas, cfg = staged
-    profile = profile_staging(conn, schemas, cfg)
+    profile = profile_staging(conn, schemas, cfg, links=row_links(conn, schemas))
     execute(conn, f"CREATE TABLE {schemas.src}.extra AS SELECT individual_id, phone FROM {schemas.src}.individuals")
     conn.commit()
     try:
@@ -328,7 +324,7 @@ def test_mapper_skips_fields_the_identifier_check_cannot_judge(staged):
             "person.race_source_concept_id could not be checked for direct identifiers (it reads staging table "
             "extra, which the source profile does not describe, so which of its columns are identifiers is not "
             "known (profile the source again: `omop-agent profile`))"], skipped
-        assert "SRC_EXTRA" not in {t.source_vocabulary_id for t in collect_terms(conn, schemas, spec, profile,
+        assert "SRC_EXTRA" not in {t.source_vocabulary_id for t in row_terms(conn, schemas, spec, profile,
                                                                                  cfg.privacy)}
     finally:
         execute(conn, f"DROP TABLE {schemas.src}.extra")
@@ -348,7 +344,7 @@ def test_collect_terms_skips_fields_that_read_identifiers(staged, tmp_path):
                      vocabulary="SRC_SURNAME", target_domain="Ethnicity"),
     ]
     ws = Workspace(tmp_path / "work")
-    terms = collect_terms(conn, schemas, spec, None, cfg.privacy, ws)
+    terms = row_terms(conn, schemas, spec, None, cfg.privacy, ws)
     vocabs = {t.source_vocabulary_id for t in terms}
     assert vocabs == {"SRC_DRUG", "SRC_LAB", "SRC_RESULT", "SRC_UNIT", "SRC_VA_CAUSE"}
     with (Path(cfg.source.path) / "individuals.csv").open() as fh:
@@ -361,14 +357,14 @@ def test_collect_terms_skips_fields_that_read_identifiers(staged, tmp_path):
     assert pii_concept_fields(spec, None, cfg.privacy) == skipped
     assert next(e for e in ws.read_audit() if e["event"] == "vocab_pii_fields_skipped")["fields"] == skipped
     # the old positional call applies the default PII name patterns too
-    assert {t.source_vocabulary_id for t in collect_terms(conn, schemas, spec)} == vocabs
+    assert {t.source_vocabulary_id for t in row_terms(conn, schemas, spec)} == vocabs
 
     # columns listed in privacy.pii_columns, or flagged in the profile, are skipped as well; a
     # WHERE on an identifier only filters rows, its values do not become terms
     drug = spec.mapping_for("drug_exposure")
     drug.where = "p.individual_id IS NOT NULL"
     privacy = PrivacyConfig(pii_columns=["prescriptions.individual_id", "lab_results.unit"])
-    profile = SourceProfile(
+    profile = counted(SourceProfile(
         source_type="csv",
         generated_at=datetime.now(timezone.utc),
         min_cell_count=5,
@@ -382,9 +378,9 @@ def test_collect_terms_skips_fields_that_read_identifiers(staged, tmp_path):
                 ],
             )
         ],
-    )
+    ))
     profile = complete_profile(profile, conn, schemas, cfg)
-    vocabs = {t.source_vocabulary_id for t in collect_terms(conn, schemas, spec, profile, privacy)}
+    vocabs = {t.source_vocabulary_id for t in row_terms(conn, schemas, spec, profile, privacy)}
     assert vocabs == {"SRC_DRUG", "SRC_LAB", "SRC_RESULT"}
     assert pii_concept_fields(spec, profile, privacy)[2:] == [
         "measurement.unit_concept_id reads lab_results.unit",
@@ -483,7 +479,7 @@ def test_map_terms_with_replay(staged, tmp_path):
     ws = Workspace(tmp_path / "work")
     replay = tmp_path / "replay"
     demo_recordings(replay)
-    terms = collect_terms(conn, schemas, load_spec())
+    terms = row_terms(conn, schemas, load_spec())
     decisions = map_terms(conn, schemas, terms, ReplayLLM(replay, ws), cfg, ws)
     assert [(d.source_vocabulary_id, d.source_code) for d in decisions] == [
         (t.source_vocabulary_id, t.source_code) for t in terms
@@ -572,7 +568,7 @@ def test_map_terms_validates_choices_and_batches(staged):
             source_vocabulary_id="SRC_X",
             source_code=code,
             source_name=code,
-            frequency=freq,
+            frequency=freq, people=freq,
             target_domain="Measurement",
         )
         for code, freq in [("SBP", 90), ("MRDT", 80), ("RBS", 70), ("WT", 60), ("DBP", 50), ("rare test", 2)]
@@ -605,7 +601,7 @@ def test_map_terms_without_llm_falls_back_to_lexical(staged, tmp_path, which):
     llm = NullLLM() if which == "null" else ReplayLLM(tmp_path / "empty")
     by = {
         (d.source_vocabulary_id, d.source_code): d
-        for d in map_terms(conn, schemas, collect_terms(conn, schemas, load_spec()), llm, cfg)
+        for d in map_terms(conn, schemas, row_terms(conn, schemas, load_spec()), llm, cfg)
     }
 
     gdl = by["SRC_UNIT", "g/dL"]
@@ -629,7 +625,7 @@ def test_send_values_to_llm_false_never_calls_the_llm(staged, tmp_path):
     spy = CapturingLLM()
     replay = tmp_path / "replay"
     demo_recordings(replay)  # a recording exists for every batch, and must not be used
-    terms = collect_terms(conn, schemas, load_spec())
+    terms = row_terms(conn, schemas, load_spec())
     for llm in (spy, ReplayLLM(replay, ws)):
         by = {(d.source_vocabulary_id, d.source_code): d for d in map_terms(conn, schemas, terms, llm, cfg, ws)}
         para = by["SRC_DRUG", "Paracetamol 500mg"]
@@ -651,7 +647,7 @@ def test_send_values_to_llm_false_never_calls_the_llm(staged, tmp_path):
 def test_unmatched_choice_is_never_mapped(staged, tmp_path):
     conn, schemas, cfg = staged
     terms = [
-        SourceTerm(source_vocabulary_id="SRC_X", source_code=code, source_name=code, frequency=freq,
+        SourceTerm(source_vocabulary_id="SRC_X", source_code=code, source_name=code, frequency=freq, people=freq,
                    target_domain="Measurement")
         for code, freq in [("SBP", 90), ("MRDT", 80)]
     ]
@@ -688,7 +684,7 @@ def _decision(svid: str, code: str, target: int, status: str, **kw) -> MappingDe
         source_vocabulary_id=svid,
         source_code=code,
         source_name=code,
-        frequency=10,
+        frequency=10, people=10,
         target_concept_id=target,
         status=status,
         **kw,
@@ -754,7 +750,7 @@ def test_review_round_trip(staged, tmp_path):
     ws = Workspace(tmp_path / "work")
     replay = tmp_path / "replay"
     demo_recordings(replay)
-    decisions = map_terms(conn, schemas, collect_terms(conn, schemas, load_spec()), ReplayLLM(replay), cfg)
+    decisions = map_terms(conn, schemas, row_terms(conn, schemas, load_spec()), ReplayLLM(replay), cfg)
 
     paths = export_review(ws, decisions)
     names = sorted(p.name for p in paths)
@@ -897,8 +893,8 @@ def test_fields_reading_the_same_column_do_not_double_count(staged):
         FieldMapping(target_field="drug_source_concept_id", kind="concept_map", expression="p.drug",
                      vocabulary="SRC_DRUG", target_domain="Drug", concept_role="source"),
     ]
-    single = {t.source_code: t.frequency for t in collect_terms(conn, schemas, load_spec()) if t.source_vocabulary_id == "SRC_DRUG"}
-    double = {t.source_code: t.frequency for t in collect_terms(conn, schemas, spec) if t.source_vocabulary_id == "SRC_DRUG"}
+    single = {t.source_code: t.frequency for t in row_terms(conn, schemas, load_spec()) if t.source_vocabulary_id == "SRC_DRUG"}
+    double = {t.source_code: t.frequency for t in row_terms(conn, schemas, spec) if t.source_vocabulary_id == "SRC_DRUG"}
     assert double == single
     assert all(n < cfg.privacy.min_cell_count for code, n in double.items() if code in RARE[:2])
 
@@ -907,14 +903,14 @@ def test_fields_reading_the_same_column_do_not_double_count(staged):
 def test_lab_terms_carry_their_units(staged):
     """The mapper needs units to choose e.g. Glucose [Moles/volume] (mmol/L) over [Mass/volume]."""
     conn, schemas, cfg = staged
-    terms = {t.source_code: t for t in collect_terms(conn, schemas, load_spec(), privacy=cfg.privacy) if t.source_vocabulary_id == "SRC_LAB"}
+    terms = {t.source_code: t for t in row_terms(conn, schemas, load_spec(), privacy=cfg.privacy) if t.source_vocabulary_id == "SRC_LAB"}
     assert [u.value for u in terms["HB"].units] == ["g/dL"]
     assert [u.value for u in terms["RBS"].units] == ["mmol/L"]
     assert terms["MRDT"].units == []  # qualitative test: no unit recorded
     assert all(u.count >= cfg.privacy.min_cell_count for t in terms.values() for u in t.units)
     prompt = build_prompt("SRC_LAB", [terms["RBS"]], {"RBS": []}, 10)
     assert 'units recorded with it: "mmol/L" ×' in prompt
-    drugs = [t for t in collect_terms(conn, schemas, load_spec()) if t.source_vocabulary_id == "SRC_DRUG"]
+    drugs = [t for t in row_terms(conn, schemas, load_spec()) if t.source_vocabulary_id == "SRC_DRUG"]
     assert all(t.units == [] for t in drugs)  # only measurement/observation concepts get units
 
 
@@ -930,12 +926,14 @@ def test_units_that_read_identifiers_are_not_sent(staged):
             fm.kind = "expression"
             fm.expression = "(SELECT MIN(z.d) FROM {src}.individuals AS z(a, b, c, d) WHERE z.a = r.individual_id)"
     privacy = cfg.privacy.model_copy(update={"pii_columns": ["individuals.village"], "min_cell_count": 1})
-    labs = [t for t in collect_terms(conn, schemas, spec, privacy=privacy) if t.source_vocabulary_id == "SRC_LAB"]
+    labs = [t for t in row_terms(conn, schemas, spec, privacy=privacy) if t.source_vocabulary_id == "SRC_LAB"]
     assert labs and all(t.units == [] for t in labs)
-    # the same field without the identifier listed does give units (the test can fail)
-    labs = [t for t in collect_terms(conn, schemas, spec, privacy=privacy.model_copy(update={"pii_columns": []}))
-            if t.source_vocabulary_id == "SRC_LAB"]
-    assert any(t.units for t in labs)
+    # it is the read of the identifier that the database reports, not the query inside the expression,
+    # whose people cannot be counted either
+    tm = spec.mapping_for("measurement")
+    expression = next(f.expression for f in tm.fields if f.target_field == "unit_source_value")
+    assert "individuals.village" in mapper._db_reads_pii(conn, schemas, tm, expression, None, privacy)
+    assert mapper._db_reads_pii(conn, schemas, tm, expression, None, privacy.model_copy(update={"pii_columns": []})) is None
 
 @pytest.mark.postgres
 def test_low_confidence_choice_with_search_phrases_is_retried(staged, tmp_path):
@@ -957,7 +955,7 @@ def test_low_confidence_choice_with_search_phrases_is_retried(staged, tmp_path):
         choice("HB", 2000004001, "EQUAL", 0.93),
         choice("WT", 0, "UNMATCHED", 0.0),
     ]}})
-    terms = [t for t in collect_terms(conn, schemas, load_spec(), privacy=cfg.privacy)
+    terms = [t for t in row_terms(conn, schemas, load_spec(), privacy=cfg.privacy)
              if t.source_vocabulary_id == "SRC_LAB" and t.source_code in {"HB", "WT", "SBP"}]
     by = {d.source_code: d for d in map_terms(conn, schemas, terms, ReplayLLM(rec), cfg)}
     assert by["HB"].target_concept_id == 2000004001      # the better concept found by the second search

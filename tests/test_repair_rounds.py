@@ -276,7 +276,7 @@ def _repair(state, ws, model, **kwargs):
     from test_quality import _failed_visit_step
 
     return repair_spec(state.spec, iteration=1, dq=None, etl_result=_failed_visit_step(), llm=model, conn=state.conn,
-                       schemas=state.schemas, cfg=state.cfg, ws=ws, profile=None, link_columns={}, **kwargs)
+                       schemas=state.schemas, cfg=state.cfg, ws=ws, profile=None, link_columns={}, links=state.links, **kwargs)
 
 
 def _edit(table: str, field: str, expression: str) -> tuple[str, dict]:

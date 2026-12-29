@@ -7,11 +7,14 @@ Before any mapping is done this step answers two questions:
 * for every ``vocab_code`` field, how many source codes are found in the vocabulary and map
   to a standard concept, counted both as distinct codes and as source records?
 
-Only aggregate counts are computed. Unmatched codes seen fewer than
-``privacy.min_cell_count`` times are left out of the result.
+Only aggregate counts are computed. Unmatched codes that fewer than
+``privacy.min_cell_count`` people have are left out of the result.
 """
 
 from __future__ import annotations
+
+import re
+from typing import Sequence
 
 import psycopg
 from pydantic import BaseModel, Field
@@ -21,7 +24,11 @@ from ..db import Schemas, fetch_all, qi, ql, short_error
 from ..etl.compiler import CompileError, where_sql
 from ..etl.routing import accepted_domains_for
 from ..etl.session import apply_session
-from ..models import ETLSpec, FieldMapping, TableMapping, ValueFreq
+from ..lookalike import looks_like
+from ..models import ETLSpec, FieldMapping, TableMapping, ValueFreq, staged_table
+from ..people import PERSON, PeopleLinks, basis, people_sql
+from ..privacy import suppress_small_cells
+from ..sqlguard import strip_literals
 from .loader import vocabulary_inventory, vocabulary_version
 
 COVERAGE_THRESHOLD = 0.95
@@ -69,7 +76,7 @@ class CodeCoverage(BaseModel):
     )
     unmatched: list[ValueFreq] = Field(
         default_factory=list,
-        description="Codes not mapped, most frequent first; codes seen fewer than min_cell_count times are left out.",
+        description="Codes not mapped, most frequent first; codes that fewer than min_cell_count people have are left out.",
     )
     concept_role: str = "standard"
     error: str | None = None
@@ -106,17 +113,19 @@ def source_ref(table: str) -> str:
     return "{src}." + qi(table)
 
 
-def source_from_sql(tm: TableMapping, etl: EtlConfig | None = None) -> str:
+def source_from_sql(tm: TableMapping, etl: EtlConfig | None = None, read_as: dict[str, str] | None = None) -> str:
     """``FROM <source> <alias> [JOIN ...] [WHERE ...]`` of a table mapping, placeholders unrendered.
 
     Mirrors the FROM clause the ETL compiler generates, so counts here match what the ETL reads:
     the WHERE's casts are the build's tolerant, uncounted conversions (``etl`` gives the
-    partial-date rule), so a value that cannot be read does not fail the query.
+    partial-date rule), so a value that cannot be read does not fail the query. ``read_as`` gives other
+    SQL to read an alias from.
     """
-    lines = [f"FROM {source_ref(tm.source.table)} {qi(tm.source.alias)}"]
+    read_as = read_as or {}
+    lines = [f"FROM {read_as.get(tm.source.alias) or source_ref(tm.source.table)} {qi(tm.source.alias)}"]
     for j in tm.joins:
         jt = "INNER" if j.join_type == "inner" else "LEFT"
-        lines.append(f"{jt} JOIN {source_ref(j.table)} {qi(j.alias)} ON {j.on.strip()}")
+        lines.append(f"{jt} JOIN {read_as.get(j.alias) or source_ref(j.table)} {qi(j.alias)} ON {j.on.strip()}")
     try:
         where = where_sql(tm, etl, counted=False)
     except CompileError:  # a template the build refuses: the validator reports it
@@ -126,9 +135,70 @@ def source_from_sql(tm: TableMapping, etl: EtlConfig | None = None) -> str:
     return "\n".join(lines)
 
 
-def code_counts_sql(tm: TableMapping, expression: str, etl: EtlConfig | None = None) -> str:
-    """``code, n``: frequency of each value of ``expression`` (as text) over the mapping's rows."""
-    return f"SELECT {paren(expression)}::text AS code, COUNT(*) AS n\n{source_from_sql(tm, etl)}\nGROUP BY 1"
+_ALIASED = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*[A-Za-z_\"*]")
+_BARE = re.compile(r"(?<![\w.\"])([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*[.(])")
+_CAST = re.compile(r"::\s*[A-Za-z_][A-Za-z0-9_ ]*")
+
+
+def _aliases_read(tm: TableMapping, expressions: Sequence[str]) -> set[str] | None:
+    """The aliases whose people have the values of ``expressions``: the mapping's own source, and each
+    joined table they read. A column without an alias could be of any of them. None: they hold a query
+    of their own, which reads rows that are not the mapping's."""
+    aliases = {tm.source.alias, *(j.alias for j in tm.joins)}
+    read = {tm.source.alias}
+    for expression in expressions:
+        text = strip_literals(expression)
+        if re.search(r"\b(select|table|with)\b", text, re.I):
+            return None
+        named = {a.lower() for a in _ALIASED.findall(text.replace('"', ""))}
+        read |= {a for a in aliases if a.lower() in named}
+        words = {w.upper() for w in _BARE.findall(_CAST.sub("", text))}
+        if words - SQL_WORDS:
+            return aliases
+    return read
+
+
+# words of an expression that are no column (any other bare word is taken for one)
+SQL_WORDS = frozenset(
+    "CASE WHEN THEN ELSE END AND OR NOT NULL IS IN LIKE ILIKE SIMILAR TO BETWEEN TRUE FALSE AS CAST TEXT VARCHAR "
+    "INTEGER INT BIGINT NUMERIC DATE TIMESTAMP INTERVAL DISTINCT FROM FOR BOTH LEADING TRAILING ESCAPE COLLATE "
+    "YEAR MONTH DAY HOUR MINUTE SECOND E".split())
+
+
+def counted_source(tm: TableMapping, expressions: Sequence[str], links: PeopleLinks | None, src: str,
+                   etl: EtlConfig | None = None) -> tuple[str, str, str]:
+    """How to count the people behind the values of ``expressions`` over the mapping's rows: the FROM
+    clause to read them with, the columns to add to that query, and the count over it (``people``
+    in SQL; NULL where it cannot be told). A value read from several tables has the fewest people any of
+    them gives it; a table that is not about people adds nothing, unless all are: then rows count."""
+    unknown = (source_from_sql(tm, etl), "", "NULL::bigint")
+    aliases = _aliases_read(tm, expressions)
+    if aliases is None:
+        return unknown
+    read_as: dict[str, str] = {}
+    for alias, table in [(tm.source.alias, tm.source.table), *((j.alias, j.table) for j in tm.joins)]:
+        if alias not in aliases:
+            continue
+        name = staged_table(table)
+        how = basis(links, name) if name else None
+        if how is None:
+            return unknown
+        if how == "people":
+            read_as[alias] = people_sql(src, links, name)  # type: ignore[union-attr]
+    if not read_as:
+        return source_from_sql(tm, etl), "", "COUNT(*)"
+    columns = "".join(f", {qi(a)}.{PERSON} AS {PERSON}_{i}" for i, a in enumerate(read_as))
+    count = ", ".join(f"COUNT(DISTINCT {PERSON}_{i})" for i in range(len(read_as)))
+    return source_from_sql(tm, etl, read_as), columns, f"LEAST({count})"
+
+
+def code_counts_sql(tm: TableMapping, expression: str, etl: EtlConfig | None = None,
+                    links: PeopleLinks | None = None, src: str = "") -> str:
+    """``code, n, people``: the records and the people of each value of ``expression`` (as text) over the
+    mapping's rows."""
+    source, persons, people = counted_source(tm, [expression], links, src, etl)
+    return (f"SELECT code, COUNT(*) AS n, {people} AS people FROM (\nSELECT {paren(expression)}::text AS code{persons}\n"
+            f"{source}\n) q GROUP BY code")
 
 
 def query_rows(conn: psycopg.Connection, sql: str, cfg: ProjectConfig | None = None) -> list[dict]:
@@ -197,15 +267,16 @@ def _required(spec: ETLSpec, present: set[str]) -> list[RequiredVocabulary]:
 
 
 def _coverage(
-    conn: psycopg.Connection, schemas: Schemas, tm: TableMapping, fm: FieldMapping, cfg: ProjectConfig
+    conn: psycopg.Connection, schemas: Schemas, tm: TableMapping, fm: FieldMapping, cfg: ProjectConfig,
+    links: PeopleLinks | None,
 ) -> CodeCoverage:
     vocab = fm.vocabulary.strip()  # type: ignore[union-attr]
     v = "{vocab}"
     sql = f"""
 WITH codes AS (
-{code_counts_sql(tm, fm.expression or "", cfg.etl)}
+{code_counts_sql(tm, fm.expression or "", cfg.etl, links, schemas.src)}
 )
-SELECT k.code, k.n,
+SELECT k.code, k.n, k.people,
        EXISTS (SELECT 1 FROM {v}.concept c
                WHERE c.concept_code = k.code AND c.vocabulary_id = {ql(vocab)}) AS found,
        EXISTS (SELECT 1 FROM {v}.concept c
@@ -237,7 +308,8 @@ ORDER BY k.n DESC, k.code"""
             error=short_error(e),
         )
     ok_key = "mapped" if fm.concept_role == "standard" else "found"
-    unmatched = [ValueFreq(value=r["code"], count=int(r["n"])) for r in rows if not r[ok_key]]
+    unmatched = [ValueFreq(value=r["code"], count=int(r["n"]), people=r["people"]) for r in rows
+                 if not r[ok_key] and looks_like(r["code"]) is None]
     return CodeCoverage(
         **base,
         distinct_codes=len(rows),
@@ -245,7 +317,7 @@ ORDER BY k.n DESC, k.code"""
         codes_mapped_to_standard=sum(1 for r in rows if r["mapped"]),
         records=sum(int(r["n"]) for r in rows),
         records_mapped=sum(int(r["n"]) for r in rows if r[ok_key]),
-        unmatched=[u for u in unmatched if u.count >= cfg.privacy.min_cell_count][:MAX_UNMATCHED],
+        unmatched=suppress_small_cells(unmatched, cfg.privacy.min_cell_count)[0][:MAX_UNMATCHED],
     )
 
 
@@ -262,9 +334,10 @@ def _coverage_issue(cov: CodeCoverage) -> str:
 
 
 def evaluate_vocabulary(
-    conn: psycopg.Connection, schemas: Schemas, spec: ETLSpec, cfg: ProjectConfig
+    conn: psycopg.Connection, schemas: Schemas, spec: ETLSpec, cfg: ProjectConfig, links: PeopleLinks | None = None
 ) -> VocabEvaluation:
-    """Check vocabulary availability and ``vocab_code`` coverage for ``spec``."""
+    """Check vocabulary availability and ``vocab_code`` coverage for ``spec``. ``links``: how each table
+    leads to a person (people.py); without them no unmatched code is listed."""
     ev = VocabEvaluation()
     try:
         with conn.transaction():
@@ -287,7 +360,7 @@ def evaluate_vocabulary(
     ev.required = _required(spec, present)
 
     fields = _vocab_fields(spec, "vocab_code")
-    ev.coverage = [_coverage(conn, schemas, tm, fm, cfg) for tm, fm in fields]
+    ev.coverage = [_coverage(conn, schemas, tm, fm, cfg, links) for tm, fm in fields]
 
     # ---- issues ----------------------------------------------------------------------
     if inventory and not ev.loaded:

@@ -1,8 +1,9 @@
 """Recorded reviewer approvals for the pipeline's review gates.
 
-A reviewer approves what a gate shows: what will be sent to the model (``privacy``, see
-privacy_review.py), the ETL design (``design``) or the code mappings (``vocab_map``), in the web
-app, at the terminal during ``omop-agent run``, or with ``omop-agent approve``. The approval is stored in
+A reviewer approves what a gate shows: how each table leads to a person (``people``, see
+people_review.py), what will be sent to the model (``privacy``, see privacy_review.py), the source
+codes sent for mapping (``codes``, see codes_review.py), the ETL design (``design``) or the code
+mappings (``vocab_map``), in the web app, at the terminal during ``omop-agent run``, or with ``omop-agent approve``. The approval is stored in
 ``<workdir>/approvals.json`` together with a digest of what was approved, and a copy of it is
 kept under ``<workdir>/approvals/`` so a later change can be shown as a diff.
 
@@ -15,6 +16,7 @@ default (``models.DIGEST_IGNORED_DEFAULTS``), so upgrading the tool does not voi
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 from datetime import datetime
@@ -29,15 +31,27 @@ from .models import DIGEST_IGNORED_DEFAULTS, ETLSpec
 from .workspace import Workspace, utcnow
 
 GATES = {
+    "people": "People",
     "privacy": "Privacy review",
     "design": "ETL design",
+    "codes": "Codes sent for mapping",
     "vocab_map": "Code mappings",
 }
 # The same, for use inside a sentence.
 GATE_PHRASES = {
+    "people": "link from each table to a person",
     "privacy": "data that will be sent to the model",
     "design": "ETL design",
+    "codes": "source codes that will be sent to the model for mapping",
     "vocab_map": "code mappings",
+}
+# What a gate reviews, for a message that it does not exist yet.
+GATE_ARTIFACTS = {
+    "people": "the links to a person (stage the source first: omop-agent profile)",
+    "privacy": "the privacy review (profile the source first)",
+    "design": "etl_spec.yaml",
+    "codes": "the list of codes (run the mapping first: omop-agent map)",
+    "vocab_map": "mappings/decisions.json",
 }
 APPROVALS_FILE = "approvals.json"
 
@@ -56,9 +70,13 @@ class GateState(BaseModel):
     digest: str | None = None  # of the artifact as it is now
     approval: Approval | None = None
     current: bool = False  # approved, and unchanged since
+    unreadable: bool = False  # a file of the review or of the approvals is damaged: reasons names it
+    reasons: list[str] = []  # why an approval no longer holds, where that can be told
 
     @property
     def label(self) -> str:
+        if self.unreadable:
+            return "cannot be read"
         if not self.ready:
             return "not ready"
         if self.current:
@@ -74,11 +92,35 @@ def _snapshot_path(ws: Workspace, stage: str) -> Path:
     return ws.root / "approvals" / (f"{stage}.yaml" if stage == "design" else f"{stage}.json")
 
 
-def _privacy_payload(ws: Workspace) -> Any | None:
-    from .privacy_review import digest_payload, review_path
+class UnreadableReview(ValueError):
+    """A file that says what is reviewed, or what was approved, cannot be read."""
 
-    path = review_path(ws)
-    return digest_payload(json.loads(path.read_text())) if path.exists() else None
+
+def _review_payload(ws: Workspace, stage: str) -> Any | None:
+    """The digest's payload of a gate whose review is a JSON file built by a module of its own."""
+    from . import codes_review, people_review, privacy_review
+
+    module = {"people": people_review, "privacy": privacy_review, "codes": codes_review}[stage]
+    path = module.review_path(ws)
+    try:
+        return module.digest_payload(json.loads(path.read_text())) if path.exists() else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise UnreadableReview(f"{path.name} cannot be read ({type(e).__name__})") from e
+
+
+def _lapse_reasons(ws: Workspace, stage: str, now: Any) -> list[str]:
+    """Why the approval of the kept snapshot does not cover ``now``."""
+    from . import codes_review, people_review, privacy_review
+
+    modules = {"people": people_review, "privacy": privacy_review, "codes": codes_review}
+    snap = approved_snapshot(ws, stage)
+    if stage not in modules or snap is None:
+        return []
+    try:
+        before = json.loads(snap)
+    except ValueError:
+        return ["the copy of what was approved cannot be read"]
+    return modules[stage].changes(before, now)
 
 
 def _check_stage(stage: str) -> None:
@@ -132,7 +174,11 @@ def _without_new_defaults(payload: dict[str, Any]) -> dict[str, Any]:
 def _spec_payload(ws: Workspace) -> Any | None:
     if not ws.spec_yaml.exists():
         return None
-    return _spec_payload_of(ws.spec_yaml.read_text())
+    try:
+        text = ws.spec_yaml.read_text()
+    except (OSError, UnicodeDecodeError) as e:
+        raise UnreadableReview(f"{ws.spec_yaml.name} cannot be read ({type(e).__name__})") from e
+    return _spec_payload_of(text)
 
 
 def _mapping_rows(ws: Workspace) -> list[list[Any]] | None:
@@ -140,16 +186,23 @@ def _mapping_rows(ws: Workspace) -> list[list[Any]] | None:
 
     if not ws.decisions_json.exists():
         return None
-    return sorted(
-        [d.source_vocabulary_id, d.source_code, d.target_concept_id, d.status] for d in import_review(ws)
-    )
+    try:
+        decisions = import_review(ws)
+    except (OSError, ValueError, csv.Error) as e:
+        raise UnreadableReview(f"{ws.decisions_json.name}, or a CSV file beside it, cannot be read "
+                               f"({type(e).__name__})") from e
+    return sorted([d.source_vocabulary_id, d.source_code, d.target_concept_id, d.status] for d in decisions)
 
 
 def _payload(ws: Workspace, stage: str) -> Any | None:
     _check_stage(stage)
-    if stage == "privacy":
-        return _privacy_payload(ws)
-    return _spec_payload(ws) if stage == "design" else _mapping_rows(ws)
+    if stage in ("people", "privacy", "codes"):
+        return _review_payload(ws, stage)
+    if stage == "design":
+        return _spec_payload(ws)
+    if stage == "vocab_map":
+        return _mapping_rows(ws)
+    raise ValueError(f"no payload for the review gate '{stage}'")
 
 
 def _digest(payload: Any) -> str:
@@ -171,19 +224,30 @@ def load_approvals(ws: Workspace) -> dict[str, Approval]:
     path = _path(ws)
     if not path.exists():
         return {}
-    data = json.loads(path.read_text() or "{}")
-    return {k: Approval.model_validate(v) for k, v in data.items() if k in GATES}
+    try:
+        data = json.loads(path.read_text() or "{}")
+        return {k: Approval.model_validate(v) for k, v in data.items() if k in GATES}
+    except (OSError, ValueError, AttributeError) as e:
+        raise UnreadableReview(f"{APPROVALS_FILE} cannot be read ({type(e).__name__}). Restore it from a backup, or "
+                               "remove it and approve each step again") from e
 
 
 def gate_state(ws: Workspace, stage: str) -> GateState:
-    digest = artifact_digest(ws, stage)
-    approval = load_approvals(ws).get(stage)
+    """Where a gate stands. What cannot be read approves nothing."""
+    try:
+        payload = _payload(ws, stage)
+        approval = load_approvals(ws).get(stage)
+    except UnreadableReview as e:
+        return GateState(stage=stage, ready=False, unreadable=True, reasons=[str(e)])
+    digest = None if payload is None else _digest(payload)
+    lapsed = digest is not None and approval is not None and approval.digest != digest
     return GateState(
         stage=stage,
         ready=digest is not None,
         digest=digest,
         approval=approval,
         current=digest is not None and approval is not None and approval.digest == digest,
+        reasons=_lapse_reasons(ws, stage, payload) if lapsed else [],
     )
 
 
@@ -191,14 +255,34 @@ class ApprovalConflict(RuntimeError):
     """What would be approved is not what the reviewer saw."""
 
 
+class WarningsNotAccepted(ValueError):
+    """The people links have warnings that the reviewer has not accepted."""
+
+
+def _check_people(ws: Workspace, accept_warnings: bool) -> None:
+    """Refuse to confirm links with errors, or with serious warnings that are not accepted."""
+    from .people_review import review_path, serious_warnings
+
+    if not review_path(ws).exists():
+        return  # nothing to approve: said below
+    review = json.loads(review_path(ws).read_text())
+    if review["errors"]:
+        raise ValueError("the links to a person have errors: " + "; ".join(review["errors"]))
+    warnings = serious_warnings(review)
+    if warnings and not accept_warnings:
+        raise WarningsNotAccepted(" ".join(warnings))
+
+
 def record_approval(
-    ws: Workspace, stage: str, by: str, note: str = "", expected_digest: str | None = None
+    ws: Workspace, stage: str, by: str, note: str = "", expected_digest: str | None = None,
+    accept_warnings: bool = False,
 ) -> Approval:
     """Approve the gate's current artifact as ``by``.
 
     With ``expected_digest`` (what the reviewer's page showed), raises ApprovalConflict if the
     artifact has changed since. The digest and the kept copy come from one read of the
-    artifact, under the approvals lock. Raises FileNotFoundError if there is nothing to approve.
+    artifact, under the approvals lock. Raises FileNotFoundError if there is nothing to approve, and
+    WarningsNotAccepted for people links with warnings unless ``accept_warnings``.
     """
     by = by.strip()
     if not by:
@@ -209,15 +293,12 @@ def record_approval(
             text = ws.spec_yaml.read_text() if ws.spec_yaml.exists() else None
             payload = None if text is None else _spec_payload_of(text)
         else:
-            payload = _privacy_payload(ws) if stage == "privacy" else _mapping_rows(ws)
+            if stage == "people":
+                _check_people(ws, accept_warnings)
+            payload = _payload(ws, stage)
             text = None if payload is None else json.dumps(payload, indent=1, sort_keys=True) + "\n"
         if payload is None or text is None:
-            what = {
-                "privacy": "the privacy review (profile the source first)",
-                "design": "etl_spec.yaml",
-                "vocab_map": "mappings/decisions.json",
-            }[stage]
-            raise FileNotFoundError(f"nothing to approve yet: {what} does not exist")
+            raise FileNotFoundError(f"nothing to approve yet: {GATE_ARTIFACTS[stage]} does not exist")
         digest = _digest(payload)
         if expected_digest is not None and expected_digest != digest:
             raise ApprovalConflict(f"the {GATE_PHRASES[stage]} changed after the page was loaded")

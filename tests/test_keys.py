@@ -1101,6 +1101,7 @@ def test_repair_keeps_visit_keys_and_fixes_keys_that_never_ran(repair_env):
     assert out.startswith("REJECTED: it changes the person key"), out
     cond = state.spec.mapping_for("condition_occurrence")
     next(f for f in cond.fields if f.target_field == "person_id").expression = "d.individualid"
+    state.shown = repair.mask_spec(state.spec, state.masks)
     assert edit("person_id", "person_id", "d.individual_id").startswith("OK:")
 
 

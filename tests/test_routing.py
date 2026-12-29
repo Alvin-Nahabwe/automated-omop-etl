@@ -50,6 +50,7 @@ from omop_agent.vocab.mapper import (
     _validate_row,
 )
 from omop_agent.workspace import Workspace
+from conftest import row_terms
 from test_etl import S, check_step_invariants, count, fixed_ref, load_ref, set_field, step
 from test_quality import plain_config
 
@@ -302,7 +303,7 @@ def test_auto_picks_only_in_preferred_domain():
     from omop_agent.models import SourceTerm
 
     term = SourceTerm(source_vocabulary_id="SRC_DRUG", source_code="Ferrous sulphate", source_name="Ferrous sulphate",
-                      frequency=40, target_domain="Drug", accepted_domains=["Drug", "Device"])
+                      frequency=40, people=40, target_domain="Drug", accepted_domains=["Drug", "Device"])
     device = _hit(1, "Ferrous sulphate", "Device", 1.0)
     drug = _hit(2, "Ferrous sulfate 200 MG Oral Tablet", "Drug", 0.86)
     assert _exact_match(term, [device, drug]) is None
@@ -335,7 +336,7 @@ def test_off_domain_llm_pick_is_never_approved(tmp_path):
     from omop_agent.vocab.mapper import _VocabMapper
 
     vm = _VocabMapper(None, None, plain_config(tmp_path), "SRC_DX")  # type: ignore[arg-type]
-    term = SourceTerm(source_vocabulary_id="SRC_DX", source_code="Z34.9", source_name="Z34.9", frequency=40,
+    term = SourceTerm(source_vocabulary_id="SRC_DX", source_code="Z34.9", source_name="Z34.9", frequency=40, people=40,
                       target_domain="Condition", accepted_domains=["Condition", "Observation", "Procedure", "Measurement"])
     vm.hits["Z34.9"] = [_hit(10, "Routine antenatal care", "Observation", 0.9), _hit(11, "Pregnancy", "Condition", 0.5)]
     pick = TermChoice(source_code="Z34.9", chosen_concept_id=10, equivalence="EQUIVALENT", confidence=0.99,
@@ -353,7 +354,7 @@ def test_other_domains_never_take_the_target_domains_places():
     from omop_agent.models import SourceTerm
     from omop_agent.vocab.mapper import _decision
 
-    term = SourceTerm(source_vocabulary_id="SRC_DX", source_code="HTN", source_name="hypertension", frequency=40,
+    term = SourceTerm(source_vocabulary_id="SRC_DX", source_code="HTN", source_name="hypertension", frequency=40, people=40,
                       target_domain="Condition", accepted_domains=["Condition", "Observation", "Procedure", "Measurement"])
     cond = [_hit(100 + i, f"Hypertension {i}", "Condition", round(0.95 - 0.03 * i, 2)) for i in range(10)]
     other = [_hit(200 + 10 * j + i, f"{d} {i}", d, round(0.90 - 0.01 * i, 2))
@@ -407,7 +408,7 @@ def test_other_domains_compete_by_name_not_by_code(monkeypatch):
 def test_prompt_shows_the_domain_whenever_others_are_accepted():
     from omop_agent.models import SourceTerm
 
-    term = SourceTerm(source_vocabulary_id="SRC_DX", source_code="ANC", source_name="ANC", frequency=40,
+    term = SourceTerm(source_vocabulary_id="SRC_DX", source_code="ANC", source_name="ANC", frequency=40, people=40,
                       target_domain="Condition", accepted_domains=["Condition", "Observation", "Procedure", "Measurement"])
     lines = "\n".join(_format_term(1, term, [_hit(1, "Antenatal care", "Observation", 0.9),
                                              _hit(2, "Antenatal care visit", "Observation", 0.8)], 10, None))
@@ -431,7 +432,7 @@ def test_vocabulary_shared_by_tables_of_different_domains(tmp_path):
             and "no concept is approved for them without a reviewer" in vd.conflict)
     assert [i for i in validate_spec(spec, link_columns={}) if "expect concepts of different domains" in i.message]
     assert vocabulary_domains(load_ref())["SRC_LAB"].auto_approve
-    term = SourceTerm(source_vocabulary_id="SRC_LAB", source_code="HB", source_name="Haemoglobin", frequency=40,
+    term = SourceTerm(source_vocabulary_id="SRC_LAB", source_code="HB", source_name="Haemoglobin", frequency=40, people=40,
                       target_domain="Condition", accepted_domains=vd.accepted, auto_approve=False)
     exact = _exact_match(term, [_hit(1, "Haemoglobin", "Condition", 1.0)])
     assert (exact.target_concept_id, exact.status) == (1, "UNCHECKED") and "different domains" in exact.rationale
@@ -446,7 +447,7 @@ def test_import_review_refreshes_domains_first(tmp_path, monkeypatch):
     """A reviewer's concept is checked against the domains the current spec accepts."""
     from omop_agent.models import ConceptCandidate
     ws = Workspace(tmp_path / "work")
-    d = MappingDecision(source_vocabulary_id="SRC_LAB", source_code="MRDT", source_name="MRDT", frequency=50,
+    d = MappingDecision(source_vocabulary_id="SRC_LAB", source_code="MRDT", source_name="MRDT", frequency=50, people=50,
                         target_domain="Measurement", target_concept_id=0)
     review.export_review(ws, [d])
     review.update_review_row(ws, "SRC_LAB", "MRDT", {"target_concept_id": "77"})
@@ -521,7 +522,7 @@ def test_a_reviewers_confirmation_of_the_suggested_concept_stays_approved(tmp_pa
     from omop_agent.vocab.memory import human_approved
 
     ws = Workspace(tmp_path / "work")
-    hb = MappingDecision(source_vocabulary_id="SRC_LAB", source_code="HB", source_name="HB", frequency=50,
+    hb = MappingDecision(source_vocabulary_id="SRC_LAB", source_code="HB", source_name="HB", frequency=50, people=50,
                          target_domain="Measurement", accepted_domains=["Measurement", "Observation"],
                          target_concept_id=2000004001, target_domain_id="Measurement", target_concept_name="Hemoglobin",
                          status="UNCHECKED", method="llm")
@@ -1226,7 +1227,7 @@ ROAD_TRAFFIC_ACCIDENT = 2000001010  # the fixture vocabulary's only Observation 
 
 @pytest.mark.postgres
 def test_search_adds_other_accepted_domains(staged):
-    from omop_agent.vocab.mapper import collect_terms, search_candidates
+    from omop_agent.vocab.mapper import search_candidates
 
     conn, schemas, _ = staged
     alone = search_candidates(conn, schemas, "Road traffic accident", "Measurement", limit=5)
@@ -1236,7 +1237,7 @@ def test_search_adds_other_accepted_domains(staged):
     assert [c.concept_id for c in both if c.domain_id == "Measurement"] == [c.concept_id for c in alone]
     assert both[0].concept_id == ROAD_TRAFFIC_ACCIDENT and len(both) == len(alone) + 1
     # the terms of a routed concept field carry their accepted domains; the others none
-    terms = {t.source_vocabulary_id: t for t in collect_terms(conn, schemas, load_ref())}
+    terms = {t.source_vocabulary_id: t for t in row_terms(conn, schemas, load_ref())}
     assert terms["SRC_LAB"].accepted_domains == ["Measurement", "Observation"]
     assert terms["SRC_DRUG"].accepted_domains == ["Drug", "Device"]
     assert terms["SRC_UNIT"].accepted_domains == [] and terms["SRC_UNIT"].target_domain == "Unit"
@@ -1309,7 +1310,7 @@ def test_off_domain_choice_is_unchecked_not_flagged(staged):
 
     conn, schemas, cfg = staged
     routed = SourceTerm(source_vocabulary_id="SRC_X", source_code="RTA", source_name="Road traffic accident",
-                        frequency=50, target_domain="Measurement", accepted_domains=["Measurement", "Observation"])
+                        frequency=50, people=50, target_domain="Measurement", accepted_domains=["Measurement", "Observation"])
     llm = CapturingLLM({"RTA": ROAD_TRAFFIC_ACCIDENT})
     d = map_terms(conn, schemas, [routed], llm, cfg)[0]
     assert (d.target_concept_id, d.target_domain_id, d.status, d.method) == (

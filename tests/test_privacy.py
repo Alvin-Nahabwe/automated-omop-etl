@@ -15,6 +15,7 @@ from omop_agent.privacy import apply_overrides, detect_pii, llm_view
 from omop_agent.config import LLMConfig
 from omop_agent.privacy_review import REVIEW_MD, build_review, refresh, review_path
 from omop_agent.workspace import Workspace, utcnow
+from conftest import counted, row_links
 
 NAMES = ["deceased_name", "respondent_name", "informant_name", "hh_head_name", "interviewer_name", "fname", "lname",
          "othername", "mother_s_name", "patient_s_name", "name_of_mother", "chv_name", "provider_name", "clinician",
@@ -81,7 +82,7 @@ def _profile() -> SourceProfile:
             top_values=[ValueFreq(value=v, count=20) for v in values], is_pii=pii is not None, pii_reason=pii,
         )
 
-    return SourceProfile(
+    return counted(SourceProfile(
         generated_at=utcnow(), min_cell_count=5, source_type="csv",
         tables=[TableProfile(name="va", n_rows=100, columns=[
             col("informant", ["Kamau Mwangi", "Mary Achieng"]),
@@ -89,7 +90,7 @@ def _profile() -> SourceProfile:
             col("cd4_count", pii="the column name suggests a phone number"),
             col("story", ["fever then cough"]),
         ])],
-    )
+    ))
 
 
 def _labels(origin="llm") -> SourceAnnotations:
@@ -339,31 +340,26 @@ def test_stage_commands_need_a_recorded_privacy_review(tmp_path):
 # value shapes, offsets and the counts of values that do not fit
 # --------------------------------------------------------------------------------------
 
-# The prompt text of _profile() before the profile had shapes and offsets: an old profile.json
-# must give exactly this text, so an approved privacy review stays approved after an upgrade.
-OLD_PROFILE_TEXT = """SOURCE TABLE va (100 rows)
-  - informant: string, 0% null, 2 distinct
-      top values: 'Kamau Mwangi'×20; 'Mary Achieng'×20
-  - cause: string, 0% null, 2 distinct
-      top values: 'Malaria'×20; 'Pneumonia'×20
-  - cd4_count: string, 0% null, 50 distinct, PII - values withheld (the column name suggests a phone number)
-  - story: string, 0% null, 1 distinct
-      top values: 'fever then cough'×20
-"""
-
-
-def test_old_profiles_keep_their_text_and_review(tmp_path):
+def test_an_old_profile_loads_and_shows_no_values(tmp_path):
+    """A profile.json of an earlier version chose its values by counting rows: none of them is shown,
+    and the review of the profile made again needs a new approval."""
     from omop_agent.privacy import profile_prompt_text
 
     new_fields = {"n_na_markers", "n_nonconforming", "nonconforming_shapes", "n_partial_dates", "value_shapes",
-                  "tz_offsets", "n_rare_offsets", "format_notes"}
+                  "tz_offsets", "n_rare_offsets", "format_notes", "withheld"}
     old = _profile().model_dump(mode="json")
+    old.pop("rule")
     for t in old["tables"]:
+        t.pop("counted_in")
         for c in t["columns"]:
             for f in new_fields:
                 c.pop(f)
-    profile = SourceProfile.model_validate(old)  # a profile.json written before these fields existed
-    assert profile_prompt_text(profile, PrivacyConfig()) == OLD_PROFILE_TEXT
+            for v in c["top_values"]:
+                v.pop("people")
+    profile = SourceProfile.model_validate(old)
+    text = profile_prompt_text(profile, PrivacyConfig())
+    values = {v.value for t in _profile().tables for c in t.columns for v in c.top_values}
+    assert values and not [v for v in values if f"'{v}'" in text]
 
     cfg = _project(tmp_path)
     ws = Workspace(cfg.workdir)
@@ -371,11 +367,13 @@ def test_old_profiles_keep_their_text_and_review(tmp_path):
     ws.profile_json.write_text(json.dumps(old))
     refresh(cfg, ws)
     record_approval(ws, "privacy", "rita")
-    ws.save_json(ws.profile_json, profile)  # the same profile, saved by this version
+    profile = _profile()
+    ws.save_json(ws.profile_json, profile)
     refresh(cfg, ws)
-    assert gate_state(ws, "privacy").current
+    assert not gate_state(ws, "privacy").current
+    record_approval(ws, "privacy", "rita")
     # profiled again with shapes: what is sent changes, so the review needs a new approval
-    profile.tables[0].columns[1].value_shapes = [ValueFreq(value="Aaaaaaa", count=40)]
+    profile.tables[0].columns[1].value_shapes = [ValueFreq(value="Aaaaaaa", count=40, people=40)]
     ws.save_json(ws.profile_json, profile)
     refresh(cfg, ws)
     assert not gate_state(ws, "privacy").current
@@ -387,7 +385,7 @@ def _shaped_profile() -> SourceProfile:
         base = dict(name=name, inferred_type="string", n_rows=100, n_null=0, n_distinct=60, unique=False)
         return ColumnProfile(**{**base, **kw})
 
-    return SourceProfile(
+    return counted(SourceProfile(
         generated_at=utcnow(), min_cell_count=5, source_type="csv",
         tables=[TableProfile(name="visits", n_rows=100, columns=[
             col("visit_ref", value_shapes=[ValueFreq(value="A9999", count=80), ValueFreq(value="AAA-99", count=6)]),
@@ -399,7 +397,7 @@ def _shaped_profile() -> SourceProfile:
             col("phone", is_pii=True, pii_reason="phone", value_shapes=[ValueFreq(value="9999999999", count=90)],
                 format_notes=["a note on the phone"]),
         ])],
-    )
+    ))
 
 
 def test_shapes_and_offsets_follow_the_small_cell_rule():
@@ -456,20 +454,20 @@ def test_profiled_shapes_never_leak_rare_or_identifier_values(pg, tmp_path):
         CASE WHEN g = 3 THEN '1/1' ELSE g::text END AS qty,
         CASE WHEN g <= 7 THEN 'TEMP_A1' ELSE 'KMR' || lpad((g / 3)::text, 5, '0') END AS individual_id
         FROM generate_series(1, 400) g""")
-    profile = profile_staging(conn, schemas, cfg)
+    profile = profile_staging(conn, schemas, cfg, links=row_links(conn, schemas))
     k = profile.min_cell_count
     cols = {c.name: c for c in profile.table("visits").columns}
     assert cols["phone"].is_pii
     assert (cols["phone"].value_shapes, cols["phone"].nonconforming_shapes, cols["phone"].format_notes) == ([], [], [])
     for c in cols.values():
         assert all(v.count >= k for v in [*c.value_shapes, *c.nonconforming_shapes, *c.tz_offsets]), c.name
-    assert cols["visit_ref"].value_shapes == [ValueFreq(value="A99999", count=400)]
+    assert cols["visit_ref"].value_shapes == [ValueFreq(value="A99999", count=400, people=400)]
     assert {v.value for v in cols["submitted"].tz_offsets} == {"+03:00", "Z"}
     assert cols["qty"].n_nonconforming == 1 and cols["qty"].nonconforming_shapes == []
     # a key's shape is listed only when enough different keys have it: the 7 rows of 'TEMP_A1' are
     # one person's records
     assert (cols["individual_id"].top_values, cols["individual_id"].value_shapes) == (
-        [], [ValueFreq(value="AAA99999", count=393)])
+        [], [ValueFreq(value="AAA99999", count=393, people=393)])
     # the rare values (a ward code, an offset, a fraction, a key) and their shapes appear nowhere;
     # the value with the rare offset is counted as "<k"
     prompt = profile_prompt_text(profile, cfg.privacy)
@@ -477,7 +475,7 @@ def test_profiled_shapes_never_leak_rare_or_identifier_values(pg, tmp_path):
     for leaked in ("Special", "Aaaaaaa-Aaaa-9", "+01:00", "1/1", "9/9", "TEMP", "AAAA_A9"):
         assert all(leaked not in t for t in texts), leaked
     assert cols["submitted"].n_rare_offsets == 1
-    assert f"<{k} values with a time zone offset seen fewer than {k} times" in prompt
+    assert f"<{k} values with a time zone offset fewer than {k} people have" in prompt
     assert f"<{k} with rarer offsets" in texts[2]
     # nor do the identifier's values or shape
     phones = [r["phone"] for r in conn.execute(f"SELECT phone FROM {schemas.src}.visits").fetchall()]
@@ -502,16 +500,16 @@ def test_sparse_identifier_columns_are_still_detected(pg, tmp_path):
         CASE WHEN g % 3750 = 0 THEN '07' || lpad((g / 18750)::text, 8, '0') END AS hh_contact,
         CASE WHEN g % 3750 = 0 THEN 'house' || (g / 18750) || '@mail.example.org' END AS hh_alt
         FROM generate_series(1, 150000) g""")
-    cols = {c.name: c for c in profile_staging(conn, schemas, cfg).table("individuals").columns}
+    cols = {c.name: c for c in profile_staging(conn, schemas, cfg, links=row_links(conn, schemas)).table("individuals").columns}
     for name, reason in [("hh_contact", "phone numbers"), ("hh_alt", "e-mail addresses")]:
         c = cols[name]
         assert (c.n_rows - c.n_null, c.is_pii, c.top_values) == (40, True, []), name
         assert reason in (c.pii_reason or ""), name
 
 
-def test_review_shows_where_the_data_goes_outside_the_digest(tmp_path):
-    """The reviewer sees the destination (scheme, host, port; never a user, password, path or query).
-    It is kept out of the approval's digest: moving base_url does not withdraw an approval."""
+def test_an_approval_names_the_address_and_lapses_when_it_changes(tmp_path):
+    """The reviewer sees the destination (scheme, host, port; never a user, password, path or query). The
+    approval covers the whole address, its path included, but not the credentials in it."""
     from omop_agent.privacy_review import digest_payload, render_md
 
     ws = Workspace(tmp_path / "work")
@@ -522,14 +520,17 @@ def test_review_shows_where_the_data_goes_outside_the_digest(tmp_path):
     md = render_md(review)
     assert "https://gpu.example.com:8443" in md
     assert not any(s in md for s in ("pw-secret", "q-secret", "user@", "/v1"))
-    assert "destination" not in digest_payload(review)
+    assert digest_payload(review)["destination"] == review["destination"]
 
     refresh(cfg, ws)
     record_approval(ws, "privacy", "rita")
-    moved = _openai_cfg(tmp_path, base_url="http://llm:8080/v1")
-    refresh(moved, ws)
-    assert gate_state(ws, "privacy").current  # the digest does not cover it: docs/known-issues.md, KI-014
-    assert "http://llm:8080" in (ws.root / REVIEW_MD).read_text()
+    refresh(_openai_cfg(tmp_path, base_url="https://user:rotated@gpu.example.com:8443/v1/?key=new"), ws)
+    assert gate_state(ws, "privacy").current  # the same server: only the credentials changed
+    for moved in ("http://llm:8080/v1", "https://gpu.example.com:8443/tenant-b/v1", "https://gpu.example.com/v1"):
+        refresh(_openai_cfg(tmp_path, base_url=moved), ws)
+        state = gate_state(ws, "privacy")
+        assert not state.current and any("address" in r for r in state.reasons), moved
+    assert "https://gpu.example.com" in (ws.root / REVIEW_MD).read_text()
 
 
 def test_a_declared_skip_is_recorded(tmp_path):
@@ -557,8 +558,8 @@ def test_a_declared_skip_is_recorded(tmp_path):
     [down] = [e for e in ws.read_audit() if e["event"] == "llm_server_down"]  # the breaker opened
     assert down["destination"] == "http://127.0.0.1:1"
     rows, _ = _reviews(declared, ws, ws.read_audit(), None, None)
-    [row] = [r for r in rows if r["state"] == "not needed"]
-    assert "llm.on_premises" in row["note"]
+    waived = {r["gate"]: r for r in rows if r["state"] == "not needed"}
+    assert waived and all("llm.on_premises" in r["note"] for r in waived.values())
     replay = _project(tmp_path, provider="replay")
     rows, _ = _reviews(replay, Workspace(replay.workdir), [], None, None)
     assert "llm.on_premises" not in [r for r in rows if r["state"] == "not needed"][0]["note"]

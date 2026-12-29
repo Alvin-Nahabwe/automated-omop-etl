@@ -1,6 +1,6 @@
 # Roadmap
 
-Status: **proposed**, 2026-12-23, revised 2026-12-29. No slice is approved. Each one delivers something a person can use and stops for review. Decisions `A1` to `A14` are in [architecture.md](architecture.md), findings in [findings.md](findings.md), requirements `REQ-1` to `REQ-32` in [prd.md](prd.md).
+Status: 2026-12-23, revised 2026-12-29. **S1 is built and S2 is approved. The other slices are proposed.** Each one delivers something a person can use and stops for review. Decisions `A1` to `A14` are in [architecture.md](architecture.md), findings in [findings.md](findings.md), requirements `REQ-1` to `REQ-32` in [prd.md](prd.md).
 
 ## Order and reasons
 
@@ -58,7 +58,7 @@ V1 can also show that White Rabbit, Usagi and hand-written SQL beat both. That i
 ## S1. What the model and viewers see is counted in people. Size S to M
 
 **User problem.** A data owner approves the text that goes to the model, trusting that a listed value belongs to at least five people. It may belong to one.
-**Closes.** `PRIV-1`, `PRIV-2`, `PRIV-3`, `PRIV-7`, `PRIV-8`, and the sharing default of `PRIV-4`. Two related points, `KI-137` and `KI-142` in [known-issues.md](../known-issues.md#entries-with-withheld-details), belong here; their details are with the owner. **Decision** A6. **Requirement** REQ-9. **Register entries to settle or carry on** `KI-002`, `KI-003`, `KI-014`, `KI-056`, `KI-073`, `KI-074`, `KI-136`.
+**Closes.** `PRIV-1`, `PRIV-2`, `PRIV-3`, `PRIV-7`, `PRIV-8`, and the sharing default of `PRIV-4`. Two related points whose details are with the owner belong here. **Decision** A6. **Requirement** REQ-9. **Register entries it carries on** `KI-002`, `KI-073`; the others it settled are no longer in the register.
 
 *Source value* here means anything copied from source rows, including local codes and terms, and constants in filters and value maps. *Common* means held by at least five different people.
 
@@ -87,7 +87,7 @@ V1 can also show that White Rabbit, Usagi and hand-written SQL beat both. That i
 - The owner can see how many values each rule withheld.
 - The known pairs of counts that single out one person are refused.
 - A code decided in one new project does not appear in another, and a second account on the server cannot read a new project's prompts.
-- The owner's private criteria for `KI-137` and `KI-142` pass.
+- The owner's private criteria for the two withheld points pass.
 
 **Verify.** Fixture tests over the captured request bodies, a browser check in each role, the full suite, the demo, and an independent Opus review.
 **Risk.** Withholding more may weaken designs. Compare the design and mapping results on the demo before and after, and report the difference.
@@ -248,7 +248,7 @@ This is two pull requests if one is too large to review: items 1, 2 and 10 to 13
 
 ## S8. Later, each on a real request
 
-Any slice may pick up the P2 findings it touches (`UX-4`, `UX-5`, `PRIV-6`, `OPS-2` to `OPS-4`) and the P3 `ETL-18`. The rest of `OPS-2`, tagged releases and locked versions, is due before the first site that is not the owner's.
+Any slice may pick up the P2 findings it touches (`UX-4`, `PRIV-6`, `OPS-2` to `OPS-4`) and the P3 `ETL-18`. The rest of `OPS-2`, tagged releases and locked versions, is due before the first site that is not the owner's.
 
 Requirement REQ-21. Registering in ATLAS from the application, and ATLAS 3 with WebAPI 3. Achilles as a fixed part of every release, after a trial on a real-sized CDM. One versioned vocabulary shared by several projects. Usagi import. A second reviewer. Release comparison. CDM v5.5. White Rabbit scan import. Database sources beyond those tested.
 

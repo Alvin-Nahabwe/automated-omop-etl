@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from conftest import counted
 
 pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
@@ -47,13 +48,13 @@ def _decisions() -> list[MappingDecision]:
     return [
         MappingDecision(
             source_vocabulary_id="SRC_DRUG", source_code="Paracetamol 500mg", source_name="Paracetamol 500mg",
-            frequency=900, target_domain="Drug", target_concept_id=11, target_concept_name="acetaminophen 500 MG",
+            frequency=900, people=900, target_domain="Drug", target_concept_id=11, target_concept_name="acetaminophen 500 MG",
             equivalence="EQUAL", confidence=0.85, status="UNCHECKED", method="llm", rationale="Strength matches.",
             candidates=[_candidate(11, "acetaminophen 500 MG"), _candidate(12, "acetaminophen 500 MG Oral Tablet")],
         ),
         MappingDecision(
             source_vocabulary_id="SRC_DRUG", source_code="TLD (TDF/3TC/DTG)", source_name="TLD (TDF/3TC/DTG)",
-            frequency=287, target_domain="Drug", status="UNCHECKED", method="llm",
+            frequency=287, people=287, target_domain="Drug", status="UNCHECKED", method="llm",
         ),
     ]
 
@@ -376,7 +377,7 @@ def test_spec_page_shows_repair_agent_edits_that_were_not_applied(site, name):
     login(client, name)
     page = client.get("/p/demo/spec").text
     rows = re.findall(r"<tr><td class=\"n\">\d+</td>.*?</tr>", page, re.S)
-    assert any("kept change" in r and ">applied<" in r for r in rows), rows
+    assert any(">applied<" in r and ("kept change" in r) == (name != "vera") for r in rows), rows
     assert any(">not applied<" in r and ("dropped change" in r) == (name != "vera") for r in rows), rows
     assert "<th>Status</th>" in page
 
@@ -442,7 +443,7 @@ def test_viewers_see_no_text_of_the_model_server_in_a_mapping(site):
     (``MappingAgent._call``, ``vocab/mapper.py``); the shareable report never shows a model error's
     message, and viewers do not see it on the mappings page, wherever it stands in the rationale: the
     page's own check of the mappings can put a note before it, and a decision written by an earlier
-    version holds the same words. Reviewers see it; viewers still see the model's ordinary reasoning."""
+    version holds the same words. Reviewers see it."""
     from omop_agent.llm import LLMError, LLMUnavailable
     from omop_agent.models import SourceTerm
     from omop_agent.vocab.mapper import _lexical, model_failure
@@ -450,19 +451,19 @@ def test_viewers_see_no_text_of_the_model_server_in_a_mapping(site):
     client, ws, *_ = site
     decisions = []
     for code, error in (("Ibuprofen 400mg", LLMUnavailable("SRV-DOWN-1")), ("Amoxicillin", LLMError("SRV-BAD-2"))):
-        t = SourceTerm(source_vocabulary_id="SRC_DRUG", source_code=code, source_name=code, frequency=500,
+        t = SourceTerm(source_vocabulary_id="SRC_DRUG", source_code=code, source_name=code, frequency=500, people=500,
                        target_domain="Drug")
         decisions.append(_lexical(t, [], model_failure(error)))
     # a best match in a domain the field does not accept: reading the mappings puts a note first
     decisions.append(MappingDecision(
-        source_vocabulary_id="SRC_DRUG", source_code="Metformin", source_name="Metformin", frequency=500,
+        source_vocabulary_id="SRC_DRUG", source_code="Metformin", source_name="Metformin", frequency=500, people=500,
         target_domain="Drug", target_concept_id=77, target_concept_name="some condition", target_domain_id="Condition",
         target_vocabulary_id="SNOMED", status="UNCHECKED", method="lexical", confidence=0.8,
         rationale=f"No LLM review ({model_failure(LLMError('SRV-RECHECK-3'))}). Best lexical match, score 0.80; "
                   "check it before approving."))
     # as an earlier version wrote it, word for word
     decisions.append(MappingDecision(
-        source_vocabulary_id="SRC_DRUG", source_code="Zinc", source_name="Zinc", frequency=500, target_domain="Drug",
+        source_vocabulary_id="SRC_DRUG", source_code="Zinc", source_name="Zinc", frequency=500, people=500, target_domain="Drug",
         status="UNCHECKED", method="lexical",
         rationale="No LLM review (LLM unavailable: SRV-OLD-4) and no lexical match scored 0.5 or more; map it manually."))
     export_review(ws, decisions + _decisions())
@@ -472,7 +473,7 @@ def test_viewers_see_no_text_of_the_model_server_in_a_mapping(site):
         assert code in page, code
     for server_text in ("SRV-DOWN-1", "SRV-BAD-2", "SRV-RECHECK-3", "SRV-OLD-4"):
         assert server_text not in page, server_text
-    assert "Strength matches." in page  # an ordinary rationale of a frequent term is shown
+    assert "Strength matches." not in page  # nor any other reason: only the mapping itself is shown
     login(client, "rita")
     page = client.get("/p/demo/mappings?filter=all").text
     for server_text in ("SRV-DOWN-1", "SRV-BAD-2", "SRV-RECHECK-3", "SRV-OLD-4"):
@@ -976,11 +977,13 @@ def test_a_yaml_error_in_the_configuration_does_not_quote_its_lines(tmp_path):
 
 
 def test_report_is_served_with_a_strict_policy(site):
+    from omop_agent.report.inspection import RULE_MARK
+
     client, ws, *_ = site
     login(client, "rita")
     assert client.get("/p/demo/report").status_code == 404
     ws.report_html.write_text("<html><body>report</body></html>")
-    (ws.root / "report.shareable.html").write_text("<html><body>shareable</body></html>")
+    (ws.root / "report.shareable.html").write_text(f"<html><head>{RULE_MARK}</head><body>shareable</body></html>")
     r = client.get("/p/demo/report")
     assert r.status_code == 200 and r.headers["content-security-policy"] == REPORT_CSP
     client.cookies.clear()
@@ -1468,13 +1471,13 @@ def test_privacy_review_page(site):
     cfg_path = ws.root.parent / "omop_agent.yaml"
     cfg_path.write_text(cfg_path.read_text().replace(
         "llm: {provider: none}", "llm: {provider: openai_compatible, base_url: 'https://llm.example.org/v1', on_premises: false}"))
-    ws.save_json(ws.profile_json, SourceProfile(source_type="csv", generated_at=utcnow(), min_cell_count=5, tables=[
+    ws.save_json(ws.profile_json, counted(SourceProfile(source_type="csv", generated_at=utcnow(), min_cell_count=5, tables=[
         TableProfile(name="va", n_rows=100, columns=[
             ColumnProfile(name="deceased_name", inferred_type="string", n_rows=100, n_null=0, n_distinct=80,
                           unique=False, is_pii=True, pii_reason="the column name suggests a person's name"),
             ColumnProfile(name="cause", inferred_type="string", n_rows=100, n_null=0, n_distinct=2, unique=False,
                           top_values=[ValueFreq(value="Malaria", count=60)]),
-        ])]))
+        ])])))
     page = client.get("/p/demo/privacy").text
     assert "deceased_name" in page and "a person&#39;s name" in page and "Malaria" in page
     assert "Check what is sent to the model" in client.get("/p/demo").text
@@ -1603,7 +1606,7 @@ def _seed_failed_run(ws: Workspace) -> str:
     rare = _decisions()
     rare[0] = rare[0].model_copy(update={"review_note": f"same as {CANARY}"})
     rare.append(rare[1].model_copy(update={
-        "source_code": CANARY, "source_name": CANARY, "frequency": 1, "rationale": f"{CANARY} looks like a brand",
+        "source_code": CANARY, "source_name": CANARY, "frequency": 1, "people": 1, "rationale": f"{CANARY} looks like a brand",
         "candidates": [_candidate(99, CANARY)],  # the search for the term's own name finds it
     }))
     export_review(ws, rare)
@@ -1611,10 +1614,10 @@ def _seed_failed_run(ws: Workspace) -> str:
     cfg_path = ws.root.parent / "omop_agent.yaml"  # a project that sends its profile to a model
     cfg_path.write_text(cfg_path.read_text().replace(
         "llm: {provider: none}", "llm: {provider: openai_compatible, base_url: 'http://127.0.0.1:9/v1', model: m}"))
-    ws.save_json(ws.profile_json, SourceProfile(source_type="csv", generated_at=utcnow(), min_cell_count=5, tables=[
+    ws.save_json(ws.profile_json, counted(SourceProfile(source_type="csv", generated_at=utcnow(), min_cell_count=5, tables=[
         TableProfile(name="drugs", n_rows=400, columns=[ColumnProfile(
             name="drug", inferred_type="string", n_rows=400, n_null=0, n_distinct=2, unique=False,
-            top_values=[ValueFreq(value="Paracetamol 500mg", count=398), ValueFreq(value=CANARY, count=2)])])]))
+            top_values=[ValueFreq(value="Paracetamol 500mg", count=398), ValueFreq(value=CANARY, count=2)])])])))
     cfg = load_config(cfg_path)
     refresh(cfg, ws)
     record_approval(ws, "privacy", "rita", note=f"profile checked, {CANARY} is rare")
@@ -1662,8 +1665,8 @@ def test_viewers_see_no_record_value_from_a_failed_run(site):
     assert "stage failed" in audit and "build" in audit  # the event and its stage stay
     assert "rows" not in audit.split("etl run", 1)[1].split("</tr>", 1)[0]  # no exact small counts
     mappings = client.get("/p/demo/mappings?filter=all").text
-    assert "Paracetamol 500mg" in mappings and "rare term 1, withheld" in mappings  # the rule of the shareable report
-    assert '<span class="n hide-sm">1</span>' not in mappings and '<span class="n hide-sm">&lt;5</span>' in mappings
+    assert "Paracetamol 500mg" in mappings and "(withheld 1)" in mappings  # the rule of the shareable report
+    assert '<span class="n hide-sm">1</span>' not in mappings and '<span class="n hide-sm">withheld</span>' in mappings
 
     for name in ("rita", "olive"):
         client.cookies.clear()
@@ -1748,12 +1751,12 @@ def test_every_scroll_container_has_an_accessible_name_and_takes_the_keyboard(si
     cfg_path = ws.root.parent / "omop_agent.yaml"
     cfg_path.write_text(cfg_path.read_text().replace(
         "llm: {provider: none}", "llm: {provider: openai_compatible, base_url: 'https://llm.example.org/v1', on_premises: false}"))
-    ws.save_json(ws.profile_json, SourceProfile(source_type="csv", generated_at=utcnow(), min_cell_count=5, tables=[
+    ws.save_json(ws.profile_json, counted(SourceProfile(source_type="csv", generated_at=utcnow(), min_cell_count=5, tables=[
         TableProfile(name="va", n_rows=100, columns=[
             ColumnProfile(name="deceased_name", inferred_type="string", n_rows=100, n_null=0, n_distinct=80,
                           unique=False, is_pii=True, pii_reason="the column name suggests a person's name"),
             ColumnProfile(name="cause", inferred_type="string", n_rows=100, n_null=0, n_distinct=2, unique=False,
-                          top_values=[ValueFreq(value="Malaria", count=60)])])]))
+                          top_values=[ValueFreq(value="Malaria", count=60)])])])))
     job = Job(id="20261214T100000-abcdef", kind="continue", by="olive", config_path=str(cfg_path),
               created_at=datetime(2026, 12, 14, 10, tzinfo=timezone.utc), status="failed", message="stopped")
     store = JobStore(ws)

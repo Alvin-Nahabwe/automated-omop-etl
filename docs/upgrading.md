@@ -21,8 +21,9 @@ What holds for every update so far:
 
 * Existing files keep loading: `omop_agent.yaml` (except for the settings removed on 2026-12-09),
   `etl_spec.yaml`, `etl_run.json`, `dq_results.json`, `profile.json` and `decisions.json`.
-* Approved designs and mappings stay approved. The validator may still refuse an approved design
-  under a newer rule; the message names the field and the rule.
+* Approved designs and mappings stay approved, and the update of 2026-12-29 asks for the privacy review
+  again. The validator may still refuse an approved design under a newer rule; the message names the field
+  and the rule.
 * Person and visit ids are kept.
 
 Back up the database and the project folders first ([deploy.md](deploy.md#backups)). These steps have not
@@ -30,6 +31,49 @@ been tested on an existing install.
 
 After any update, run `omop-agent status` in each project. It says which reviews apply. Then run
 `omop-agent llm-check` if the project uses a model.
+
+## 2026-12-29
+
+**`privacy.min_cell_count` now counts different people, not rows** ([privacy.md](privacy.md#how-people-are-counted)).
+Every project stops once, before its next run, until someone confirms how each table leads to a person.
+
+What to do in each project:
+
+1. **Before the first scheduled run**, start one by hand: `omop-agent run`. It uses the staged source,
+   proposes the links and stops. Until the links are confirmed, every run exits with code 2, including
+   `run --yes`, `--recorded-approvals`, and projects with an on-premises model or none.
+2. Check the links on the **People** page or in `work/people.yaml`, then confirm them there or with
+   `omop-agent approve people --by NAME`.
+3. Run again. The source is profiled anew. A project that needs a privacy review is asked for it once
+   more, and may be asked to approve codes that the review did not show.
+4. **Look at what the old rule wrote.** `omop-agent status` says when prompts, profiles and shareable
+   reports from before are still there. `omop-agent old-prompts` lists them, and
+   `omop-agent old-prompts --delete` removes them after asking. Backups keep their copies.
+5. **Close the work folder** to other accounts of the server: `chmod 700 work`. Only new projects get
+   this by themselves. In the Docker bundle, `sudo chmod 700 projects/<name>/work`.
+
+What changes:
+
+* **Approvals lapse when the model server's address changes.** The privacy review and the confirmation of
+  the links are asked again, with the reason.
+* **Viewers of the web app** no longer see the text of the privacy review, the YAML and the changes of the
+  design, descriptions and reasons in it, or constants that are not common source values.
+* **A shareable report from before is not shown in the web app** until the report is written again
+  (`omop-agent report`, or the next run). New ones leave out all text that a person or the model wrote.
+* **The mapping memory.** New projects have none until `mapping.memory_path` is uncommented. Existing
+  configurations keep theirs. Mappings that other projects recorded before the update are not used until
+  those projects record again, because nobody counted the people who had each term.
+* **The repair agent's counts** are rounded to ten, refused more often, and refused for the CDM when
+  the design takes persons from a column other than the confirmed one or loads tables with custom SQL.
+* **`privacy.min_cell_count` must be at least 1.** A configuration with 0 or less no longer loads. With 1,
+  the values of single people are shown, and the links are confirmed only when somebody accepts that warning.
+* **A source column named `omop_person` must be renamed**, because the tool uses that name. The links cannot
+  be confirmed until it is.
+* **Profiling takes two to four times as long** ([architecture.md](architecture.md#measured-performance)).
+  It runs once for each extract.
+* `--remap` asks for the review of the codes again when codes are sent that nobody has seen.
+* **Going back to an older version** drops the two new reviews from `work/approvals.json` when that version
+  writes the file, and it counts rows again.
 
 ## 2026-12-15
 

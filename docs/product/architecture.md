@@ -1,6 +1,6 @@
 # Proposed target architecture
 
-Status: **proposed**, 2026-12-23, revised 2026-12-29 (A1, A3, A9, A11 to A13, and A14 is new). [docs/architecture.md](../architecture.md) describes what exists, and [docs/decisions/](../decisions/README.md) records why. When the owner approves a decision below and it is built, its entry moves to a decision record.
+Status: **proposed**, except A6, which slice S1 built ([decision 0016](../decisions/0016-the-privacy-limit-counts-people.md)), and the parts of A2, A7, A12 and A13 that belong to the approved slice S2. 2026-12-23, revised 2026-12-29 (A1, A3, A9, A11 to A13, and A14 is new). [docs/architecture.md](../architecture.md) describes what exists, and [docs/decisions/](../decisions/README.md) records why. When the owner approves a decision below and it is built, its entry moves to a decision record.
 
 ## 1. Direction
 

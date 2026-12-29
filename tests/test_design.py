@@ -33,6 +33,7 @@ from omop_agent.models import (
 )
 from omop_agent.privacy import link_columns
 from omop_agent.workspace import Workspace
+from conftest import counted
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -69,7 +70,7 @@ def profile_from_db(conn, schemas) -> SourceProfile:
             for c in list_columns(conn, schemas.src, t)
         ]
         tables.append(TableProfile(name=t, n_rows=n, columns=cols))
-    return SourceProfile(source_type="csv", generated_at=datetime.now(timezone.utc), min_cell_count=5, tables=tables)
+    return counted(SourceProfile(source_type="csv", generated_at=datetime.now(timezone.utc), min_cell_count=5, tables=tables))
 
 
 DEMO_COLUMNS = {
@@ -91,7 +92,7 @@ def demo_profile() -> SourceProfile:
                              is_pii=name in PII, pii_reason="name" if name in PII else None)
 
     tables = [TableProfile(name=t, n_rows=10, columns=[col(c) for c in cols]) for t, cols in DEMO_COLUMNS.items()]
-    return SourceProfile(source_type="csv", generated_at=datetime.now(timezone.utc), min_cell_count=5, tables=tables)
+    return counted(SourceProfile(source_type="csv", generated_at=datetime.now(timezone.utc), min_cell_count=5, tables=tables))
 
 
 def errors(issues: list[SpecIssue]) -> list[SpecIssue]:
@@ -1595,7 +1596,7 @@ def test_a_new_draft_whose_old_answers_cannot_be_removed_does_not_start(tmp_path
     """Otherwise the old answers would stay behind for the next run to reuse."""
     from omop_agent.llm.resume import AnswerJournal
 
-    profile = SourceProfile(source_type="csv", generated_at=datetime.now(timezone.utc), min_cell_count=5, tables=[])
+    profile = counted(SourceProfile(source_type="csv", generated_at=datetime.now(timezone.utc), min_cell_count=5, tables=[]))
     cfg = ProjectConfig.model_validate(
         {"name": "t", "source": {"type": "csv", "path": str(tmp_path)}, "target": {"url": "postgresql://unused"}}
     )
@@ -1621,7 +1622,7 @@ def test_a_saved_design_whose_answers_cannot_be_removed_says_so(staged, tmp_path
 
 
 def test_design_needs_an_llm(tmp_path):
-    profile = SourceProfile(source_type="csv", generated_at=datetime.now(timezone.utc), min_cell_count=5, tables=[])
+    profile = counted(SourceProfile(source_type="csv", generated_at=datetime.now(timezone.utc), min_cell_count=5, tables=[]))
     cfg = ProjectConfig.model_validate(
         {"name": "t", "source": {"type": "csv", "path": str(tmp_path)}, "target": {"url": "postgresql://unused"}}
     )

@@ -233,7 +233,8 @@ class LLMConfig(_Base):
 class PrivacyConfig(_Base):
     """Controls what leaves the machine. Only aggregate metadata is ever sent to the LLM."""
 
-    min_cell_count: int = Field(5, description="Values seen fewer times than this are never shown to the LLM.")
+    min_cell_count: int = Field(5, ge=1, description="Values that fewer different people have are shown neither to the "
+                                "LLM nor to viewers.")
     send_values_to_llm: bool = Field(True, description="If false, the LLM sees column statistics but no values.")
     max_values_per_column: int = 25
     pii_columns: list[str] = Field(default_factory=list, description="Extra 'table.column' entries to treat as PII.")

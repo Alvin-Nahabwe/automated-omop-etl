@@ -24,6 +24,7 @@ from omop_agent.profiling.annotate import ANNOTATE_SYSTEM, annotate, heuristic_a
 from omop_agent.profiling.profiler import profile_staging, strftime_to_pg
 from omop_agent.profiling.render import render_profile_md
 from omop_agent.workspace import Workspace
+from conftest import counted, row_links
 
 DEMO_TABLES = ["clinic_visits", "deaths", "diagnoses", "individuals", "lab_results", "prescriptions", "residency_episodes"]
 
@@ -31,7 +32,7 @@ DEMO_TABLES = ["clinic_visits", "deaths", "diagnoses", "individuals", "lab_resul
 @pytest.fixture
 def demo(staged):
     conn, schemas, cfg = staged
-    return conn, schemas, cfg, profile_staging(conn, schemas, cfg)
+    return conn, schemas, cfg, profile_staging(conn, schemas, cfg, links=row_links(conn, schemas))
 
 
 def col(profile: SourceProfile, table: str, column: str) -> ColumnProfile:
@@ -59,7 +60,7 @@ def test_profile_shape_and_types(demo):
     dob = col(profile, "individuals", "dob")
     assert (dob.inferred_type, dob.date_format) == ("date", "%d/%m/%Y")
     # chronological (not lexical) range, converted to ISO
-    assert "1940-01-01" <= dob.min_value < "1950-01-01"
+    assert "1940" <= dob.min_value < "1950"  # a year: a birth date is never listed
     assert "2020-01-01" <= dob.max_value <= "2022-12-31"
 
     vd = col(profile, "clinic_visits", "visit_date")
@@ -167,7 +168,7 @@ def test_manifest_order_and_declared_types(staged):
         "individuals": {"columns": []},
         "not_staged": {"columns": []},
     }
-    profile = profile_staging(conn, schemas, cfg, manifest)
+    profile = profile_staging(conn, schemas, cfg, manifest, links=row_links(conn, schemas))
     names = [t.name for t in profile.tables]
     assert names[:2] == ["prescriptions", "individuals"]
     assert sorted(names) == DEMO_TABLES
@@ -180,7 +181,7 @@ def test_render_profile_md(demo):
     conn, schemas, cfg, profile = demo
     md = render_profile_md(profile)
     assert md.startswith("# Source data profile")
-    assert "fewer than 5 times" in md
+    assert "values that fewer than 5 people have are never listed" in md
     assert "| individuals | 400 | 8 | 3 |" in md
     for t in DEMO_TABLES:
         assert f"## {t}" in md
@@ -230,7 +231,7 @@ def test_type_inference(pg, tmp_path):
     with conn.cursor() as cur:
         cur.executemany(f"INSERT INTO {schemas.src}.cases VALUES ({', '.join(['%s'] * len(names))})", rows)
 
-    t = profile_staging(conn, schemas, cfg).table("cases")
+    t = profile_staging(conn, schemas, cfg, links=row_links(conn, schemas)).table("cases")
     assert t is not None and t.n_rows == n_rows
     for name, (_, typ, fmt) in TYPE_CASES.items():
         c = t.column(name)
@@ -248,10 +249,12 @@ def test_type_inference(pg, tmp_path):
     # fail, and the impossible date is counted as non-conforming instead of being the maximum
     bad = t.column("bad_date")
     assert (bad.inferred_type, bad.date_format) == ("date", "%d/%m/%Y")
-    assert (bad.min_value, bad.max_value) == ("2010-03-23", "2019-12-04")
+    # the ends of a range are the fifth value from each end: five rows are at or beyond them
+    valid = sorted(f"20{10 + i % 10}-{1 + i % 12:02d}-{1 + i % 28:02d}" for i in range(1, n_rows))
+    assert (bad.min_value, bad.max_value) == (valid[4], valid[-5])
     assert (bad.n_nonconforming, bad.n_partial_dates) == (1, 0)
     mostly = t.column("mostly_int")
-    assert mostly.inferred_type == "integer" and (mostly.min_value, mostly.max_value) == ("1", "59")
+    assert mostly.inferred_type == "integer" and (mostly.min_value, mostly.max_value) == ("5", "55")
 
     # the reported strftime format parses the column in PostgreSQL
     for name in ("eu_date", "us_date", "compact", "mon", "dotted", "dashed"):
@@ -354,7 +357,7 @@ def test_profiler_layouts_and_nonconforming(pg, tmp_path):
     execute(conn, f"""CREATE TABLE {schemas.src}.late AS SELECT CASE WHEN g <= {SAMPLE_VALUES + 1000}
                       THEN to_char(DATE '2015-01-01' + g % 2000, 'YYYY-MM-DD') ELSE 'pending' END AS outcome_date
                       FROM generate_series(1, {late}) g""")
-    t = profile_staging(conn, schemas, cfg).table("layouts")
+    t = profile_staging(conn, schemas, cfg, links=row_links(conn, schemas)).table("layouts")
     c = {x.name: x for x in t.columns}
     expected = {
         "stata": ("date", "%d%b%Y"), "sas": ("date", "%d%b%Y"), "sas_dt": ("datetime", "%d%b%Y:%H:%M:%S"),
@@ -370,76 +373,86 @@ def test_profiler_layouts_and_nonconforming(pg, tmp_path):
     assert {k: (x.inferred_type, x.date_format) for k, x in c.items()} == expected
     days = [date(2010 + i % 10, 1 + i % 12, 1 + i % 28) for i in range(n)]
     times = [datetime(d.year, d.month, d.day, i % 24, i % 60) for i, d in enumerate(days)]
+
+    def ends(values):  # with five rows at or beyond each
+        values = sorted(values)
+        return str(values[4]), str(values[-5])
+
     for name in ("stata", "sas", "yy"):
-        assert (c[name].min_value, c[name].max_value) == (min(days).isoformat(), max(days).isoformat()), name
+        assert (c[name].min_value, c[name].max_value) == ends(days), name
     for name in ("sas_dt", "dmy_hm", "dash_hm"):
-        assert (c[name].min_value, c[name].max_value) == (str(min(times)), str(max(times))), name
-    assert (c["tod"].min_value, c["tod"].max_value) == ("00:00:00", "23:59:00")
+        assert (c[name].min_value, c[name].max_value) == ends(times), name
+    assert (c["tod"].min_value, c["tod"].max_value) == ends(t.time() for t in times)
     # notes where the sample cannot settle the order of the fields
     assert c["yy"].format_notes == [TWO_DIGIT_YEAR_NOTE, YEAR_FIRST_NOTE]  # every year is 10..19
     assert c["yy_old"].format_notes == [TWO_DIGIT_YEAR_NOTE]
     assert c["ambiguous"].format_notes == [DAY_FIRST_NOTE] and c["ambiguous_ts"].format_notes == [DAY_FIRST_NOTE]
     assert c["excel_date"].format_notes == [EXCEL_NOTE] and c["dt_code"].format_notes == []
-    excel = (date(1899, 12, 30) + timedelta(days=43000), date(1899, 12, 30) + timedelta(days=43000 + n - 1))
+    excel = (date(1899, 12, 30) + timedelta(days=43004), date(1899, 12, 30) + timedelta(days=43000 + n - 5))
     assert (c["excel_date"].min_value, c["excel_date"].max_value) == tuple(d.isoformat() for d in excel)
 
     # partial dates are counted apart; min/max cover complete, valid dates only (DTB16)
     dob = c["dob"]
     assert (dob.n_partial_dates, dob.n_nonconforming) == (26, 7)
-    assert dob.nonconforming_shapes == [ValueFreq(value="aaaaaaa", count=6)]  # 31/02/1980 is a small cell
+    assert dob.nonconforming_shapes == [ValueFreq(value="aaaaaaa", count=6, people=6)]  # 31/02/1980 is a small cell
     assert dob.min_value >= "1950-01-01" and dob.max_value <= "1999-12-31"
     # a year alone, and a month and year, are partial dates in type inference too
     assert (c["birth_mix"].n_partial_dates, c["birth_mix"].n_nonconforming) == (40, 0)
     # ISO dates fit a day-first column (the build reads them with any template)
     mixed = c["mixed"]
-    assert mixed.n_nonconforming == 0 and (mixed.min_value, mixed.max_value) == (min(days).isoformat(),
-                                                                               max(days).isoformat())
+    assert mixed.n_nonconforming == 0 and (mixed.min_value, mixed.max_value) == ends(days)
     assert {v.value for v in mixed.value_shapes} == {"99/99/9999", "9999-99-99"}
     # a time without the seconds the format has (or with seconds it lacks) is not read; an offset
     # after it is (and is counted)
     hms = c["hms_mix"]
     assert (hms.n_nonconforming, hms.n_partial_dates) == (60, 0)
-    assert hms.tz_offsets == [ValueFreq(value="+03:00", count=20)]
+    assert hms.tz_offsets == [ValueFreq(value="+03:00", count=20, people=20)]
     assert c["tod_mix"].n_nonconforming == 100
     dmy_t = c["dmy_t"]  # a date-only layout reads a time after the date, with an offset
     assert (dmy_t.n_nonconforming, dmy_t.n_partial_dates, dmy_t.tz_offsets, dmy_t.n_rare_offsets) == (2, 0, [], 2)
     two_digit_hours = sum(i % 24 >= 10 for i in range(n))
-    assert c["dmy_hm"].value_shapes == [ValueFreq(value="99/99/9999 99:99", count=two_digit_hours),
-                                        ValueFreq(value="99/99/9999 9:99", count=n - two_digit_hours)]
+    assert c["dmy_hm"].value_shapes == [ValueFreq(value="99/99/9999 99:99", count=two_digit_hours, people=two_digit_hours),
+                                        ValueFreq(value="99/99/9999 9:99", count=n - two_digit_hours,
+                                                  people=n - two_digit_hours)]
     assert c["stata"].value_shapes == []  # one shape for every value says no more than the format
     qty = c["qty"]
-    assert (qty.n_nonconforming, qty.nonconforming_shapes) == (7, [ValueFreq(value="a/a", count=7)])
+    assert (qty.n_nonconforming, qty.nonconforming_shapes) == (7, [ValueFreq(value="a/a", count=7, people=7)])
     assert c["counts"].n_nonconforming == 0  # '101.0' is read as an integer
     assert (c["iso_slash"].n_nonconforming, c["iso_slash"].n_partial_dates) == (4, 0)
     # offsets: '+0300' is '+03:00'; the two '-05:00' are below the small-cell threshold and only counted
     odk = c["odk"]
-    assert odk.tz_offsets == [ValueFreq(value="+03:00", count=138), ValueFreq(value="Z", count=60)]
+    assert odk.tz_offsets == [ValueFreq(value="+03:00", count=138, people=138), ValueFreq(value="Z", count=60, people=60)]
     assert (odk.n_rare_offsets, odk.format_notes) == (2, [])
     assert "-05:00" not in odk.model_dump_json()
     (note,) = c["end_date"].format_notes
     assert note.startswith("50 values (25%) are one and the same date after the profile date") and "2050" not in note
-    late_col = profile_staging(conn, schemas, cfg).table("late").column("outcome_date")
+    late_col = profile_staging(conn, schemas, cfg, links=row_links(conn, schemas)).table("late").column("outcome_date")
     assert late_col.inferred_type == "string"
-    assert late_col.value_shapes == [ValueFreq(value="9999-99-99", count=SAMPLE_VALUES + 1000),
-                                     ValueFreq(value="aaaaaaa", count=9000)]
+    assert late_col.value_shapes == [ValueFreq(value="9999-99-99", count=SAMPLE_VALUES + 1000, people=SAMPLE_VALUES + 1000),
+                                     ValueFreq(value="aaaaaaa", count=9000, people=9000)]
 
     # the build reads every value as the profile says: complete, partial or not at all, and the
-    # same earliest and latest values
+    # same range (from the fifth value to the fifth from the end)
     create_etl_tables(conn, schemas)
-    etl = schemas.etl
+    etl, birth = schemas.etl, {name for name, x in c.items() if "birth" in x.withheld}
+    assert birth == {"dob", "birth_mix", "yy_old"}  # by its name, or as most of the dates are old
     for name, x in c.items():
         if x.inferred_type not in ("date", "datetime") or x.date_format is None:
             continue
         fn = "try_date" if x.inferred_type == "date" else "try_timestamp"
         tmpl = strftime_to_pg(x.date_format)
         got = fetch_all(conn, f"""SELECT
-            min({etl}.{fn}({qi(name)}, %(t)s))::text AS lo, max({etl}.{fn}({qi(name)}, %(t)s))::text AS hi,
+            (array_agg({etl}.{fn}({qi(name)}, %(t)s) ORDER BY {etl}.{fn}({qi(name)}, %(t)s)))[5]::text AS lo,
+            (array_agg({etl}.{fn}({qi(name)}, %(t)s) ORDER BY {etl}.{fn}({qi(name)}, %(t)s) DESC NULLS LAST))[5]::text AS hi,
             count(*) FILTER (WHERE {etl}.{fn}({qi(name)}, %(t)s, 'first') IS NULL AND {qi(name)} IS NOT NULL) AS nc,
             count(*) FILTER (WHERE {etl}.{fn}({qi(name)}, %(t)s, 'first') IS NOT NULL
                              AND {etl}.{fn}({qi(name)}, %(t)s) IS NULL) AS np
             FROM {schemas.src}.layouts""", {"t": tmpl})[0]
+        if name in birth:  # its range is given in whole years
+            got = {**got, "lo": x.min_value, "hi": x.max_value}
         assert got == {"lo": x.min_value, "hi": x.max_value, "nc": x.n_nonconforming, "np": x.n_partial_dates}, name
-    lo = scalar(conn, f"SELECT min(DATE '1899-12-30' + excel_date::integer)::text FROM {schemas.src}.layouts")
+    lo = scalar(conn, f"SELECT (array_agg(DATE '1899-12-30' + excel_date::integer ORDER BY excel_date::integer))[5]::text "
+                      f"FROM {schemas.src}.layouts")
     assert lo == c["excel_date"].min_value
 
 
@@ -577,7 +590,7 @@ def _hand_profile() -> SourceProfile:
         base = dict(name=name, inferred_type="string", n_rows=100, n_null=0, n_distinct=10, unique=False)
         return ColumnProfile(**{**base, **kw})
 
-    return SourceProfile(
+    return counted(SourceProfile(
         source_type="csv",
         generated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
         min_cell_count=5,
@@ -598,7 +611,7 @@ def _hand_profile() -> SourceProfile:
                 ],
             )
         ],
-    )
+    ))
 
 
 def test_privacy_filtering_hand_built_profile():
@@ -607,7 +620,7 @@ def test_privacy_filtering_hand_built_profile():
     assert "`B54`×60" in md and "`I10`×30" in md
     for leaked in ("Aisha", "Zawadi", "Q99_RARE", "`A09`×3"):
         assert leaked not in md
-    assert "2 not shown" in md  # the two small cells are counted, not listed
+    assert "not listed: 2 held by fewer than 5 people" in md  # the two small cells are counted, not listed
 
     answer = SourceAnnotations(
         tables=[TableAnnotation(table="patients", description="Patients.", grain="one per patient", person_key="patient_id")],

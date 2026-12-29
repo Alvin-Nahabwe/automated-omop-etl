@@ -376,9 +376,14 @@ def build(conn, schemas: Schemas, cfg: ProjectConfig, ws: Workspace, spec: ETLSp
 
 
 def profile(conn, schemas: Schemas, cfg: ProjectConfig) -> None:
-    """The profile stage over the sources of the merge phase (the 5M-row residency table has two
-    day-first date columns)."""
+    """The links to a person and the profile stage over the sources of the merge phase (the 5M-row
+    residency table has two day-first date columns)."""
+    from omop_agent.people import propose_links
     from omop_agent.profiling import profiler
+
+    t0 = time.time()
+    links, _ = propose_links(conn, schemas.src)
+    proposed = time.time() - t0
 
     seconds: dict[str, float] = {}
     original = profiler._profile_table
@@ -392,11 +397,13 @@ def profile(conn, schemas: Schemas, cfg: ProjectConfig) -> None:
 
     profiler._profile_table = timed
     try:
-        prof = profiler.profile_staging(conn, schemas, cfg)
+        prof = profiler.profile_staging(conn, schemas, cfg, links=links)
     finally:
         profiler._profile_table = original
     conn.rollback()
     print("\n### profile")
+    print(f"links to a person proposed in {proposed:.1f} s: "
+          + ", ".join(f"{name} {chosen.link}" for name, chosen in links.tables.items()))
     for tp in prof.tables:
         print(f"{tp.name}: {tp.n_rows:,} rows, {len(tp.columns)} columns, {seconds.get(tp.name, 0):.1f} s")
 

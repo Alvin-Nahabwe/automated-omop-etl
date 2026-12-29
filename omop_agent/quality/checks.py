@@ -1360,7 +1360,8 @@ def _ordinal(n: int) -> str:
 
 
 def release_date_text(st: dict[str, Any]) -> str:
-    """How the merge step's statistics ``st`` got the release date, e.g. '2023-12-31 (configured)'."""
+    """How the merge step's statistics ``st`` got the release date, e.g. '2023-12-31 (configured)';
+    the month of a derived one."""
     release = st.get("release_date")
     if release is None:
         return "none (no episodes)"
@@ -1368,6 +1369,7 @@ def release_date_text(st: dict[str, Any]) -> str:
         return f"{release} (configured: cdm_source.source_release_date)"
     closed = int(st.get("closed_episodes") or 0)
     k = release_rank(closed)
+    release = release[:7]  # it is the exit date of one record
     if closed >= k:
         return f"{release} (derived: the {_ordinal(k)} latest exit date of the valid closed episodes)"
     return f"{release} (derived: too few closed episodes for a robust exit date, so a late start date)"

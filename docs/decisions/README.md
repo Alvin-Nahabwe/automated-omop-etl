@@ -14,12 +14,14 @@ say why it is that way.
 | [0006](0006-database-decides-what-spec-sql-reads.md) | PostgreSQL decides what spec SQL reads and calls | 2026-12-09 | Accepted, extended 2026-12-10 and 2026-12-14 |
 | [0007](0007-key-grammar.md) | Person and visit keys are written in a small grammar | 2026-12-10 | Accepted |
 | [0008](0008-database-error-redaction.md) | Database errors sent to a model are withheld when in doubt | 2026-12-10 | Accepted |
-| [0009](0009-sharing-remembered-descriptions.md) | A remembered description is shared only under its own project's privacy rules | 2026-12-09 | Accepted, extended 2026-12-14 |
+| [0009](0009-sharing-remembered-descriptions.md) | A remembered description is shared only under its own project's privacy rules | 2026-12-09 | Accepted, extended 2026-12-14 and by 0016 |
 | [0010](0010-repair-edits-are-counted-after-the-run.md) | The repair agent's edits are counted once, after its run | 2026-12-14 | Accepted |
 | [0011](0011-model-server-credentials.md) | A model server's credentials are sent only over https or to this machine | 2026-12-09 | Accepted |
 | [0012](0012-sign-in-limit-and-device-cookie.md) | A sign-in lockout spares the browser the account last used | 2026-12-09 | Accepted |
 | [0013](0013-web-data-files.md) | The web app refuses data files it cannot trust and never replaces them | 2026-12-10 | Accepted, extended 2026-12-14 |
-| [0014](0014-what-viewers-and-shared-reports-show.md) | Viewers and shared reports see no text that can quote a record | 2026-12-10 | Accepted, extended 2026-12-15 |
+| [0014](0014-what-viewers-and-shared-reports-show.md) | Viewers and shared reports see no text that can quote a record | 2026-12-10 | Accepted, extended 2026-12-15 and by 0016 |
+| [0015](0015-direction-and-first-slices.md) | A reviewed workspace for one institution, built in slices | 2026-12-29 | Accepted |
+| [0016](0016-the-privacy-limit-counts-people.md) | The privacy limit counts people, by links that a person confirms | 2026-12-29 | Accepted |
 
 ## Adding a record
 

@@ -11,8 +11,8 @@ exact value is never stored.
 
 The report lists source codes and terms, rare ones included, because reviewers need them to
 check mappings; it says so at the top. ``build_report(..., shareable=True)`` writes a copy
-(``report.shareable.md`` / ``.html``) in which every source term seen fewer than
-``min_cell_count`` times is replaced by ``<withheld>``.
+(``report.shareable.md`` / ``.html``) in which every source term that fewer
+than ``min_cell_count`` people have is replaced by ``<withheld>``, and prose is left out.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from importlib import resources
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, TypeVar
 
 import jinja2
@@ -39,7 +40,11 @@ from ..design.render import build_rules, eras_text
 from ..etl.compiler import derived_era_tables, era_status, key_sources, step_label
 from ..etl.policies import ROW_SITE, WHERE_SITE
 from ..etl.routing import ROUTE_PREPARE
-from ..privacy import apply_overrides, small_count, suppress_small_cells
+from ..literals import Masks, mask_spec
+from ..lookalike import looks_like
+from ..outside import count_pair, masks_for, small_counts_withheld, withhold_small
+from ..people import RULE
+from ..privacy import apply_overrides, common, small_count, suppress_small_cells
 from ..profiling.render import rare_offsets
 from ..models import (
     CheckResult,
@@ -70,7 +75,7 @@ TOP_CONCEPT_FIELDS = {
     "observation": "observation_concept_id",
     "visit_occurrence": "visit_concept_id",
 }
-PIPELINE_STAGES = ["profile", "annotate", "vocab_load", "design", "vocab_map", "build", "quality", "report"]
+PIPELINE_STAGES = ["staging", "profile", "annotate", "vocab_load", "design", "vocab_map", "build", "quality", "report"]
 FAILED_STATUSES = {"failed", "error", "errored"}
 UNFINISHED_STATUSES = {"running", "awaiting_review", "pending"}
 OK_STATUSES = {"done", "passed", "ok", "success", "succeeded", "complete", "completed", "approved"}
@@ -86,17 +91,19 @@ VALUE_CATEGORIES = [
 ]
 MAX_REVIEW_ROWS = 100
 MAX_UNMATCHED_SHOWN = 5
-WITHHELD = "<withheld>"
 CONFIDENTIAL_NOTICE = (
     "This report contains source codes and terms, including rare ones, needed for mapping review. "
     "Share it only within your data-governance boundary."
 )
 SHAREABLE_NOTICE = (
-    "Source codes and terms seen fewer than {n} times are replaced by \"<withheld>\". Frequent source codes "
-    "and terms are still listed. Some tables show counts below {n} as \"<{n}\", but totals, differences and the "
-    "data-quality counts are exact, so a small count can often be worked out from them. Check the report against "
-    "your data-sharing rules before sharing it."
+    "Source codes, terms and concepts that fewer than {n} different people have are left out or replaced by "
+    "\"<withheld>\"; more common ones are listed. Counts from 1 to {n_1} are shown as \"<{n}\". Texts that people or "
+    "the model wrote (descriptions, reasons, notes, questions) are left out. The numbers of rows of whole tables are "
+    "exact, so a small number of rows lost between two tables can still be worked out. Check the report against your "
+    "data-sharing rules before sharing it."
 )
+# In the shareable report's page, so that one written under an earlier rule is not taken for it.
+RULE_MARK = f'<meta name="omop-agent-counts" content="{RULE}">'
 
 
 # --------------------------------------------------------------------------------------
@@ -383,8 +390,9 @@ def _relative(v: Any, root: Path) -> Any:
 
 def _timeline(stages: dict[str, dict[str, Any]], audit: list[dict[str, Any]], root: Path) -> dict[str, Any]:
     known = PIPELINE_STAGES + [s for s in STAGES if s not in PIPELINE_STAGES]
-    if "privacy" in stages:  # only projects whose prompts leave your servers have this review step
-        known.insert(known.index("profile") + 1, "privacy")
+    for gate, before in (("people", "profile"), ("privacy", "annotate"), ("codes", "vocab_map")):
+        if gate in stages:  # a review step a run stopped at
+            known.insert(known.index(before), gate)
     extra = sorted((s for s in stages if s not in known), key=lambda s: str(stages[s].get("at", "")))
     rows = []
     for name in known + extra:
@@ -443,11 +451,16 @@ def _reviews(
     rows: list[dict[str, Any]] = []
     caveats: list[str] = []
     for stage, label in GATES.items():
-        if stage == "privacy" and not sends:
-            rows.append({"gate": label, "state": "not needed", "by": "", "at": "", "note": not_needed_reason(cfg),
-                         "last_pass": ""})
-            continue
+        why_not = not_needed_reason(cfg) if stage in ("privacy", "codes") and not sends else None
         g = gate_state(ws, stage)
+        if why_not is None and stage == "codes" and not g.ready and not g.unreadable:
+            if any(e.get("event") == "codes_review_not_needed" for e in audit):
+                why_not = "every code sent for mapping was in the privacy review"
+            elif decisions is None:
+                why_not = "no codes have been sent for mapping"
+        if why_not is not None:
+            rows.append({"gate": label, "state": "not needed", "by": "", "at": "", "note": why_not, "last_pass": ""})
+            continue
         a = g.approval
         rows.append({
             "gate": label,
@@ -459,13 +472,20 @@ def _reviews(
         })
         if not g.ready or g.current:
             continue
-        if stage == "privacy":
+        if stage == "people":
+            caveats.append("the link from each source table to a person, which decides what is withheld, is "
+                           f"{g.label}")
+        elif stage == "privacy":
             caveats.append("data was sent to the model without an approved privacy review of the current profile")
+        elif stage == "codes":
+            caveats.append("source codes that nobody had approved were sent to the model for mapping")
         elif stage == "design":
             why = f": {len(applied)} automatic repair(s) changed it after review" if g.approval and applied else ""
             caveats.append(f"the ETL design this CDM was built from is {g.label}{why}")
-        else:
+        elif stage == "vocab_map":
             caveats.append(f"the code mappings used are {g.label}")
+        else:
+            raise ValueError(f"no caveat for the review gate '{stage}'")
     if decisions is not None and cfg.mapping.use_unchecked_in_etl:
         n = sum(1 for d in decisions if d.status == "UNCHECKED" and d.target_concept_id)
         if n:
@@ -474,7 +494,7 @@ def _reviews(
 
 
 def _freq_text(values: list[ValueFreq], k: int) -> str:
-    kept, _ = suppress_small_cells(list(values), k)  # defensive: the profile lists none seen fewer than k times
+    kept, _ = suppress_small_cells(list(values), k)  # defensive: the profile lists none that fewer than k people have
     return ", ".join(f"{v.value} ×{fmt_int(v.count)}" for v in kept)
 
 
@@ -502,12 +522,12 @@ def _reading(table: str, c: ColumnProfile, k: int) -> dict[str, Any] | None:
 
 
 def _source_section(
-    profile: SourceProfile, annotations: SourceAnnotations | None, min_cell_count: int = 0,
+    profile: SourceProfile, annotations: SourceAnnotations | None, min_cell_count: int = 0, shareable: bool = False,
 ) -> dict[str, Any]:
     """The source profile section. Small counts are suppressed at the stricter of the profile's
     threshold and the project's current ``min_cell_count`` (as ``privacy.llm_view`` does): a
     threshold raised after profiling applies at once, without profiling again."""
-    ann = {t.table: t for t in annotations.tables} if annotations else {}
+    ann = {t.table: t for t in annotations.tables} if annotations and not shareable else {}
     k = max(profile.min_cell_count, min_cell_count)
     tables, pii, reading = [], [], []
     for t in profile.tables:
@@ -515,7 +535,7 @@ def _source_section(
         tables.append(
             {
                 "name": t.name,
-                "n_rows": t.n_rows,
+                "n_rows": small_cell(t.n_rows, k)["display"] if shareable else t.n_rows,
                 "n_columns": len(t.columns),
                 "n_pii": sum(c.is_pii for c in t.columns),
                 "description": a.description if a else "",
@@ -584,14 +604,29 @@ def _design_section(spec: ETLSpec) -> dict[str, Any]:
         "custom_sql": [{"name": c.name, "target": c.target_table, "rationale": c.rationale} for c in spec.custom_sql],
         "assumptions": list(spec.assumptions),
         "open_questions": list(spec.open_questions),
+        "left_out": "",  # what the shareable report leaves out of this section
     }
 
 
-def _term(value: Any, count: int | None, min_cell_count: int, shareable: bool) -> Any:
-    """A source code or term for display: withheld in a shareable report when it is rare."""
-    if shareable and (count is None or count < min_cell_count):
-        return WITHHELD
-    return value
+def _records(mapped: int | None, records: int | None, k: int, shareable: bool) -> dict[str, Any]:
+    """How many of the records are mapped, for display."""
+    if not shareable or mapped is None or records is None:
+        return {"records": records, "records_mapped": mapped, "pct": _ratio(mapped, records)}
+    a, b = count_pair(mapped, records, k)
+    return {"records": b, "records_mapped": a, "pct": _ratio(a, b) if isinstance(a, int) and isinstance(b, int) else None}
+
+
+def _unmatched(values: list[dict[str, Any]], k: int, shareable: bool) -> str:
+    """The codes a vocabulary lacks. In the shareable report, the common ones."""
+    shown = [v for v in values if not shareable or common(
+        SimpleNamespace(people=_int(v.get("people")), looks_like=looks_like(str(v.get("value") or ""))), k)]
+    texts = [f"{v.get('value')} ({small_cell(_int(v.get('count')), k)['display']})" for v in shown[:MAX_UNMATCHED_SHOWN]]
+    more = len(values) - len(texts)
+    return ", ".join(texts) + (f" +{more} more" if more and texts else f"{more} withheld" if more else "")
+
+
+# the most frequent unmatched codes at the end of a vocabulary check's issue, which the coverage table lists
+_ISSUE_CODES = re.compile(r"; most frequent unmatched codes: .*", re.S)
 
 
 def _vocab_section(ev: dict[str, Any], min_cell_count: int, shareable: bool = False) -> dict[str, Any]:
@@ -624,16 +659,9 @@ def _vocab_section(ev: dict[str, Any], min_cell_count: int, shareable: bool = Fa
                 "distinct_codes": _int(c.get("distinct_codes")),
                 "codes_found": _int(c.get("codes_found")),
                 "codes_mapped": _int(c.get("codes_mapped_to_standard")),
-                "records": records,
-                "records_mapped": mapped,
-                "pct": _ratio(mapped, records),
+                **_records(mapped, records, min_cell_count, shareable),
                 "error": _short(c["error"], 300) if c.get("error") else "",
-                "unmatched": ", ".join(
-                    f"{_term(u.get('value'), _int(u.get('count')), min_cell_count, shareable)} "
-                    f"({small_cell(_int(u.get('count')), min_cell_count)['display']})"
-                    for u in unmatched[:MAX_UNMATCHED_SHOWN]
-                )
-                + (f" +{len(unmatched) - MAX_UNMATCHED_SHOWN} more" if len(unmatched) > MAX_UNMATCHED_SHOWN else ""),
+                "unmatched": _unmatched(unmatched, min_cell_count, shareable),
             }
         )
     return {
@@ -642,7 +670,8 @@ def _vocab_section(ev: dict[str, Any], min_cell_count: int, shareable: bool = Fa
         "required": required,
         "n_missing": sum(not r["present"] for r in required),
         "coverage": coverage,
-        "issues": [_redact_issue(i) for i in _strs(ev.get("issues"))] if shareable else _strs(ev.get("issues")),
+        "issues": [_redact_issue(_ISSUE_CODES.sub("", i)) for i in _strs(ev.get("issues"))] if shareable
+        else _strs(ev.get("issues")),
     }
 
 
@@ -656,7 +685,8 @@ def _redact_issue(text: str) -> str:
     return f"{m.group(1)}: {_redact_stored(m.group(2))}" if m else text
 
 
-def _mapping_row(name: str, ds: list[MappingDecision], include_unchecked: bool = True) -> dict[str, Any]:
+def _mapping_row(name: str, ds: list[MappingDecision], include_unchecked: bool = True, k: int = 5,
+                 shareable: bool = False) -> dict[str, Any]:
     status = Counter(d.status for d in ds)
     records = sum(d.frequency for d in ds)
     # Records whose term is actually written to source_to_concept_map (what reaches the CDM):
@@ -672,9 +702,7 @@ def _mapping_row(name: str, ds: list[MappingDecision], include_unchecked: bool =
         "rejected": status["REJECTED"],
         "unmapped": sum(1 for d in ds if not d.target_concept_id),
         "suppressed": sum(1 for d in ds if d.method == "suppressed"),
-        "records": records,
-        "records_mapped": mapped,
-        "pct": _ratio(mapped, records),
+        **_records(mapped, records, k, shareable),
     }
 
 
@@ -686,13 +714,14 @@ def _mapping_section(decisions: list[MappingDecision], cfg: ProjectConfig, share
         (d for d in decisions if d.status in ("UNCHECKED", "FLAGGED")),
         key=lambda d: (d.status != "FLAGGED", -d.frequency, d.source_vocabulary_id, d.source_code),
     )
-    mcc = cfg.privacy.min_cell_count
+    mcc, unchecked = cfg.privacy.min_cell_count, cfg.mapping.use_unchecked_in_etl
+    shown = [d for d in pending if not shareable or common(d, mcc)]
     review = [
         {
             "status": d.status,
             "vocabulary": d.source_vocabulary_id,
-            "code": _term(d.source_code, d.frequency, mcc, shareable),
-            "name": _term(d.source_name, d.frequency, mcc, shareable),
+            "code": d.source_code,
+            "name": d.source_name,
             "frequency": small_cell(d.frequency, mcc)["display"],
             "concept": (
                 f"{d.target_concept_id} {d.target_concept_name or ''}".strip() if d.target_concept_id else "none (0)"
@@ -701,12 +730,13 @@ def _mapping_section(decisions: list[MappingDecision], cfg: ProjectConfig, share
             "confidence": f"{d.confidence:.2f}",
             "method": d.method,
         }
-        for d in pending[:MAX_REVIEW_ROWS]
+        for d in shown[:MAX_REVIEW_ROWS]
     ]
     return {
-        "vocabularies": [_mapping_row(k, groups[k], cfg.mapping.use_unchecked_in_etl) for k in sorted(groups)],
-        "totals": _mapping_row("all", decisions, cfg.mapping.use_unchecked_in_etl),
+        "vocabularies": [_mapping_row(v, groups[v], unchecked, mcc, shareable) for v in sorted(groups)],
+        "totals": _mapping_row("all", decisions, unchecked, mcc, shareable),
         "review": review,
+        "review_withheld": len(pending) - len(shown),  # the concept of a rare code tells what the code is
         "review_total": len(pending),
         "use_unchecked_in_etl": cfg.mapping.use_unchecked_in_etl,
     }
@@ -758,7 +788,10 @@ def _period_stats(s: TableLoadResult, count: Callable[[int], str]) -> str:
 
     if s.kind == "merge" and "episodes" in st:
         how = "configured" if st.get("configured") else "derived"
-        closed = f", closed at {st['release_date']} ({how})" if st.get("release_date") else ""
+        # a date the build derived is the exit date of one record
+        when = st.get("release_date")
+        when = when if not when or st.get("configured") else when[:7]
+        closed = f", closed at {when} ({how})" if when else ""
         if n("open_closed_at_death"):
             closed += f" or at death ({count(n('open_closed_at_death'))})"
         return (f"{count(n('episodes'))} episodes → {count(n('inserted'))} periods "
@@ -857,13 +890,16 @@ def _etl_section(run: ETLRunResult, min_cell_count: int = 5, shareable: bool = F
     def count(n: int) -> str:  # counts in (0, min_cell_count) are withheld in the shareable report
         return small_cell(n, min_cell_count)["display"] if shareable else fmt_int(n)
 
+    def rows(n: int | None) -> Any:
+        return count(n) if shareable and n is not None and 0 < n < min_cell_count else n
+
     steps = [
         {
             "table": _step_table(s),
             "step": s.step,
             # route steps load nothing (see "moved"), id-map and pruning steps write the id maps only
-            "rows": None if s.kind in ("route", "id_map", "prune") or s.skipped else s.rows_inserted,
-            "source_rows": s.source_rows,
+            "rows": None if s.kind in ("route", "id_map", "prune") or s.skipped else rows(s.rows_inserted),
+            "source_rows": rows(s.source_rows),
             "retention": _retention(s) if s.error is None and not s.skipped else None,
             # the Statistics column: one row per key, the merge or fill, the records moved, what a derived
             # step reads, or the keys an id-map step numbered or retired
@@ -931,14 +967,21 @@ def _tally(results: list[CheckResult], key: Callable[[CheckResult], str], order:
 
 def _dq_section(
     dq: DQReport, cfg: ProjectConfig, derived: set[str] | frozenset[str] = frozenset(),
-    not_built: dict[str, str] | None = None,
+    not_built: dict[str, str] | None = None, shareable: bool = False,
 ) -> dict[str, Any]:
     """The data-quality results. The failures on the era tables the build derived (``derived``) are
     listed apart, under the event table each derives from: they follow the condition and drug
     records, whose own checks come first, and are never sent to the repair agent. An era table
     whose step failed or was skipped (``not_built``: table -> why) fails its checks for that reason,
     which its group says instead."""
-    blocking_sev = set(cfg.quality.blocking_severities)
+    blocking_sev, k = set(cfg.quality.blocking_severities), cfg.privacy.min_cell_count
+
+    def name(r: CheckResult) -> str:
+        """The check's key; in the shareable report without the concept a check of one concept is about,
+        which can be a diagnosis that few people have."""
+        if not shareable or r.concept_id is None:
+            return r.key
+        return r.model_copy(update={"concept_id": None}).key + ".(concept withheld)"
 
     def is_blocking(r: CheckResult) -> bool:
         if r.not_applicable or not (r.failed or r.error):
@@ -947,21 +990,36 @@ def _dq_section(
         return r.severity in blocking_sev or any(b == r.key or b.startswith(r.key + " (") for b in dq.blocking_failures)
 
     def row(r: CheckResult) -> dict[str, Any]:
+        violated, of, pct = r.num_violated_rows, r.num_denominator_rows, _violated_pct(r)
+        description = r.description
+        if shareable:
+            violated, of = count_pair(violated, of, k)  # type: ignore[assignment]
+            pct = pct if isinstance(violated, int) and isinstance(of, int) else None  # type: ignore[assignment]
+            description = "" if r.concept_id is not None else small_counts_withheld(description, k)
         return {
-            "key": r.key,
+            "key": name(r),
             "level": r.check_level,
             "severity": r.severity,
             "category": r.category,
-            "violated": r.num_violated_rows,
-            "denominator": r.num_denominator_rows,
-            "pct": _violated_pct(r),
+            "violated": violated,
+            "denominator": of,
+            "pct": pct,
             "threshold": f"{r.threshold_pct:g}%",
-            "description": r.description,
+            "description": description,
             "blocking": is_blocking(r),
         }
 
     failed = [r for r in dq.results if r.failed and not r.error and not r.not_applicable]
     failed.sort(key=lambda r: (not is_blocking(r), SEVERITIES.index(r.severity), -_violated_pct(r), r.key))
+    def problem(text: str) -> str:  # one line per blocking problem, which starts with the check's key
+        if not shareable:
+            return _short(text, 400)
+        for r in dq.results:
+            if r.concept_id is not None and text.startswith(r.key + " ("):
+                text = name(r) + text[len(r.key):]
+                break
+        return small_counts_withheld(_short(text, 400), k)
+
     eras = [{"table": t, "source": DERIVED_ERAS[t], "failed": [row(r) for r in failed if r.table == t],
              "not_built": (not_built or {}).get(t)}
             for t in DERIVED_ERAS if t in derived]
@@ -977,11 +1035,11 @@ def _dq_section(
         # the failures on each era table the build derived, under its event table
         "derived_failed": [g for g in eras if g["failed"]],
         "errors": [
-            {"key": r.key, "severity": r.severity, "error": _short(r.error, 600), "blocking": is_blocking(r)}
+            {"key": name(r), "severity": r.severity, "error": _short(r.error, 600), "blocking": is_blocking(r)}
             for r in dq.results
             if r.error
         ],
-        "blocking_failures": [_short(b, 400) for b in dq.blocking_failures],
+        "blocking_failures": [problem(b) for b in dq.blocking_failures],
         "n_blocking": len(dq.blocking_failures) or sum(is_blocking(r) for r in dq.results),
     }
 
@@ -1062,19 +1120,21 @@ def _repair_events(audit: list[dict[str, Any]], shareable: bool = False) -> list
 def _repairs_section(actions: list[RepairAction] | None, events: list[dict[str, Any]],
                      shareable: bool = False) -> dict[str, Any] | None:
     """The repair agent's edits and runs. An edit that was not applied (dropped after its agent run,
-    undone after its build, or not kept after a stop) is marked so; the shareable report leaves out
-    its expression and its rationale, which can repeat it."""
+    undone after its build, or not kept after a stop) is marked so; the shareable report says where each
+    edit was and leaves out its expression and its rationale."""
     if actions is None and not events:
         return None
     by_iter: dict[int, list[dict[str, str]]] = defaultdict(list)
     for a in actions or []:
-        withheld = shareable and a.reverted
-        change = "not applied" if withheld else (f"not applied: {a.change}" if a.reverted else a.change)
+        if shareable:
+            change = "not applied" if a.reverted else "applied"
+        else:
+            change = f"not applied: {a.change}" if a.reverted else a.change
         by_iter[a.iteration].append(
             {
                 "target": f"{a.target_table}.{a.target_field}" if a.target_field else f"{a.target_table}.*",
                 "change": change,
-                "rationale": "" if withheld else a.rationale,
+                "rationale": "" if shareable else a.rationale,
                 "trigger": a.trigger,
             }
         )
@@ -1136,8 +1196,9 @@ def _llm_section(cfg: ProjectConfig, ws: Workspace, audit: list[dict[str, Any]])
 
 def _next_steps(
     verdict: str,
-    spec: dict[str, Any] | None,
-    notes: list[str],
+    has_spec: bool,
+    n_questions: int,
+    n_notes: int,
     mapping: dict[str, Any] | None,
     etl: dict[str, Any] | None,
     dq: dict[str, Any] | None,
@@ -1157,12 +1218,11 @@ def _next_steps(
                 "done": n == 0,
             }
         )
-    n_q = len(spec["open_questions"]) if spec else 0
     steps.append(
         {
-            "text": f"Answer the {n_q} open design question(s) in etl_spec.yaml and the {len(notes)} data-owner "
+            "text": f"Answer the {n_questions} open design question(s) in etl_spec.yaml and the {n_notes} data-owner "
             "note(s) from the profile interpretation; update the spec where the answers change it.",
-            "done": spec is not None and n_q == 0 and not notes,
+            "done": has_spec and n_questions == 0 and not n_notes,
         }
     )
     n_err = etl["n_blocking_errors"] if etl else 0
@@ -1246,7 +1306,8 @@ def _derived_eras(run: ETLRunResult | None, spec: ETLSpec | None) -> set[str]:
 
 
 def characterize_cdm(
-    conn: psycopg.Connection, schemas: Schemas, min_cell_count: int = 5, release_basis: str | None = None
+    conn: psycopg.Connection, schemas: Schemas, min_cell_count: int = 5, release_basis: str | None = None,
+    shareable: bool = False, people_issue: str | None = None,
 ) -> dict[str, Any]:
     """Summarise the loaded CDM: record counts, demographics, observation time, top concepts.
 
@@ -1255,6 +1316,10 @@ def characterize_cdm(
     that date (``release_basis``: 'configured' or 'derived', from the merge step; None: unknown).
     Every count in (0, min_cell_count) is returned as ``<min_cell_count`` with ``count=None``;
     distribution statistics over fewer than ``min_cell_count`` records are withheld.
+    With ``shareable``, a group (a concept, a gender, a decade of birth) that fewer than
+    ``min_cell_count`` persons have is left out, with others where the total would give it
+    (``outside.withhold_small``), and so are all of them when the CDM's persons cannot be taken for the
+    people the owner confirmed (``people_issue``: why).
     Queries that fail (e.g. a missing table) are listed in ``errors`` and skipped.
     """
     errors: list[str] = []
@@ -1265,7 +1330,7 @@ def characterize_cdm(
             with conn.transaction():
                 return fetch_all(conn, sql, params)
         except psycopg.Error as e:
-            errors.append(f"{what}: {short_error(e)}")
+            errors.append(f"{what}: {type(e).__name__ if shareable else short_error(e)}")
             return None
 
     def cell(n: Any) -> dict[str, Any]:
@@ -1282,30 +1347,23 @@ def characterize_cdm(
     }
     has_concept = (schemas.vocab, "concept") in existing
 
-    def by_concept(what: str, table: str, field: str, limit: int | None = None) -> list[dict[str, Any]]:
-        if has_concept:
-            sql = (
-                f"SELECT t.{qi(field)} AS concept_id, c.concept_name, COUNT(*) AS n FROM {cdm}.{qi(table)} t "
-                f"LEFT JOIN {vocab}.concept c ON c.concept_id = t.{qi(field)} GROUP BY 1, 2 ORDER BY n DESC, 1"
-            )
-        else:
-            sql = (
-                f"SELECT {qi(field)} AS concept_id, NULL AS concept_name, COUNT(*) AS n FROM {cdm}.{qi(table)} "
-                "GROUP BY 1 ORDER BY n DESC, 1"
-            )
-        if limit:
-            sql += f" LIMIT {int(limit)}"
-        rows = q(what, sql) or []
-        return _add_bars(
-            [
-                {
-                    "concept_id": r["concept_id"],
-                    "concept_name": _concept_label(r["concept_id"], r["concept_name"]),
-                    **cell(r["n"]),
-                }
-                for r in rows
-            ]
-        )
+    def groups(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+        """The groups to show, each with its count's cell, and how many are left out."""
+        withheld = 0
+        if shareable:
+            rows, withheld = ([], len(rows)) if people_issue else withhold_small(rows, min_cell_count)
+        return [{**{x: y for x, y in r.items() if x not in ("n", "people")}, **cell(r["n"])} for r in rows], withheld
+
+    def by_concept(what: str, table: str, field: str, limit: int | None = None) -> tuple[list[dict[str, Any]], int]:
+        name = "c.concept_name" if has_concept else "NULL"
+        join = f" LEFT JOIN {vocab}.concept c ON c.concept_id = t.{qi(field)}" if has_concept else ""
+        # the shareable report needs every group, to know what the total gives away
+        found = q(what, f"SELECT t.{qi(field)} AS concept_id, {name} AS concept_name, COUNT(*) AS n, "
+                        f"COUNT(DISTINCT t.person_id) AS people FROM {cdm}.{qi(table)} t{join} GROUP BY 1, 2 "
+                        "ORDER BY n DESC, 1" + (f" LIMIT {int(limit)}" if limit and not shareable else ""))
+        rows, withheld = groups([{**r, "concept_name": _concept_label(r["concept_id"], r["concept_name"])}
+                                 for r in found or []])
+        return _add_bars(rows[:limit]), withheld
 
     # record counts, in load order
     spec = load_cdm_spec()
@@ -1322,19 +1380,18 @@ def characterize_cdm(
 
     gender: list[dict[str, Any]] = []
     decades: list[dict[str, Any]] = []
+    gender_withheld = decades_withheld = 0
     if counts.get("person"):
-        gender = by_concept("persons by gender", "person", "gender_concept_id")
+        gender, gender_withheld = by_concept("persons by gender", "person", "gender_concept_id")
         rows = q(
             "year of birth",
-            f"SELECT (year_of_birth / 10) * 10 AS decade, COUNT(*) AS n FROM {cdm}.person "
-            "GROUP BY 1 ORDER BY 1 NULLS LAST",
+            f"SELECT (year_of_birth / 10) * 10 AS decade, COUNT(*) AS n, COUNT(*) AS people "
+            f"FROM {cdm}.person GROUP BY 1 ORDER BY 1 NULLS LAST",
         )
-        decades = _add_bars(
-            [
-                {"decade": f"{r['decade']}s" if r["decade"] is not None else "unknown", **cell(r["n"])}
-                for r in rows or []
-            ]
-        )
+        decades, decades_withheld = groups([
+            {"decade": f"{r['decade']}s" if r["decade"] is not None else "unknown", "n": r["n"], "people": r["people"]}
+            for r in rows or []])
+        _add_bars(decades)
 
     obs: dict[str, Any] | None = None
     if counts.get("observation_period"):
@@ -1350,12 +1407,16 @@ def characterize_cdm(
         if rows:
             r = rows[0]
             enough = int(r["n"]) >= min_cell_count
+            ends = enough
+            if shareable:  # an end of the distribution is one person's when few are beyond it
+                enough = int(r["persons"]) >= min_cell_count and not people_issue
+                ends = enough and int(r["persons"]) >= 10 * min_cell_count
             obs = {
                 "periods": cell(r["n"])["display"],
                 "persons": cell(r["persons"])["display"],
                 "median_days": round(r["p50"]) if enough and r["p50"] is not None else None,
-                "p10_days": round(r["p10"]) if enough and r["p10"] is not None else None,
-                "p90_days": round(r["p90"]) if enough and r["p90"] is not None else None,
+                "p10_days": round(r["p10"]) if ends and r["p10"] is not None else None,
+                "p90_days": round(r["p90"]) if ends and r["p90"] is not None else None,
                 "suppressed": not enough,
             }
             release = (f"(SELECT source_release_date FROM {cdm}.cdm_source LIMIT 1)" if counts.get("cdm_source")
@@ -1373,15 +1434,17 @@ def characterize_cdm(
                 obs |= {
                     "multi_period_persons": cell(r["multi"])["display"],
                     "ending_at_release": cell(r["at_release"])["display"],
-                    "release_date": r["release_date"],
+                    # one the build derived is the exit date of one record
+                    "release_date": r["release_date"] if not shareable or release_basis == "configured"
+                    else (r["release_date"] or "")[:7] or None,
                     "release_basis": release_basis,
                 }
 
-    top = [
-        {"table": t, "field": f, "rows": by_concept(f"top concepts in {t}", t, f, limit=10)}
-        for t, f in TOP_CONCEPT_FIELDS.items()
-        if counts.get(t)
-    ]
+    top = []
+    for t, f in TOP_CONCEPT_FIELDS.items():
+        if counts.get(t):
+            rows, withheld = by_concept(f"top concepts in {t}", t, f, limit=10)
+            top.append({"table": t, "field": f, "rows": rows, "withheld": withheld})
 
     vocab_version = None
     if (schemas.vocab, "vocabulary") in existing:
@@ -1404,8 +1467,11 @@ def characterize_cdm(
         "cdm_source": cdm_source,
         "record_counts": record_counts,
         "persons": cell(counts.get("person"))["display"] if counts.get("person") else None,
+        "people_issue": people_issue if shareable else None,
         "gender": gender,
+        "gender_withheld": gender_withheld,
         "birth_decades": decades,
+        "decades_withheld": decades_withheld,
         "observation_period": obs,
         "top_concepts": top,
         "errors": errors,
@@ -1426,8 +1492,7 @@ def collect_report_data(
 ) -> dict[str, Any]:
     """Gather everything the report shows into one plain dict (the templates' only input).
 
-    With ``shareable``, source codes and terms seen fewer than ``min_cell_count`` times are
-    replaced by ``<withheld>`` (mapping review table, unmatched codes).
+    With ``shareable``, it holds what people outside the review circle may see (``outside.py``).
     """
     problems: list[str] = []
     schemas = schemas or Schemas.from_config(cfg.target)
@@ -1443,28 +1508,36 @@ def collect_report_data(
     repairs = _load(ws.repairs_json, _model_list(RepairAction), problems)
     stages = _read_state(ws, problems)
     audit = _read_audit(ws, problems)
+    # what is left to do is counted before anything is left out
+    n_questions, n_notes = len(spec.open_questions) if spec else 0, len(annotations.notes) if annotations else 0
+    masks, people_issue, left_out = Masks({}), "the ETL design cannot be read", ""
     if shareable:  # before any section reads them
         stages, audit = _withhold_model_errors(stages, audit)
+        masks = masks_for(ws, cfg.privacy)
+        if spec is not None:
+            people_issue = _people_issue(cfg, ws, spec)
+            left_out = _left_out(spec)
+            spec = mask_spec(spec, masks)
 
     cdm: dict[str, Any] | None = None
     cdm_note = "No database connection was given, so the loaded CDM was not characterised."
     if conn is not None:
         try:
-            cdm = characterize_cdm(conn, schemas, mcc, _release_basis(etl_run))
+            cdm = characterize_cdm(conn, schemas, mcc, _release_basis(etl_run), shareable, people_issue)
         except psycopg.Error as e:
-            cdm_note = f"CDM characterisation failed: {short_error(e)}"
+            cdm_note = f"CDM characterisation failed: {type(e).__name__ if shareable else short_error(e)}"
 
     verdict, reasons, verdict_notes = _verdict(dq, etl_run, stages)
     from ..etl.runner import OLDER_BUILD_NOTE, built_by_older_version
 
     older_build = OLDER_BUILD_NOTE[0].upper() + OLDER_BUILD_NOTE[1:] + "." if built_by_older_version(etl_run) else ""
     review_rows, caveats = _reviews(cfg, ws, audit, repairs, decisions, shareable)
-    design = _design_section(spec) if spec else None
+    design = {**_design_section(spec), "left_out": left_out, "n_questions": n_questions} if spec else None
     vocab = _vocab_section(vocab_eval, mcc, shareable) if vocab_eval is not None else None
     mapping = _mapping_section(decisions, cfg, shareable) if decisions is not None else None
     etl = _etl_section(etl_run, mcc, shareable) if etl_run else None
-    dq_data = _dq_section(dq, cfg, _derived_eras(etl_run, spec), _eras_not_built(etl_run)) if dq else None
-    notes = list(annotations.notes) if annotations else []
+    dq_data = _dq_section(dq, cfg, _derived_eras(etl_run, spec), _eras_not_built(etl_run), shareable) if dq else None
+    notes = list(annotations.notes) if annotations and not shareable else []
     llm = _llm_section(cfg, ws, audit)
     # Done only when the current dq_results.json holds DQD results; an older successful run in the
     # audit log does not count once a later check fell back to the built-in engine.
@@ -1487,7 +1560,7 @@ def collect_report_data(
         },
         "notice": {
             "shareable": shareable,
-            "text": SHAREABLE_NOTICE.format(n=mcc) if shareable else CONFIDENTIAL_NOTICE,
+            "text": SHAREABLE_NOTICE.format(n=mcc, n_1=mcc - 1) if shareable else CONFIDENTIAL_NOTICE,
         },
         "verdict": verdict,
         "verdict_reasons": reasons,
@@ -1497,8 +1570,9 @@ def collect_report_data(
         "reviews": review_rows,
         "timeline": _timeline(stages, audit, ws.root),
         "source": (_source_section(apply_overrides(profile, cfg.privacy, annotations), annotations,
-                                   cfg.privacy.min_cell_count) if profile else None),
-        "annotations": {"notes": notes, "n_tables": len(annotations.tables)} if annotations else None,
+                                   cfg.privacy.min_cell_count, shareable) if profile else None),
+        "annotations": {"notes": notes, "n_tables": len(annotations.tables),
+                        "left_out": n_notes if shareable else 0} if annotations else None,
         "design": design,
         "vocab": vocab,
         "mapping": mapping,
@@ -1508,17 +1582,39 @@ def collect_report_data(
         "cdm": cdm,
         "cdm_note": cdm_note,
         "llm": llm,
-        "next_steps": _next_steps(verdict, design, notes, mapping, etl, dq_data, schemas, r_dqd_ran, verdict_notes),
+        "next_steps": _next_steps(verdict, spec is not None, n_questions, n_notes, mapping, etl, dq_data, schemas, r_dqd_ran, verdict_notes),
         "problems": problems,
     }
-    return _redact_errors(data) if shareable else data
+    return _redact_errors(data, masks=masks) if shareable else data
+
+
+def _people_issue(cfg: ProjectConfig, ws: Workspace, spec: ETLSpec) -> str | None:
+    """Why the persons of the CDM cannot be taken for the people the owner confirmed."""
+    from ..approvals import gate_state
+    from ..people import load_links
+    from ..people_review import refresh
+    from ..quality.counting import cdm_people_issue
+
+    try:
+        refresh(cfg, ws)
+        if not gate_state(ws, "people").current:
+            return "the links from the source tables to a person are not confirmed as they are now"
+        return cdm_people_issue([spec], load_links(ws))
+    except ValueError:
+        return "the links from the source tables to a person cannot be read"
+
+
+def _left_out(spec: ETLSpec) -> str:
+    """What the design section of the shareable report leaves out, in words."""
+    texts = [m.rationale for m in spec.table_mappings] + [c.rationale for c in spec.custom_sql]
+    counts = [(sum(bool(x) for x in texts), "reason"), (len(spec.assumptions), "assumption"),
+              (len(spec.open_questions), "open question")]
+    return ", ".join(f"{n} {word}{'' if n == 1 else 's'}" for n, word in counts if n)
 
 
 # In the shareable report a model error is shown by its type and these words: the model server's
 # message can quote the request it answered.
 MODEL_ERROR_WITHHELD = "its message is left out of this copy"
-# A failed stage recorded by an earlier version, which did not record whether a model error failed it.
-OLDER_ERROR_WITHHELD = "the message is left out of this copy (recorded by an earlier version)"
 
 
 # The audit events whose field holds a model error's message, and the type of that error.
@@ -1538,9 +1634,9 @@ def is_type_name(value: Any) -> bool:
     return isinstance(value, str) and _TYPE_NAME.fullmatch(value) is not None
 
 
-def _model_error(error_type: Any) -> str:
-    """A model error as the shareable report shows it: its type, if that is a type's name, and words."""
-    name = error_type if is_type_name(error_type) else "model error"
+def _model_error(error_type: Any, otherwise: str = "model error") -> str:
+    """An error as the shareable report shows it: its type, if that is a type's name, and words."""
+    name = error_type if is_type_name(error_type) else otherwise
     return f"{name}: {MODEL_ERROR_WITHHELD}"
 
 
@@ -1548,14 +1644,14 @@ def _withhold_model_errors(
     stages: dict[str, dict[str, Any]], audit: list[dict[str, Any]]
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
     """For the shareable report: the stage states and audit events with every model error shown by
-    its type only. A stage's error is kept (for the database redaction) only when its record says a
-    model error did not fail it (``model_error: false``); an earlier version's record says neither."""
+    its type only, and every failed stage without its message."""
     shown: dict[str, dict[str, Any]] = {}
     for name, info in stages.items():
         info = {k: info[k] for k in _SHAREABLE_STAGE_FIELDS if k in info}
-        if info.get("error") and info.get("model_error") is not False:
-            error = _model_error(info.get("error_type")) if info.get("model_error") is True else OLDER_ERROR_WITHHELD
-            info = {**info, "error": error}
+        if info.get("error"):
+            # any failed stage: a message can quote a row, or a file somebody wrote
+            kind = "model error" if info.get("model_error") is True else "error"
+            info = {**info, "error": _model_error(info.get("error_type"), kind)}
         shown[name] = info
     events: list[dict[str, Any]] = []
     for e in audit:
@@ -1595,19 +1691,23 @@ def _redact_stored(text: str) -> str:
     return redact_error(text, cut=r_summary or len(text) >= _UNMARKED_CUT_MIN)
 
 
-def _redact_errors(obj: Any, key: str | None = None) -> Any:
+def _redact_errors(obj: Any, key: str | None = None, masks: Masks | None = None) -> Any:
     """For the shareable report: database error messages with record values removed (the same
-    redaction as for prompts; PostgreSQL's DETAIL can quote a whole failing row)."""
+    redaction as for prompts; PostgreSQL's DETAIL can quote a whole failing row) and the design's
+    withheld constants masked."""
+    def stored(text: str) -> str:
+        return masks.hide(_redact_stored(text)) if masks else _redact_stored(text)
+
     if isinstance(obj, dict):
-        return {k: _redact_errors(v, k) for k, v in obj.items()}
+        return {k: _redact_errors(v, k, masks) for k, v in obj.items()}
     if isinstance(obj, list):
         if key == "problems":  # "file: error type: message", where the parser's message can quote the file
             return [": ".join(x.split(": ")[:2]) if isinstance(x, str) else x for x in obj]
         if key in _ERROR_LIST_KEYS:
-            return [_redact_stored(x) if isinstance(x, str) else _redact_errors(x) for x in obj]
-        return [_redact_errors(x) for x in obj]
+            return [stored(x) if isinstance(x, str) else _redact_errors(x, masks=masks) for x in obj]
+        return [_redact_errors(x, masks=masks) for x in obj]
     if isinstance(obj, str) and key in _ERROR_KEYS and obj:
-        return _redact_stored(obj)
+        return stored(obj)
     return obj
 
 
@@ -1642,7 +1742,7 @@ def render_markdown(data: dict[str, Any]) -> str:
 
 
 def render_html(data: dict[str, Any]) -> str:
-    return _env(autoescape=True).get_template("report.html.j2").render(**data)
+    return _env(autoescape=True).get_template("report.html.j2").render(rule_mark=Markup(RULE_MARK), **data)
 
 
 def _shareable_path(p: Path) -> Path:

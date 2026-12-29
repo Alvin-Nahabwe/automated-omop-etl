@@ -33,6 +33,41 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(skip_slow)
 
 
+@pytest.fixture(autouse=True)
+def _links_confirmed(request, monkeypatch):
+    """Confirm how each table leads to a person as soon as a pipeline asks, so that a test about
+    something else runs through. A test marked ``people_gate`` meets the gate as a user does."""
+    if request.node.get_closest_marker("people_gate"):
+        return
+    from omop_agent import people_review
+    from omop_agent.approvals import record_approval
+    from omop_agent.models import SourceProfile
+    from omop_agent.people import (RULE, PeopleFacts, PeopleLinks, PersonLink, TableFacts, links_digest, load_links,
+                                   save_facts, save_links)
+    from omop_agent.pipeline import Pipeline
+
+    gate = Pipeline._people_gate
+
+    def confirmed(self):
+        written = self.ws.profile_json.exists()
+        if load_links(self.ws) is None and not written:
+            return None  # nothing was staged or profiled: a test of what the later steps say to that
+        profile = self.ws.load_json(self.ws.profile_json, SourceProfile) if written else None
+        if load_links(self.ws) is None:  # a test that writes the profile itself
+            links = PeopleLinks(tables={t.name: PersonLink(link="not_people") for t in profile.tables})
+            save_links(self.ws, links)
+            save_facts(self.ws, PeopleFacts(tables={
+                t.name: TableFacts(rows=t.n_rows, columns=[c.name for c in t.columns]) for t in profile.tables}))
+        if profile is not None and profile.rule == RULE and profile.links is None:  # one built by ``counted``
+            self.ws.save_json(self.ws.profile_json, profile.model_copy(
+                update={"links": links_digest(load_links(self.ws))}))
+        people_review.refresh(self.cfg, self.ws)
+        record_approval(self.ws, "people", "the test", accept_warnings=True)
+        return gate(self)
+
+    monkeypatch.setattr(Pipeline, "_people_gate", confirmed)
+
+
 @pytest.fixture(scope="session")
 def demo_data_dir(tmp_path_factory) -> Path:
     from omop_agent.demo.synth import generate
@@ -153,6 +188,43 @@ def real_sql_error() -> Exception:
     raise AssertionError("the statement did not fail")
 
 
+def row_links(conn, schemas):
+    """People links that say no staged table describes people, so its values are counted in rows (a
+    test about something else than who the rows belong to)."""
+    from omop_agent.db import list_tables
+    from omop_agent.people import PeopleLinks, PersonLink
+
+    return PeopleLinks(tables={t: PersonLink(link="not_people") for t in list_tables(conn, schemas.src)})
+
+
+def person_links(conn, schemas):
+    """The links the tool proposes, as if the owner had confirmed them."""
+    from omop_agent.people import propose_links
+
+    return propose_links(conn, schemas.src)[0]
+
+
+def row_terms(conn, schemas, spec, *args, **kw):
+    """``collect_terms`` with each record counted as another person's (row_links)."""
+    from omop_agent.vocab.mapper import collect_terms
+
+    return collect_terms(conn, schemas, spec, *args, links=row_links(conn, schemas), **kw)
+
+
+def counted(profile):
+    """A profile written by hand in a test, as if each record were another person's."""
+    from omop_agent.people import RULE
+
+    def people(values):
+        return [v.model_copy(update={"people": v.count if v.people is None else v.people}) for v in values]
+
+    lists = ("top_values", "value_shapes", "nonconforming_shapes", "tz_offsets")
+    return profile.model_copy(update={"rule": RULE, "tables": [
+        t.model_copy(update={"counted_in": t.counted_in or "rows", "columns": [
+            c.model_copy(update={x: people(getattr(c, x)) for x in lists}) for c in t.columns]})
+        for t in profile.tables]})
+
+
 def complete_profile(profile, conn, schemas, cfg):
     """``profile`` with every other staged table added as ``profile_staging`` describes it, with no
     column flagged as an identifier: a real profile describes every staged table, and the identifier
@@ -162,5 +234,5 @@ def complete_profile(profile, conn, schemas, cfg):
     have = {t.name for t in profile.tables}
     extra = [t.model_copy(update={"columns": [c.model_copy(update={"is_pii": False, "pii_reason": None})
                                               for c in t.columns]})
-             for t in profile_staging(conn, schemas, cfg).tables if t.name not in have]
+             for t in profile_staging(conn, schemas, cfg, links=row_links(conn, schemas)).tables if t.name not in have]
     return profile.model_copy(update={"tables": [*profile.tables, *extra]})

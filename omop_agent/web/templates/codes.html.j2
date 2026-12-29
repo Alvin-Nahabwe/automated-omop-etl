@@ -1,0 +1,32 @@
+{% extends "base.html.j2" %}
+{% from "_macros.html.j2" import badge, gate_line, approve_form, reasons %}
+{% block title %}Codes sent for mapping · {{ project.name }}{% endblock %}
+{% block content %}
+<h1>Codes sent for mapping</h1>
+<p class="sub">Source codes that would go to the model to be mapped and that the privacy review did not show, because the profile lists only the most frequent values of a column.</p>
+
+{% if problem %}
+<div class="card"><div class="callout bad">{{ problem }}</div></div>
+{% elif review is none %}
+<div class="card"><p>Nothing to review: every code sent was in the privacy review, or no code leaves your servers.</p></div>
+{% else %}
+<section class="card">
+  <h2>Review</h2>
+  <p>{{ gate_line(gate) }}</p>
+  {% if gate.approval and gate.approval.note %}<p class="small">“{{ gate.approval.note }}”</p>{% endif %}
+  {{ reasons(gate) }}
+  <p class="small">{{ review.codes|length }} code{{ 's' if review.codes|length != 1 }} for <strong>{{ review.provider }}</strong> (model <code>{{ review.model }}</code>){% if review.destination %} at <code>{{ review.destination }}</code>{% endif %}. At least {{ review.min_cell_count }} different people have each.</p>
+  {% if user.can('reviewer') %}<p class="small">If one could identify somebody, do not approve: add its column to <code>privacy.pii_columns</code> in <code>omop_agent.yaml</code>, or change the design so that it is not mapped.</p>{% endif %}
+  {{ approve_form('/p/' ~ project.id ~ '/codes/approve', gate, csrf, 'codes', user) }}
+</section>
+<section class="card">
+  <h2 id="codes-heading">Codes</h2>
+  {% if sees %}
+  <div class="tw" role="region" tabindex="0" aria-label="Codes sent for mapping"><table>
+    <thead><tr><th>Source vocabulary</th><th>Code</th><th>Units sent with it</th><th class="n">Records</th><th class="n">People</th></tr></thead>
+    <tbody>{% for c in review.codes %}<tr><td>{{ c.source_vocabulary_id }}</td><td>{{ c.source_code }}{% if c.source_name != c.source_code %} <span class="muted small">{{ c.source_name }}</span>{% endif %}</td><td>{{ c.units|join(', ') }}</td><td class="n">{{ '{:,}'.format(c.records) }}</td><td class="n">{{ '{:,}'.format(c.people) }}</td></tr>{% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="muted">The codes are shown to reviewers and operators only.</p>{% endif %}
+</section>
+{% endif %}
+{% endblock %}

@@ -37,6 +37,7 @@ from omop_agent.report.inspection import (
     small_cell,
 )
 from omop_agent.workspace import Workspace
+from conftest import counted
 
 FIXTURES = Path(__file__).parent / "fixtures"
 T0 = datetime(2026, 9, 1, 8, 0, tzinfo=timezone.utc)
@@ -104,7 +105,7 @@ def full_ws(tmp_path: Path) -> tuple[ProjectConfig, Workspace]:
     ws = Workspace(cfg.workdir)
     ws.save_json(
         ws.profile_json,
-        SourceProfile(
+        counted(SourceProfile(
             source_type="csv",
             generated_at=T0,
             min_cell_count=5,
@@ -121,7 +122,7 @@ def full_ws(tmp_path: Path) -> tuple[ProjectConfig, Workspace]:
                 ),
                 TableProfile(name="diagnoses", n_rows=1000, columns=[_col("icd10", n_rows=1000)]),
             ],
-        ),
+        )),
     )
     ws.save_json(
         ws.annotations_json,
@@ -152,7 +153,7 @@ def full_ws(tmp_path: Path) -> tuple[ProjectConfig, Workspace]:
                         "codes_mapped_to_standard": 8,
                         "records": 1000,
                         "records_mapped": 900,
-                        "unmatched": [{"value": "J189", "count": 97}, {"value": "Z999", "count": 3}],
+                        "unmatched": [{"value": "J189", "count": 97, "people": 90}, {"value": "Z999", "count": 3, "people": 3}],
                     }
                 ],
                 "issues": ["LOINC is required but not loaded"],
@@ -163,21 +164,21 @@ def full_ws(tmp_path: Path) -> tuple[ProjectConfig, Workspace]:
         ws.mappings_dir / "decisions.json",
         [
             MappingDecision(
-                source_vocabulary_id="SRC_DRUG", source_code="AL 20/120", source_name="AL 20/120 tabs", frequency=260,
+                source_vocabulary_id="SRC_DRUG", source_code="AL 20/120", source_name="AL 20/120 tabs", frequency=260, people=260,
                 target_concept_id=2000003001, target_concept_name="artemether / lumefantrine", status="APPROVED",
                 equivalence="EQUAL", confidence=0.97, method="llm",
             ),
             MappingDecision(
-                source_vocabulary_id="SRC_DRUG", source_code="PCM", source_name="Paracetamol 500mg", frequency=300,
+                source_vocabulary_id="SRC_DRUG", source_code="PCM", source_name="Paracetamol 500mg", frequency=300, people=300,
                 target_concept_id=2000003002, target_concept_name="acetaminophen 500 MG Oral Tablet",
                 status="UNCHECKED", equivalence="EQUIVALENT", confidence=0.8, method="llm",
             ),
             MappingDecision(
-                source_vocabulary_id="SRC_DRUG", source_code="herb", source_name="Mystery herb", frequency=3,
+                source_vocabulary_id="SRC_DRUG", source_code="herb", source_name="Mystery herb", frequency=3, people=3,
                 status="UNCHECKED", method="suppressed",
             ),
             MappingDecision(
-                source_vocabulary_id="SRC_LAB", source_code="HB", source_name="Haemoglobin", frequency=50,
+                source_vocabulary_id="SRC_LAB", source_code="HB", source_name="Haemoglobin", frequency=50, people=50,
                 target_concept_id=2000004001, target_concept_name="Hemoglobin [Mass/volume] in Blood",
                 status="FLAGGED", equivalence="INEXACT", confidence=0.4, method="llm",
             ),
@@ -285,11 +286,10 @@ def test_report_warns_that_it_lists_source_terms(full_ws):
 def test_shareable_report_withholds_rare_source_terms(full_ws):
     cfg, ws = full_ws
     data = collect_report_data(cfg, ws, shareable=True)
-    herb = next(r for r in data["mapping"]["review"] if r["frequency"] == "<5")
-    assert (herb["code"], herb["name"], herb["concept"]) == ("<withheld>", "<withheld>", "none (0)")
+    assert all(r["frequency"] != "<5" for r in data["mapping"]["review"]) and data["mapping"]["review_withheld"] == 1
     frequent = next(r for r in data["mapping"]["review"] if r["code"] == "PCM")
     assert frequent["name"] == "Paracetamol 500mg"
-    assert data["vocab"]["coverage"][0]["unmatched"] == "J189 (97), <withheld> (<5)"
+    assert data["vocab"]["coverage"][0]["unmatched"] == "J189 (97) +1 more"
 
     full_md, full_html = build_report(cfg, ws)
     md_path, html_path = build_report(cfg, ws, shareable=True)
@@ -298,8 +298,8 @@ def test_shareable_report_withholds_rare_source_terms(full_ws):
     md, html = md_path.read_text(), html_path.read_text()
     for text in ("Mystery herb", "herb", "Z999"):
         assert text not in md and text not in html, text
-    assert "&lt;withheld&gt;" in md and "&lt;withheld&gt;" in html
-    assert "**Shareable version.**" in md and "fewer than 5 times" in md and "Shareable version" in html
+    assert "1 withheld: fewer than 5 people have them" in md and "1 withheld: fewer than 5 people have them" in html
+    assert "**Shareable version.**" in md and "fewer than 5 different people" in md and "Shareable version" in html
     assert "data-governance boundary" not in md
     assert "Paracetamol 500mg" in md and "J189" in md  # frequent terms are still shown
 
@@ -584,7 +584,7 @@ def test_report_counts_only_mappings_that_reach_the_cdm():
     from omop_agent.report.inspection import _mapping_row
 
     def d(code, status, target, n):
-        return MappingDecision(source_vocabulary_id="SRC", source_code=code, source_name=code, frequency=n,
+        return MappingDecision(source_vocabulary_id="SRC", source_code=code, source_name=code, frequency=n, people=n,
                                target_concept_id=target, status=status)
 
     ds = [d("a", "APPROVED", 1, 100), d("b", "UNCHECKED", 2, 50), d("c", "FLAGGED", 3, 30), d("e", "REJECTED", 4, 20)]
@@ -712,7 +712,7 @@ def test_values_not_loaded_as_written(full_ws):
 def test_reading_the_values(full_ws):
     cfg, ws = full_ws
     k = 5
-    ws.save_json(ws.profile_json, SourceProfile(source_type="csv", generated_at=T0, min_cell_count=k, tables=[
+    ws.save_json(ws.profile_json, counted(SourceProfile(source_type="csv", generated_at=T0, min_cell_count=k, tables=[
         TableProfile(name="individuals", n_rows=400, columns=[
             _col("dob", inferred_type="date", date_format="%d/%m/%Y",
                  value_shapes=[ValueFreq(value="99/99/9999", count=380)], n_nonconforming=12,
@@ -722,7 +722,7 @@ def test_reading_the_values(full_ws):
                  format_notes=["most values carry +03:00"]),
             _col("hh_id", value_shapes=[ValueFreq(value="AA99999", count=400)]),  # its shape alone: profile.md
             _col("first_name", is_pii=True, n_na_markers=9),  # identifiers: counts in the profile only
-        ])]))
+        ])])))
     data = collect_report_data(cfg, ws)
     assert data["source"]["reading"] == [
         {"table": "individuals", "column": "dob", "type": "date", "format": "%d/%m/%Y", "shapes": "99/99/9999 ×380",
@@ -964,18 +964,18 @@ def test_the_repair_log_shows_edits_that_were_not_applied(full_ws):
     assert any("own words" in e["detail"] for e in repairs["events"])  # the full copy keeps the summary
     for path in build_report(cfg, ws):
         assert "not applied: dropped change" in path.read_text(), path
-    # the shareable report lists the edit as not applied, without the expression the model wrote or
-    # the rationale, which can repeat it
+    # the shareable report says where each edit was and whether it was applied, without the expression
+    # the model wrote or the rationale, which can repeat it
     shared = collect_report_data(cfg, ws, shareable=True)["repairs"]
-    assert [a["change"] for it in shared["iterations"] for a in it["actions"]] == ["kept change", "not applied"]
-    assert [a["rationale"] for it in shared["iterations"] for a in it["actions"]] == ["r", ""]
+    assert [a["change"] for it in shared["iterations"] for a in it["actions"]] == ["applied", "not applied"]
+    assert [a["rationale"] for it in shared["iterations"] for a in it["actions"]] == ["", ""]
     # nor the model's summary of any run, which is its own free text
     runs = [e["detail"] for e in shared["events"] if e["outcome"] == "done"]
     assert len(runs) >= 2 and all("change(s)" in d and ": " not in d for d in runs), runs
     assert not any("own words" in e["detail"] for e in shared["events"]), shared["events"]
     for path in build_report(cfg, ws, shareable=True):
         text = path.read_text()
-        assert "dropped change" not in text and "kept change" in text, path
+        assert "dropped change" not in text and "kept change" not in text, path
         assert "own words" not in text, path
 
 
@@ -1029,9 +1029,9 @@ def test_shareable_report_shows_model_errors_by_type_only(full_ws):
     """A model server's error message can quote the request it rejected: in the shareable report
     (both files, by the real builder) every field built from a model error shows the error's type
     and a fixed sentence, for records written now and records of earlier versions (no type). The
-    full report keeps every message, so each seed is shown to reach its sink. A database error keeps
-    its redaction. Fails if any one of the guards in ``_withhold_model_errors`` is removed."""
-    from omop_agent.report.inspection import MODEL_ERROR_WITHHELD, OLDER_ERROR_WITHHELD
+    full report keeps every message, so each seed is shown to reach its sink. A stage that a database
+    error failed is shown the same way. Fails if any one of the guards in ``_withhold_model_errors`` is removed."""
+    from omop_agent.report.inspection import MODEL_ERROR_WITHHELD
 
     cfg, ws = full_ws
     seeds = {
@@ -1067,7 +1067,7 @@ def test_shareable_report_shows_model_errors_by_type_only(full_ws):
             error_type="LLMCredentialsRefused", model_error=True)
     ws.audit("repair", iteration=5, actions=0, trigger="etl:person",
              summary=f"(the repair agent stopped with an error: {seeds['repair summary']} HTTP 400)")
-    # a database error recorded now keeps its redaction: the value goes, the message stays
+    # a database error recorded now
     ws.mark("build", "failed", error='invalid input syntax for type integer: "SENTdbvalue7"', error_type="DataError",
             model_error=False)
 
@@ -1079,13 +1079,13 @@ def test_shareable_report_shows_model_errors_by_type_only(full_ws):
     assert not leaked, leaked
     for text in share:
         assert f"LLMUnavailable: {MODEL_ERROR_WITHHELD}" in text  # the stage, in the timeline and the verdict
-        assert OLDER_ERROR_WITHHELD in text  # the stage an earlier version recorded
+        assert f"error: {MODEL_ERROR_WITHHELD}" in text  # the stage an earlier version recorded
         assert f"LLMCredentialsRefused: {MODEL_ERROR_WITHHELD}" in text  # the quality stage
         assert f"error: LLMError: {MODEL_ERROR_WITHHELD}" in text  # repair_error
         assert f"skipped: LLMUnavailable: {MODEL_ERROR_WITHHELD}" in text  # repair_skipped
         assert f"LLMError: {MODEL_ERROR_WITHHELD}" in text  # the model call with its type
         assert f"model error: {MODEL_ERROR_WITHHELD}" in text  # the model call an earlier version recorded
-        assert "invalid input syntax for type integer" in text and "SENTdbvalue7" not in text
+        assert f"DataError: {MODEL_ERROR_WITHHELD}" in text and "SENTdbvalue7" not in text
     for text in full:  # the full report is as it was: the new fields are not shown
         assert "SENTdbvalue7" in text and "model_error" not in text and "error_type" not in text
 

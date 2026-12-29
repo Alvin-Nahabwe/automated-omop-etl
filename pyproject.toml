@@ -53,5 +53,6 @@ omop_agent = [
 testpaths = ["tests"]
 markers = [
     "postgres: needs a PostgreSQL database (set OMOP_AGENT_TEST_DB_URL)",
+    "people_gate: nothing confirms the links to a person for the test (tests/conftest.py)",
     "slow: a scale measurement, run only with OMOP_AGENT_SLOW_TESTS=1",
 ]

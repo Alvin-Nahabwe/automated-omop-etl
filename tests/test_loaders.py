@@ -7,6 +7,7 @@ from conftest import make_config
 from omop_agent.db import execute, fetch_all, qi, row_count, scalar, table_exists
 from omop_agent.profiling.loader import MANIFEST, SourceDataError, sanitize_identifier, stage_csv, stage_source
 from omop_agent.workspace import Workspace
+from conftest import row_links
 
 pytestmark = pytest.mark.postgres
 
@@ -189,7 +190,7 @@ def test_na_values_csv_only(pg, tmp_path):
     # the profile counts them as NULL, and says how many were markers
     from omop_agent.profiling.profiler import profile_staging
 
-    dob = profile_staging(conn, schemas, cfg, manifest).table("labs").column("dob")
+    dob = profile_staging(conn, schemas, cfg, manifest, links=row_links(conn, schemas)).table("labs").column("dob")
     assert (dob.n_null, dob.n_na_markers) == (3, 3)
 
     # set [] to keep them as data

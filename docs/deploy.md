@@ -172,8 +172,10 @@ internal network or VPN.
    This writes `projects/<name>/omop_agent.yaml`. Its database URL is
    `${OMOP_AGENT_DB_URL}`, so no password is stored in it. Its schemas are named after the
    project (`<name>_cdm`, `<name>_src`, ...), so projects in the same database don't overwrite
-   each other; the app refuses to run a project whose schemas another project uses. Review the
-   privacy settings in that file. If the model runs on this server (the `llm` service) or on
+   each other; the app refuses to run a project whose schemas another project uses. The project's
+   `work/` folder will be open only to the account in the container (user id 10001), so read it on the
+   server with `sudo`. Review the privacy settings in the configuration file. If the model runs on this
+   server (the `llm` service) or on
    another machine you control, uncomment `on_premises: true` under `llm:`. Until then the
    project stops for the privacy review. Leave it commented when the
    address forwards to a model elsewhere, such as a tunnel, a gateway or an Ollama cloud model.
@@ -189,8 +191,12 @@ internal network or VPN.
      offset or `Z` (ODK submission times do). The build converts them to it. Unset, each time is
      kept as written, and a design that reads times with `Z` or with several different offsets
      fails validation.
-4. In the browser, open the project and press **Continue the pipeline**. The first run
-   profiles the source. A project whose prompts may leave the server (a model server
+4. In the browser, open the project and press **Continue the pipeline**. The first run copies the
+   source and stops. A reviewer opens the **People** tab and checks, for each table, which column numbers
+   people. The privacy limit counts people by these links, so a card or visit number here would let
+   single people's values through ([privacy.md](privacy.md#how-people-are-counted)). Confirm them, then press
+   **Continue the pipeline** again to profile the source. A project whose prompts may leave the server (a
+   model server
    without `llm.on_premises: true`) then stops for the **privacy review**, before anything is sent.
    A reviewer opens the **Privacy** tab, checks the withheld columns and the profile exactly as the
    model will see it (look for names, phone numbers, local ID numbers, GPS or free
@@ -203,7 +209,9 @@ internal network or VPN.
 6. A reviewer reads **ETL design** and approves it, or asks for changes. Changes are made by
    editing `projects/<name>/work/etl_spec.yaml` on the server and approving again. The page
    shows what changed.
-7. **Continue the pipeline** again: the codes are mapped and the run stops at the mappings.
+7. **Continue the pipeline** again: the codes are mapped and the run stops at the mappings. A project that
+   needed the privacy review may stop first at **Codes sent for mapping**, with the codes that review did
+   not show.
    Reviewers work through **Code mappings** (the "Needs review" filter first) and approve them.
 8. **Continue the pipeline**: the CDM is built, checked and repaired, and the report is written.
 
@@ -220,15 +228,16 @@ aggregates derived from health records to that service, possibly in another coun
 protection law may regulate.
 
 * **What leaves the server**, and only for projects whose model server is not on your
-  machines: column names and statistics, values seen at least `privacy.min_cell_count` times
-  (5 by default), the source codes being mapped with their counts, aggregate counts from the
+  machines: column names and statistics, values that at least `privacy.min_cell_count` people have
+  (5 by default), the source codes being mapped with their counts, rounded counts from the
   repair agent, and
-  database error messages with their values removed. Never patient rows, rare values or the
-  values of withheld columns. Every prompt and answer is kept in the project's
+  database error messages with their values removed. Never patient rows, dates of birth, values that fewer
+  people have or the values of withheld columns. Every prompt and answer is kept in the project's
   `work/llm_calls/`. `privacy.send_values_to_llm: false` sends statistics only;
   `llm.provider: none` sends nothing (you then write the ETL design yourself).
 * **The privacy review** is the control point for those projects: a named reviewer approves
-  what will be sent before the first call, and again whenever the source or the settings change.
+  what will be sent before the first call, and again whenever the source, the settings or the model
+  server's address change.
   Projects on the self-hosted model that declare `llm.on_premises: true` skip it, because nothing
   is sent; the same data-minimisation rules still decide what the model sees, and every prompt is
   still kept in `work/llm_calls/`.
@@ -244,14 +253,21 @@ protection law may regulate.
 | Role | Can |
 |---|---|
 | viewer | read the designs, the mappings and the shareable report, and follow runs and the audit trail; not what can quote source data (see below) |
-| reviewer | also edit mappings and approve the design and the mappings |
+| reviewer | also change and confirm the links to people, edit mappings, and approve what is sent, the design and the mappings |
 | operator | also start and stop pipeline runs |
 
-Viewers are not shown what can quote a value from the source data: a run's log and error messages,
-the messages of the design checks, the details of each activity other than names and states,
-reviewers' and approvers' notes, source codes and terms seen fewer than `privacy.min_cell_count`
-times, and the full report (they get the shareable copy). Give an account that needs them the
-reviewer role.
+Viewers see which columns are withheld and whether each review is approved. They are not shown what can
+quote a value from the source data:
+
+* the text of the privacy review and the list of codes sent for mapping;
+* source codes and terms that fewer than `privacy.min_cell_count` people have, which read "withheld", and
+  the exact counts below that limit;
+* in the ETL design, constants other than common source values, and every description, reason and question;
+* a run's log and error messages, and the messages of the design checks;
+* the details of an activity other than names and states, and reviewers' and approvers' notes;
+* the full report: they get the shareable copy.
+
+Give an account that needs them the reviewer role.
 
 A role applies to every project the app serves: a viewer added for one project can also read the others.
 

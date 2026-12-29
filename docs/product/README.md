@@ -1,6 +1,6 @@
 # Auto-OMOP product review: decision gate
 
-First pass 2026-12-23 at commit `51dfa98`. Second pass, done from scratch and then compared, 2026-12-29 at `eefd6de`. **Waiting for the owner's decisions in [section 7](#7-decisions-for-the-owner).** No application code has changed.
+First pass 2026-12-23 at commit `51dfa98`. Second pass, done from scratch and then compared, 2026-12-29 at `eefd6de`. **The owner approved decisions 1 to 3 as recommended on 2026-12-29** ([decision 0015](../decisions/0015-direction-and-first-slices.md)); decision 4 and those after it are open. Slice S1 is built. The assessment below describes the program before it.
 
 | Document | What it holds |
 |---|---|
@@ -98,6 +98,8 @@ Excluded: hosted patient data, cohort building, running ATLAS, other target data
 ## 7. Decisions for the owner
 
 ### Needed now
+
+Decisions 1, 2 and 3: **(a), approved on 2026-12-29.** Decision 4 is open.
 
 **1. Is this the right direction?**
 Everything after S2 depends on it.

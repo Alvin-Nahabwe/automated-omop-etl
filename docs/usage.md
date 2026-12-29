@@ -12,11 +12,13 @@ omop-agent init my-project --source ./exports \
   --db-url 'postgresql://${PGUSER}:${PGPASSWORD}@db:5432/omop' --athena-dir ./athena
 cd my-project
 omop-agent llm-check                  # is the model server ready? (synthetic prompts only)
-omop-agent run                        # stops for review after the design and after the mapping
+omop-agent run                        # stops for each review; run it again to go on
 ```
 
-A project whose model server is not declared on your own machines stops once more, for a privacy
-review, before anything is sent ([privacy.md](privacy.md#the-privacy-review)).
+Every project stops first for you to confirm how each table leads to a person
+([privacy.md](privacy.md#how-people-are-counted)), then after the design and after the mapping. A project
+whose model server is not declared on your own machines also stops for a privacy review before anything is
+sent, and for a review of codes that the first one did not show ([privacy.md](privacy.md#the-privacy-review)).
 
 `omop-agent run` again resumes. It reuses the staged source, the annotations, your edited
 `etl_spec.yaml` and your reviewed mappings.
@@ -27,7 +29,7 @@ review, before anything is sent ([privacy.md](privacy.md#the-privacy-review)).
 | `--remap` | maps every code again |
 | `--fresh` | starts over |
 | `--recorded-approvals` | stops at a gate unless its current artifact was approved |
-| `--yes` | skips the review gates; the report then says the run was not fully reviewed. A design with errors still stops it |
+| `--yes` | skips the review gates except the confirmation of the [links to people](privacy.md#how-people-are-counted); the report then says the run was not fully reviewed. A design with errors still stops it |
 
 | Exit code | Meaning |
 |---|---|
@@ -51,7 +53,8 @@ omop-agent build            # compile + load + DQ checks + repair loop
 omop-agent check            # DQ checks only
 omop-agent report [--shareable]   # report.md / report.html
 omop-agent status           # stages and review gates
-omop-agent approve design --by NAME     # record a review (also: privacy, vocab_map); a design with errors is refused
+omop-agent approve design --by NAME     # record a review (also: people, privacy, codes, vocab_map); a design with errors is refused
+omop-agent old-prompts [--delete]      # list, and delete, what versions that counted rows wrote for the model
 ```
 
 Everything lands in `work/`: the profile, spec, mappings, generated SQL, DQ results, repairs,
@@ -91,9 +94,11 @@ example WHO `ICD10` when only `ICD10CM` was selected).
   `timeout_seconds`, `http_retries`, `structured_retries`, `on_premises` (`true` only when the model
   runs on your own machines; see [privacy.md](privacy.md#where-prompts-go)),
   `record_dir`/`replay_dir`. See [local-llm.md](local-llm.md).
-* `privacy`: `min_cell_count` (default 5), `send_values_to_llm`, extra `pii_columns`.
-* `mapping.memory_path`: the mapping memory shared by the projects on a server (see
-  [below](#the-mapping-memory)); `mapping.memory_auto_approve` (default false: a reused mapping waits for a reviewer).
+* `privacy`: `min_cell_count` (default 5): how many different people must have a source value before the
+  model or a viewer sees it; `send_values_to_llm`; extra `pii_columns`; `not_pii_columns` for columns
+  withheld by mistake.
+* `mapping.memory_path`: a mapping memory shared by the projects that name the same file (see
+  [below](#the-mapping-memory)), unset in a new project; `mapping.memory_auto_approve` (default false: a reused mapping waits for a reviewer).
 * `mapping.auto_approve_confidence`, `quality.max_repair_iterations`, `quality.blocking_severities`, `quality.use_r_dqd`.
 * `cdm_source`: the `cdm_source` row; `source_release_date` is the date of the data extract.
   Observation periods still open there (no exit date) end on it. Unset, the build derives it from
@@ -179,12 +184,13 @@ validate against a schema, or a loop over tools the agent controls.
 
 ### The mapping memory
 
-The mapping memory (`mapping.memory_path`) is a SQLite file shared by the projects on a server. It
-holds every mapping a person approved, for terms seen at least `privacy.min_cell_count` times. In a
+The mapping memory (`mapping.memory_path`) is a SQLite file shared by the projects that name it. A new
+project has none until you uncomment the setting in its `omop_agent.yaml`. The file
+holds every mapping a person approved, for terms that at least `privacy.min_cell_count` people have. In a
 mapping spreadsheet, a value entered in `reviewed_at` marks the approval as a person's, so whoever can
 write `work/mappings/` can approve.
-`omop-agent init` sets it to `~/.omop-agent/mapping_memory.sqlite`, or to
-`$OMOP_AGENT_MAPPING_MEMORY`. In the Docker bundle it is `/srv/data/mapping_memory.sqlite`.
+The line `init` writes for you to uncomment names `~/.omop-agent/mapping_memory.sqlite`, or
+`$OMOP_AGENT_MAPPING_MEMORY` when that is set. In the Docker bundle it is `/srv/data/mapping_memory.sqlite`.
 
 * **The same term.** When every reviewer who mapped the same description (after normalising case,
   spacing and punctuation) in the same source vocabulary chose the same concept, and that concept is

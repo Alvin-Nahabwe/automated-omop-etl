@@ -33,7 +33,7 @@ def _exclusive(p):
 
     from .etl.runner import server_error
     from .llm import LLMCredentialsRefused, ToolStopped
-    from .pipeline import PipelineStopped
+    from .pipeline import PipelineStopped, StepNeeded, UnreadableProfile
     from .runlock import RunInProgress, run_lock
 
     stack = ExitStack()
@@ -54,10 +54,36 @@ def _exclusive(p):
             console.print(f"[red]{escape(server_error(e))}[/]", highlight=False)
             p.close()
             raise typer.Exit(1)
+        except (StepNeeded, UnreadableProfile) as e:
+            console.print(f"[red]{escape(str(e))}[/]", highlight=False)
+            p.close()
+            raise typer.Exit(1)
         except (LLMCredentialsRefused, ToolStopped) as e:  # the stage is normally marked failed and audited already
             console.print(f"[red]{escape(str(e))}[/]", highlight=False)
             p.close()
             raise typer.Exit(1)
+
+
+def _show_people(cfg, ws) -> bool:
+    """Print how each table leads to a person, and have the warnings accepted one by one."""
+    from .people import PersonLink
+    from .people_review import build_review, serious_warnings
+
+    review = build_review(cfg, ws)
+    assert review is not None  # the gate asks only once the source is staged
+    table = Table("table", "rows", "link")
+    for t, link in review["links"].items():
+        table.add_row(escape(t), f"{review['rows'].get(t, 0):,}", escape(PersonLink.model_validate(link).describe()))
+    console.print(table)
+    for w in review["warnings"]:
+        if not w["serious"]:
+            console.print(f"  note: {w['text']}", highlight=False, markup=False)
+    for text in serious_warnings(review):
+        console.print(f"  ! {text}", style="yellow", highlight=False, markup=False)
+        if not typer.confirm("Have you checked this, and is the link right?", default=False):
+            console.print(f"Change the link in {ws.root / 'people.yaml'} and run again.", highlight=False, markup=False)
+            return False
+    return True
 
 
 def _pipeline(config: Path, mode: str = "stage"):
@@ -66,32 +92,42 @@ def _pipeline(config: Path, mode: str = "stage"):
     * ``interactive`` (``omop-agent run``): ask at the terminal; a yes is recorded as an approval
       by the logged-in user, and an artifact already approved as it is now passes without asking;
     * ``recorded`` (``run --recorded-approvals``): pass only with a recorded approval;
-    * ``skip`` (``run --yes``, ``demo``): do not stop (and say so in the audit log and report);
+    * ``skip`` (``run --yes``): do not stop (and say so in the audit log and report);
     * ``stage`` (single stage commands): the design and mapping gates are not checked (the stage is
       an explicit action and its output is reviewed afterwards), but data goes to the model only after
       a recorded privacy review.
+
+    * ``demo`` (``omop-agent demo``): as ``skip``, and the demo confirms the links of the data it made.
+
+    In every other mode the links from each table to a person must have been confirmed (Pipeline._people_gate).
     """
     import getpass
 
     from .approvals import GATE_PHRASES, GATES, ApprovalConflict, gate_state, record_approval, recorded_approver
-    from .pipeline import Pipeline, auto_approve
+    from .pipeline import RECORDED_GATES, Pipeline, auto_approve
 
     cfg = load_config(config)
     p = Pipeline(cfg, log=lambda m: console.print(m, highlight=False))
     recorded = recorded_approver(p.ws)
 
     def interactive(stage: str, message: str, paths: list[str]) -> bool:
-        if stage in GATES and gate_state(p.ws, stage).current:
+        state = gate_state(p.ws, stage) if stage in GATES else None
+        if state is not None and state.current:
             return True
         console.print(f"\n[bold yellow]Review: {GATES.get(stage, stage)}[/] {message}")
         for path in paths:
             console.print(f"  • {path}")
+        if state is not None and state.reasons:
+            console.print(f"The earlier approval no longer holds: {'; '.join(state.reasons)}.", highlight=False, markup=False)
+        if stage == "people" and not _show_people(p.cfg, p.ws):
+            return False
         if not typer.confirm(f"Approve the {GATE_PHRASES.get(stage, stage)} and continue?", default=False):
             return False
         if stage in GATES:
             try:  # the approval is of what was checked before the prompt (the design), not of an edit since
-                record_approval(p.ws, stage, f"{getpass.getuser()} (terminal)",
-                                expected_digest=p.checked_design_digest if stage == "design" else None)
+                expected = p.checked_design_digest if stage == "design" else state.digest if state else None
+                record_approval(p.ws, stage, f"{getpass.getuser()} (terminal)", expected_digest=expected,
+                                accept_warnings=stage == "people")  # accepted at the prompt (_show_people)
             except ApprovalConflict:
                 console.print(f"[yellow]The {GATE_PHRASES.get(stage, stage)} changed while you were reviewing it, so "
                               "it was not approved. Run again to check it and review it as it is now.[/]")
@@ -99,11 +135,17 @@ def _pipeline(config: Path, mode: str = "stage"):
         return True
 
     def stage_command(stage: str, message: str, paths: list[str]) -> bool:
-        return recorded(stage, message, paths) if stage == "privacy" else True
+        return recorded(stage, message, paths) if stage in RECORDED_GATES else True
 
-    interactive.mode = "interactive"  # type: ignore[attr-defined]
-    stage_command.mode = "stage"  # type: ignore[attr-defined]
-    p.approver = {"interactive": interactive, "recorded": recorded, "skip": auto_approve, "stage": stage_command}[mode]
+    def demo(stage: str, message: str, paths: list[str]) -> bool:
+        if stage == "people":  # the demo made the data, so it knows who each row belongs to
+            record_approval(p.ws, stage, "omop-agent demo (synthetic data it generated)")
+        return True
+
+    interactive.mode, demo.mode, stage_command.mode = "interactive", "skip", "stage"  # type: ignore[attr-defined]
+    interactive.confirms_people = demo.confirms_people = True  # type: ignore[attr-defined]
+    p.approver = {"interactive": interactive, "recorded": recorded, "skip": auto_approve, "stage": stage_command,
+                  "demo": demo}[mode]
     return p
 
 
@@ -198,16 +240,16 @@ llm:
   # record_dir: ./recordings   # save live answers for offline replay
 
 privacy:
-  min_cell_count: 5            # values seen fewer times never reach the LLM
+  min_cell_count: 5            # values that fewer different people have never reach the LLM or a viewer
   send_values_to_llm: true
   pii_columns: []              # extra "table.column" identifiers to withhold
 
 mapping:
   auto_approve_confidence: 0.9
   use_unchecked_in_etl: true
-  # Mappings people approved, shared by the projects on this server: reused for the same terms
-  # and shown to the model for similar ones (docs/local-llm.md). Empty: no memory.
-  memory_path: ${{OMOP_AGENT_MAPPING_MEMORY:-~/.omop-agent/mapping_memory.sqlite}}
+  # Mappings people approved, shared by the projects on this server that name the same file: reused
+  # for the same terms and shown to the model for similar ones (docs/local-llm.md). Uncomment to use it.
+  # memory_path: ${{OMOP_AGENT_MAPPING_MEMORY:-~/.omop-agent/mapping_memory.sqlite}}
 
 quality:
   max_repair_iterations: 3
@@ -275,12 +317,19 @@ def run(
 
 
 @app.command()
-def profile(config: Path = ConfigOpt) -> None:
-    """Stage the source data and write the scan report (profile.md)."""
+def profile(
+    config: Path = ConfigOpt,
+    restage: bool = typer.Option(False, help="Copy the source again, also when an earlier run stopped for the links "
+                                             "to a person to be confirmed."),
+) -> None:
+    """Stage the source data and write the scan report (profile.md).
+
+    Stops until someone has confirmed how each table leads to a person (`omop-agent approve people`);
+    then run it again."""
     p = _pipeline(config)
     with _exclusive(p):
         try:
-            p.stage_and_profile()
+            p.stage_and_profile(restage=True if restage else None)
         finally:
             p.close()
 
@@ -450,7 +499,7 @@ def check(config: Path = ConfigOpt) -> None:
 def report(
     config: Path = ConfigOpt,
     shareable: bool = typer.Option(
-        True, help="Also write report.shareable.* (rare source terms and database error values withheld)."
+        True, help="Also write report.shareable.* (for readers outside the review: rare source values and free texts withheld)."
     ),
 ) -> None:
     """Write the inspection report (report.md / report.html)."""
@@ -475,6 +524,12 @@ def status(config: Path = ConfigOpt) -> None:
     console.print(table)
     from .privacy_review import not_needed_reason, refresh, sends_to_llm
 
+    from . import people_review
+
+    try:
+        people_review.refresh(cfg, ws)
+    except ValueError as e:
+        console.print(f"! {e}", style="red", highlight=False, markup=False)
     if sends_to_llm(cfg):
         refresh(cfg, ws)
     gates = Table("review gate", "state", "approved by", "at")
@@ -486,7 +541,67 @@ def status(config: Path = ConfigOpt) -> None:
         a = g.approval
         gates.add_row(stage, g.label, a.by if a else "", a.at.isoformat(timespec="seconds") if a else "")
     console.print(gates)
+    _print_old_prompts(ws)
     _print_llm_location(cfg)
+
+
+def _print_old_prompts(ws) -> None:
+    from .old_prompts import find, notice
+
+    if n := len(find(ws)):
+        console.print(f"! {notice(n)}", style="yellow", highlight=False, markup=False)
+
+
+@app.command("old-prompts")
+def old_prompts(
+    delete: bool = typer.Option(False, "--delete", help="Delete the listed files, after asking."),
+    config: Path = ConfigOpt,
+) -> None:
+    """List what earlier versions wrote for the model, and delete it on request.
+
+    Those versions counted rows, not people, so these files can hold values that only one person has. A
+    run makes again what it needs of them."""
+    from .old_prompts import find, kept, not_looked_at
+    from .runlock import RunInProgress, run_lock
+    from .workspace import Workspace
+
+    def say(text: str, **kw) -> None:
+        console.print(text, highlight=False, markup=False, soft_wrap=True, **kw)
+
+    cfg = load_config(config)
+    ws = Workspace(cfg.workdir)
+    files = find(ws)
+    if files:
+        say(f"{len(files)} file(s) in {ws.root} written by a count of rows, not of people:")
+        for p in files:
+            say(f"  {p.relative_to(ws.root)}")
+    elif not not_looked_at(ws):
+        say(f"No files in {ws.root} were written for the model by an earlier version.")
+    if skipped := not_looked_at(ws):
+        say(f"Not looked at, because each is a symbolic link: {', '.join(skipped)}. Check where they lead yourself.")
+    if files and delete and typer.confirm(f"Delete these {len(files)} files? They cannot be brought back.", default=False):
+        try:
+            with run_lock(ws, f"command line, pid {os.getpid()}"):
+                files = [p for p in files if p in set(find(ws))]  # a run since the question may have replaced some
+                for p in files:
+                    p.unlink()
+        except RunInProgress as e:
+            say(f"Not deleted: {e}.", style="red")
+            raise typer.Exit(3)
+        ws.audit("old_prompts_deleted", files=len(files))
+        say(f"Deleted {len(files)} file(s). Backups of this folder may still hold them.")
+    elif files:
+        say("Nothing was deleted." if delete else "Delete them with `omop-agent old-prompts --delete`.")
+    if rest := kept(ws):
+        names = sorted({str(p.relative_to(ws.root)) for p in rest if p.parent == ws.root}
+                       | {f"{p.parent.relative_to(ws.root)}/" for p in rest if p.parent != ws.root})
+        say(f"Not listed above and not deleted by this command, but possibly holding values of single people: "
+            f"{', '.join(names)}. A run uses them, or they record what was done. The web app does not show such values "
+            "in them to viewers.")
+    if cfg.llm.record_dir:
+        say(f"The model's recorded answers in {cfg.llm.record_dir} (llm.record_dir) are not looked at.")
+    if ws.root.stat().st_mode & 0o077:
+        say(f"Other accounts of this server may be able to open the folder. To close it: chmod 700 {ws.root}")
 
 
 def _print_llm_location(cfg) -> None:
@@ -503,18 +618,23 @@ def _print_llm_location(cfg) -> None:
 @app.command()
 def approve(
     stage: str = typer.Argument(
-        ..., help="privacy (what is sent to the model), design (the ETL spec) or vocab_map (the code mappings)."
+        ..., help="people (how each table leads to a person), privacy (what is sent to the model), design (the ETL "
+        "spec), codes (the source codes sent for mapping) or vocab_map (the code mappings)."
     ),
     by: str = typer.Option(..., "--by", help="Reviewer's name, recorded with the approval."),
     note: str = typer.Option("", help="Optional comment kept with the approval."),
+    accept_warnings: bool = typer.Option(
+        False, "--accept-warnings", help="people: the warnings about the links have been checked and do not apply."),
     config: Path = ConfigOpt,
 ) -> None:
-    """Record that a reviewer approved what will be sent to the model, the ETL spec or the code mappings.
+    """Record that a reviewer approved what one of the review gates shows.
 
-    Check the artifact first: work/privacy_review.md, work/etl_spec.md, or work/mappings/*.csv.
+    Check the artifact first: work/people_review.md, work/privacy_review.md, work/etl_spec.md,
+    work/codes_review.md or work/mappings/*.csv.
     `omop-agent run --recorded-approvals` (and runs started from the web app) continue past a
     review gate only while what was approved is unchanged."""
-    from .approvals import GATES, ApprovalConflict, record_approval
+    from . import people_review
+    from .approvals import GATES, ApprovalConflict, WarningsNotAccepted, record_approval
     from .privacy_review import REVIEW_MD, not_needed_reason, refresh, sends_to_llm
     from .workspace import Workspace
 
@@ -530,6 +650,8 @@ def approve(
         if refresh(cfg, ws) is not None:
             console.print(f"Approving {ws.root / REVIEW_MD} as it is now (rebuilt from the current profile and settings).")
     try:
+        if stage == "people":
+            people_review.refresh(cfg, ws)
         if stage == "design" and ws.spec_yaml.exists():  # a design with errors passes no review
             from .design.gate import approve_design
             from .runlock import RunInProgress
@@ -547,7 +669,15 @@ def approve(
                 console.print(f"[red]{escape(check.message(fix))}[/]", highlight=False)
                 raise typer.Exit(1)
         else:
-            a = record_approval(ws, stage, by, note)
+            a = record_approval(ws, stage, by, note, accept_warnings=accept_warnings)
+    except WarningsNotAccepted as e:
+        console.print(f"Not confirmed. {e}", style="red", highlight=False, markup=False)
+        console.print(f"Change the link in {ws.root / 'people.yaml'}, or confirm it with --accept-warnings if the "
+                      "warning does not apply.", highlight=False, markup=False)
+        raise typer.Exit(1)
+    except ValueError as e:
+        console.print(f"Not approved: {e}", style="red", highlight=False, markup=False)
+        raise typer.Exit(1)
     except ApprovalConflict:
         console.print(f"[red]{ws.spec_yaml} changed while it was being checked. Approve it again.[/]")
         raise typer.Exit(1)
@@ -579,7 +709,7 @@ def demo(
     if run_pipeline:
         from .pipeline import SpecInvalid
 
-        p = _pipeline(cfg_path, "skip")
+        p = _pipeline(cfg_path, "demo")
         with _exclusive(p):
             try:
                 report = p.run_all(fresh=True)

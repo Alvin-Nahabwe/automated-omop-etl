@@ -9,6 +9,7 @@
   <h2>Review</h2>
   <p>{{ gate_line(gate) }}</p>
   {% if gate.approval and gate.approval.note %}<p class="small">“{{ gate.approval.note }}”</p>{% endif %}
+  {% if changed and not sees %}<div class="callout">The design changed since it was approved. Reviewers and operators can see the changes.</div>{% endif %}
   {% if diff %}
     <div class="callout">The design changed since it was approved (by a hand edit, a redraft or the repair agent). Changes:</div>
     <pre class="diff" role="region" tabindex="0" aria-label="Changes to the ETL design since it was approved">{% for line in diff %}{% if line.startswith('@@') %}<span class="hunk">{{ line }}</span>{% elif line.startswith('+') and not line.startswith('+++') %}<span class="add">{{ line }}</span>{% elif line.startswith('-') and not line.startswith('---') %}<span class="del">{{ line }}</span>{% else %}{{ line }}
@@ -47,12 +48,13 @@
 {% endif %}
 
 {% if spec_error %}
-<div class="callout bad"><strong>etl_spec.yaml has errors</strong> and cannot be used until they are fixed on the server.<pre class="yaml" role="region" tabindex="0" aria-label="Errors in etl_spec.yaml">{{ spec_error }}</pre></div>
+<div class="callout bad"><strong>etl_spec.yaml has errors</strong> and cannot be used until they are fixed on the server.{% if sees %}<pre class="yaml" role="region" tabindex="0" aria-label="Errors in etl_spec.yaml">{{ spec_error }}</pre>{% else %} {{ spec_error }}{% endif %}</div>
 {% endif %}
 
 {% if spec %}
 <section class="card">
   <h2>Overview</h2>
+  {% if not sees %}<p class="small muted">A constant written <code>&#39;&lt;withheld 1&gt;&#39;</code> is a source value that few people have. Reasons, assumptions, questions and the file itself are shown to reviewers and operators only.</p>{% endif %}
   <dl class="facts">
     <dt>People</dt><dd><code>{{ spec.person_key.table }}</code> keyed by <code>{{ spec.person_key.expression }}</code>{% for s in key_sources.person %}<br><span class="small">also <code>{{ s.table }}</code> keyed by <code>{{ s.expression }}</code></span>{% endfor %}</dd>
     <dt>Visits</dt><dd>{% if spec.visit_key %}<code>{{ spec.visit_key.table }}</code> keyed by <code>{{ spec.visit_key.expression }}</code>{% for s in key_sources.visit %}<br><span class="small">also <code>{{ s.table }}</code> keyed by <code>{{ s.expression }}</code></span>{% endfor %}{% else %}<span class="muted">none</span>{% endif %}</dd>

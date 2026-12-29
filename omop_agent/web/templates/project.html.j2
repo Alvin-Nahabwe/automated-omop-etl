@@ -16,11 +16,15 @@
   {{ conflicts|join('; ') }}. Give it its own schema names in <code>omop_agent.yaml</code> (for example <code>{{ project.id|lower|replace('-', '_') }}_cdm</code>); runs from this app are refused until then.</div>
 {% endif %}
 
+{% if old_prompts %}<div class="callout">{{ old_prompts }}</div>{% endif %}
+
 <div class="grid">
   <section class="card">
     <h2>Review steps</h2>
+    <p><strong>People</strong><br>{{ gate_line(gates.people) }}<br><a href="/p/{{ project.id }}/people">Check how each table leads to a person</a></p>
     <p><strong>Privacy review</strong><br>{% if sends_data %}{{ gate_line(gates.privacy) }}<br><a href="/p/{{ project.id }}/privacy">Check what is sent to the model</a>{% else %}<span class="muted small">Not needed: this project's prompts do not leave your own servers.</span>{% endif %}</p>
     <p><strong>ETL design</strong><br>{{ gate_line(gates.design) }}<br><a href="/p/{{ project.id }}/spec">Review the ETL design</a></p>
+    {% if gates.codes.ready %}<p><strong>Codes sent for mapping</strong><br>{{ gate_line(gates.codes) }}<br><a href="/p/{{ project.id }}/codes">Check the codes</a></p>{% endif %}
     <p><strong>Code mappings</strong><br>{{ gate_line(gates.vocab_map) }}<br>
       {% if counts %}<span class="small">{{ counts.review }} need review · {{ counts.unmapped }} without a concept · {{ counts.all }} in total</span><br>{% endif %}
       <a href="/p/{{ project.id }}/mappings">Review the code mappings</a></p>
