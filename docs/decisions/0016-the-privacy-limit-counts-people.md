@@ -33,7 +33,10 @@ column numbers people: a card number, a visit number and a patient number look a
 * A wrong confirmation defeats the rule. The warnings and the wording of the page are the only guard.
 * The model sees fewer values. On the demo it lost 96 dates of 308 listed values, each held by fewer than
   five people, and 16 more common dates took places they left. The mappings and check results stayed the
-  same. No live model has been tried.
+  same. A small local model (Qwen3-4B) chose the same concepts for the demo's 28 open codes as it had before
+  the change: the recorded one for 23.
+* The repair agent learns less: a count about nobody, or one that leaves nobody out, is refused like a count
+  about one to four people (`KI-150` in [../known-issues.md](../known-issues.md)).
 * Profiling takes longer, because people are counted for every value of every column
   ([../architecture.md](../architecture.md#measured-performance)).
 * Small counts can still be worked out by combining several answers, or from exact totals of rows

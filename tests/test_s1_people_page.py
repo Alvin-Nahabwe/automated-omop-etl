@@ -175,12 +175,12 @@ def test_a_viewer_sees_the_links_and_can_change_nothing(site):
     assert load_links(p.ws) == before and not gate_state(p.ws, "people").current
 
 
-def test_a_damaged_links_file_is_quoted_to_reviewers_only(site):
+def test_what_is_wrong_in_a_damaged_links_file_is_told_to_reviewers_only(site):
     app, p = site
     (p.ws.root / "people.yaml").write_text("tables: {visits: {link: person, column: study, note: Zyx-0451}}")
-    assert "Zyx-0451" not in signed_in(app, "vera").get(PAGE).text
+    assert "tables.visits" not in signed_in(app, "vera").get(PAGE).text
     page = signed_in(app, "rita").get(PAGE).text
-    assert "people.yaml cannot be read" in page and "Save the links" not in page
+    assert "people.yaml cannot be read: tables.visits" in page and "Zyx-0451" not in page and "Save the links" not in page
 
 
 def test_the_overview_names_the_open_confirmation(site):

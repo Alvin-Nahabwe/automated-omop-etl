@@ -275,12 +275,16 @@ class Pipeline:
     def _codes_gate(self, terms: list[SourceTerm], profile: SourceProfile | None) -> None:
         """Before source codes are sent for mapping: those the approved profile text did not show."""
         from . import codes_review
+        from .privacy_review import sends_to_llm
 
         if codes_review.refresh(self.cfg, self.ws, terms, profile) is None:
             self.ws.audit("codes_review_not_needed")
-            if self.ws.stage_status("codes") == "awaiting_review":
+            waiting = self.ws.stage_status("codes") == "awaiting_review"
+            if waiting:
                 self.ws.mark("codes", "done", note="no code to show: nothing new is sent")
-            return
+            if waiting or not sends_to_llm(self.cfg):
+                codes_review.discard(self.ws)
+            return  # otherwise the review of the codes sent earlier stays, approved or not, for the report
         self._gate("codes", "Check the source codes that will be sent to the model for mapping.",
                    [str(self.ws.root / codes_review.REVIEW_MD)])
         self.ws.mark("codes", "done")

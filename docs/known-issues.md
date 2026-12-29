@@ -4,7 +4,7 @@ Open defects, accepted risks and parked decisions, with what should prompt picki
 of the product's scope are in [limitations.md](limitations.md).
 
 An entry is added when a change knowingly leaves something undone, and removed by the change that
-resolves it. Its number is permanent and never reused. **Next number: KI-150**; raise it with each entry you
+resolves it. Its number is permanent and never reused. **Next number: KI-152**; raise it with each entry you
 add. The list is what the maintainers know of, not a complete audit.
 Security-relevant entries whose details are withheld are in the
 [last section](#entries-with-withheld-details).
@@ -136,6 +136,17 @@ Security-relevant entries whose details are withheld are in the
   small or to stand beside a small one (`omop_agent/quality/counting.py`). Accepted while the agent's prompts
   are recorded and its counts are rounded; added noise would close it. *Pick up:* repairs as proposals (slice S3 of the
   [roadmap](product/roadmap.md)), or a site whose model server is not its own.
+* `KI-150` **A small model gets little from the repair agent's counts.** In one round with Qwen3-4B on the demo,
+  12 of 32 tool calls failed because the model took the schema's name in the database from the failed checks'
+  SQL (`omop_agent/quality/repair.py`), while the tools accept only `src`, `cdm`, `vocab`
+  and `etl`. Of the 8 counts it then asked for correctly, 1 gave a number, 1 used a filter that is not allowed,
+  and 6 were about nobody or everybody, which reads as "fewer than 5 people". It ended by describing three
+  edits and making none, and the report said so. *Pick up:* repairs as proposals (slice S3 of the
+  [roadmap](product/roadmap.md)).
+* `KI-151` **The report can stop saying that codes were sent without approval.** The note rests on
+  `codes_review.json`, which holds the last list of codes only. When a run with `--yes` sent codes and a later
+  run asks about other codes, the new list replaces the old one (`omop_agent/codes_review.py`). The audit trail
+  keeps both runs. *Pick up:* the record of a build, slice S2 of the [roadmap](product/roadmap.md).
 
 ## Files, reports and the web app
 

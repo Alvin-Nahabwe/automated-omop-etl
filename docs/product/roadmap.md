@@ -98,7 +98,7 @@ V1 can also show that White Rabbit, Usagi and hand-written SQL beat both. That i
 ## S2. The result page says what happened. Size M to L
 
 **User problem.** An OMOP lead sees "passed" and cannot tell that every diagnosis was filtered out. That the design changed after approval is only in a separate label.
-**Closes.** `ETL-1`, `ETL-2` in part (see below), `ETL-3`, `ETL-9`, `ETL-10`, `ETL-11` (large losses), `ETL-13`, `ETL-14`, `APP-1` (labels), `APP-2`, `APP-4`, `MAP-2`, `AI-2`, and `KI-138`, `KI-141` and `KI-145` (details withheld). **Decisions** A2 (labels), A7 (counts), A12 (the record of a build), A13. **Requirements** REQ-17, REQ-23, REQ-25 (counts), REQ-26 (warnings), REQ-32. **Register entries to settle** `KI-127`, `KI-128`, `KI-129`, `KI-143`, `KI-148`.
+**Closes.** `ETL-1`, `ETL-2` in part (see below), `ETL-3`, `ETL-9`, `ETL-10`, `ETL-11` (large losses), `ETL-13`, `ETL-14`, `APP-1` (labels), `APP-2`, `APP-4`, `MAP-2`, `AI-2`, and `KI-138`, `KI-141` and `KI-145` (details withheld). **Decisions** A2 (labels), A7 (counts), A12 (the record of a build), A13. **Requirements** REQ-17, REQ-23, REQ-25 (counts), REQ-26 (warnings), REQ-32. **Register entries to settle** `KI-127`, `KI-128`, `KI-129`, `KI-143`, `KI-148`, `KI-151`.
 
 This is two pull requests if one is too large to review: items 1, 2 and 10 to 13 first (what was read and what was lost), then the rest (what the pages say).
 

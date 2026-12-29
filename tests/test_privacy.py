@@ -136,6 +136,23 @@ def test_current_setting_suppresses_values_a_laxer_profile_kept():
     assert all(c.top_values == [] for c in view.tables[0].columns)
 
 
+@pytest.mark.parametrize("kind, ends", [
+    ("integer", ("1001", "1060")), ("float", ("41.2", "97.5")), ("date", ("1931-02-03", "2019-05-06")),
+    ("datetime", ("1931-02-03T10:00:00", "2019-05-06T10:00:00")), ("time", ("03:10", "22:50")), ("string", ("Asthma", "Zoster"))])
+def test_a_range_checked_against_a_laxer_limit_is_not_shown(kind, ends):
+    column = ColumnProfile(name="x", inferred_type=kind, n_rows=1000, n_null=940, n_distinct=60, unique=True,
+                           min_value=ends[0], max_value=ends[1], mean=62.5)
+    profile = _profile()
+    profile.tables[0].columns = [column]
+    same, stricter = (llm_view(profile, PrivacyConfig(min_cell_count=k)).tables[0].columns[0] for k in (5, 10))
+    assert same.min_value and same.max_value and same.mean == 62.5
+    assert (stricter.min_value, stricter.max_value, stricter.mean) == (None, None, None)
+    # ends that enough people have, by the stricter limit, are listed values
+    column.top_values = [ValueFreq(value=v, count=30, people=30) for v in ends]
+    listed = llm_view(profile, PrivacyConfig(min_cell_count=10)).tables[0].columns[0]
+    assert listed.min_value and listed.max_value
+
+
 def _project(tmp_path, provider="openai_compatible", **privacy) -> ProjectConfig:
     llm = {"provider": provider, **({"replay_dir": str(tmp_path / "replay")} if provider == "replay" else {})}
     return ProjectConfig.model_validate({

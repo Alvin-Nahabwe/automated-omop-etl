@@ -504,14 +504,7 @@ def links_path(ws: Workspace) -> Path:
 def load_links(at: Workspace | Path | str) -> PeopleLinks | None:
     """The links of a workspace (or of the folder of one that need not exist yet)."""
     path = links_path(at) if isinstance(at, Workspace) else Path(at) / PEOPLE_YAML
-    if not path.exists():
-        return None
-    try:
-        return PeopleLinks.model_validate(yaml.safe_load(path.read_text()) or {})
-    except yaml.YAMLError as e:
-        raise UnreadableFile(f"{PEOPLE_YAML} cannot be read: it is not valid YAML ({type(e).__name__})") from e
-    except ValueError as e:
-        raise UnreadableFile(f"{PEOPLE_YAML} cannot be read: {e}") from e
+    return Workspace.load_yaml(path, PeopleLinks, empty={}) if path.exists() else None
 
 
 def save_links(ws: Workspace, links: PeopleLinks) -> Path:

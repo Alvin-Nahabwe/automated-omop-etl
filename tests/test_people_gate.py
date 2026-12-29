@@ -10,6 +10,7 @@ from typer.testing import CliRunner
 from conftest import make_config
 from omop_agent import approvals, people_review
 from omop_agent.approvals import gate_state, record_approval, recorded_approver
+from omop_agent.fsutil import UnreadableFile
 from omop_agent.people import (
     ColumnFacts, PeopleFacts, PeopleLinks, PersonLink, TableFacts, link_warnings, load_links, save_facts, save_links,
 )
@@ -242,3 +243,11 @@ def test_the_command_line_shows_the_warnings_and_takes_the_confirmation(project,
     assert run("approve", "people", "--by", "Asha", "--accept-warnings").exit_code == 0
     assert "approved" in run("status").output
     assert run("profile").exit_code == 0
+
+
+def test_a_people_file_that_is_not_valid_is_named_with_the_place_but_not_the_value(tmp_path):
+    ws = Workspace(tmp_path / "w")
+    (ws.root / "people.yaml").write_text("tables:\n  notes:\n    link: Takayasu\n")
+    with pytest.raises(UnreadableFile, match="people.yaml cannot be read: tables.notes.link: ") as e:
+        load_links(ws)
+    assert "Takayasu" not in str(e.value)

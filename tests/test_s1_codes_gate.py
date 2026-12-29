@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import csv
+import json
 
 import pytest
 
-
 from conftest import make_config
 from omop_agent import codes_review
-from omop_agent.approvals import gate_state, record_approval, recorded_approver
-from omop_agent.models import ETLSpec
+from omop_agent.approvals import GATES, gate_state, record_approval, recorded_approver
+from omop_agent.models import ETLSpec, MappingDecision
 from omop_agent.pipeline import Pipeline, PipelineStopped, auto_approve
+from omop_agent.report.inspection import _reviews
 from people_cases import FEW, THE_PERSON, write_source
 from test_vocab import CapturingLLM
 
@@ -145,3 +146,38 @@ def test_run_yes_and_on_premises_need_no_codes_review_and_leave_no_file(project)
     assert not codes_review.review_path(project.ws).exists()
 
 
+def reported(p) -> tuple[dict, list[str]]:
+    """The report's row for the codes and its caveats, as after a run."""
+    decisions = [MappingDecision.model_validate(d) for d in json.loads(p.ws.decisions_json.read_text())]
+    rows, caveats = _reviews(p.cfg, p.ws, p.ws.read_audit(), [], decisions)
+    return next(r for r in rows if r["gate"] == GATES["codes"]), [c for c in caveats if "source codes" in c]
+
+
+@pytest.mark.postgres
+def test_continuing_after_the_mapping_review_keeps_the_approval_of_the_codes(project):
+    for stage in ("codes", "vocab_map"):
+        with pytest.raises(PipelineStopped):
+            project.map_vocabulary()
+        record_approval(project.ws, stage, "Asha")
+    calls = len(project.llm.calls)
+    project.map_vocabulary()
+    row, caveats = reported(project)
+    assert len(project.llm.calls) == calls and caveats == []
+    assert (row["state"], row["by"]) == ("approved", "Asha")
+
+
+@pytest.mark.postgres
+def test_codes_sent_without_approval_are_still_reported_after_a_run_that_sends_none(project):
+    project.approver = auto_approve
+    for _ in range(2):
+        project.map_vocabulary()
+        row, caveats = reported(project)
+        assert row["state"] == "awaiting review" and len(caveats) == 1
+
+
+@pytest.mark.postgres
+def test_codes_that_wait_and_are_no_longer_mapped_need_no_approval(project):
+    with pytest.raises(PipelineStopped, match="approve codes"):
+        project.map_vocabulary()
+    project._codes_gate([], project.load_profile())
+    assert not codes_review.review_path(project.ws).exists() and project.ws.stage_status("codes") == "done"

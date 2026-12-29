@@ -227,10 +227,13 @@ class Workspace:
         )
         return atomic_write_text(path, (header + "\n" if header else "") + body)
 
-    def load_yaml(self, path: Path, cls: type[T]) -> T:
-        """Raises UnreadableFile for a file that is damaged or not valid, with the places to correct."""
+    @staticmethod
+    def load_yaml(path: Path, cls: type[T], empty: Any = None) -> T:
+        """Raises UnreadableFile for a file that is damaged or not valid, with the places to correct.
+        ``empty`` stands for the content of an empty file."""
         try:
-            return cls.model_validate(yaml.safe_load(path.read_text()))
+            data = yaml.safe_load(path.read_text())
+            return cls.model_validate(empty if data is None else data)
         except yaml.YAMLError as e:
             mark = getattr(e, "problem_mark", None)
             why = f"it is not valid YAML{f' (line {mark.line + 1})' if mark is not None else ''}"

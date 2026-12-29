@@ -336,10 +336,10 @@ def llm_view(profile: SourceProfile, cfg: PrivacyConfig) -> SourceProfile:
                 "n_rare_offsets": c.n_rare_offsets + sum(v.count for v in c.tz_offsets) - sum(v.count for v in offsets),
             }
             listed = {v.value for v in kept}
-            # the profile checked the ends of a text range against its own threshold, not a stricter one
-            unchecked = k > profile.min_cell_count and c.inferred_type == "string" and not {
-                c.min_value, c.max_value} <= listed
-            if unchecked or _range_reveals_rare_value(c, listed):
+            if k > profile.min_cell_count and not {c.min_value, c.max_value} <= listed:
+                # the profile checked the range and the mean against its own threshold, not a stricter one
+                update.update(min_value=None, max_value=None, mean=None)
+            elif _range_reveals_rare_value(c, listed):
                 update.update(min_value=None, max_value=None)
             else:
                 update.update(min_value=_coarsen(c, c.min_value), max_value=_coarsen(c, c.max_value))

@@ -110,11 +110,9 @@ def render_md(review: dict[str, Any]) -> str:
 
 
 def refresh(cfg: ProjectConfig, ws: Workspace, terms: Iterable[SourceTerm], profile: SourceProfile | None) -> dict[str, Any] | None:
-    """Write the review of the codes about to be sent, and return it. None, and no files, when there is
-    nothing new to show."""
+    """Write the review of the codes about to be sent, and return it. None when there is nothing new to show."""
     review = build_review(cfg, terms, profile)
     if review is None:
-        discard(ws)
         return None
     atomic_write_text(review_path(ws), json.dumps(review, indent=1, sort_keys=True) + "\n")
     atomic_write_text(ws.root / REVIEW_MD, render_md(review))
