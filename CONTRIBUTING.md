@@ -104,7 +104,9 @@ CI runs the suite, the demo and both image jobs on every push and pull request.
 | Path | Contents |
 |---|---|
 | `omop_agent/pipeline.py`, `cli.py` | the stages and the commands that run them |
-| `omop_agent/profiling/`, `privacy.py`, `privacy_review.py` | profiling the source, and what of it may reach a model |
+| `omop_agent/people.py`, `people_review.py` | which person each source row belongs to, and its confirmation |
+| `omop_agent/profiling/`, `privacy.py`, `privacy_review.py`, `codes_review.py`, `lookalike.py` | profiling the source, and what of it may reach a model |
+| `omop_agent/literals.py`, `outside.py`, `old_prompts.py` | what viewers and shared reports see, and files of the earlier rule |
 | `omop_agent/design/` | designing and validating the ETL spec |
 | `omop_agent/vocab/` | the Athena vocabulary, concept mapping and the mapping memory |
 | `omop_agent/etl/`, `cdm/`, `sqlguard.py`, `pii_reads.py` | compiling the spec to SQL, checking it and running it |
@@ -127,13 +129,18 @@ A mistake in these places can expose patient data or let unreviewed work through
 as the permitted case, and have someone else review the change. The list may be incomplete: a change that
 decides who sees something, or what leaves the server, belongs here too.
 
-* **What reaches the model**: `omop_agent/privacy.py`, `privacy_review.py`, the repair agent's tools and
-  `redact_error` in `quality/repair.py`, and any code that builds a prompt or a tool result. No patient
-  row, small cell or direct identifier may reach a prompt, a tool result or an error sent to the model.
+* **How people are counted**: `people.py`, `people_review.py`, and `common` in `privacy.py`, the only test of
+  whether enough people have a value. A count that is missing withholds; nothing falls back to rows.
+* **What reaches the model**: `omop_agent/privacy.py`, `privacy_review.py`, `codes_review.py`,
+  `lookalike.py`, `literals.py`, `vocab/mapper.py`, `vocab/memory.py`, the repair agent's tools and
+  `redact_error` in `quality/repair.py`, `quality/counting.py`, and any code that builds a prompt or a tool
+  result. No patient row, value that few people have or direct identifier may reach a prompt, a tool
+  result or an error sent to the model.
 * **What leaves in files**: the shareable report (`build_report(..., shareable=True)` in
-  `report/inspection.py`), and the refusal of mappings that load direct identifiers (`_pii_loaded` in
+  `report/inspection.py`, `outside.py`), and the refusal of mappings that load direct identifiers (`_pii_loaded` in
   `design/validate.py`).
-* **Review gates**: `approvals.py`, `Pipeline._gate`, and the callers that choose the approver.
+* **Review gates**: `approvals.py`, `Pipeline._gate`, `Pipeline._people_gate` (which nothing may skip but the
+  demo), and the callers that choose the approver.
   `Pipeline.approver` defaults to `auto_approve`, so a gate is only as strong as `_pipeline` in `cli.py`,
   the `approve` command and `web/worker.py`.
 * **SQL from the model or the spec**: `sqlguard.py` and its callers, and the database role each build step
@@ -142,6 +149,8 @@ decides who sees something, or what leaves the server, belongs here too.
   sign-in limits, `safe_next` and the Content-Security-Policy values in `web/security.py`; the
   `csrf_token` fields and autoescaping of the templates; path containment in `web/projects.py`;
   `WORKER_HIDDEN_ENV` in `web/jobs.py`; the 0600 modes of `users.json`, `secret_key` and `access.jsonl`.
+* **Files under `work/`**: the 0700 mode of a new folder and the 0600 modes of prompts and recordings
+  (`workspace.py`, `llm/base.py`).
 * **Deployment**: `deploy/compose.yaml` (the bind address, `FORWARDED_ALLOW_IPS`, the unpublished database,
   the read-only `source` mount), `deploy/postgres-init/10-omop-role.sh`, and the grants to
   `target.etl_role`.

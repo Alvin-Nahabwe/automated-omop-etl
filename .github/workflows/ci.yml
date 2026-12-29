@@ -98,7 +98,7 @@ jobs:
       - name: Demo with Achilles and the official DQD
         run: |
           docker compose run --rm -T app demo /srv/projects/demo
-          python3 - <<'PY'
+          sudo python3 - <<'PY'  # the project's work folder belongs to the image's user
           import json
           d = json.load(open("projects/demo/work/dq_results.json"))
           assert d["engine"] == "builtin+dqd", d["engine"]
@@ -110,4 +110,4 @@ jobs:
         if: failure()
         run: |
           docker compose logs
-          cat projects/demo/work/dqd/rscript.log || true
+          sudo cat projects/demo/work/dqd/rscript.log || true

@@ -1,5 +1,5 @@
 {% extends "base.html.j2" %}
-{% from "_macros.html.j2" import badge, gate_line, approve_form %}
+{% from "_macros.html.j2" import badge, gate_line, approve_form, reasons %}
 {% block title %}Code mappings · {{ project.name }}{% endblock %}
 {% macro concept(c, current=false) -%}
 <span><strong>{{ c.concept_id }}</strong> {{ c.concept_name }}{% if current %} <span class="badge b-muted">current</span>{% endif %}<br>
@@ -9,8 +9,12 @@
 <h1>Code mappings</h1>
 <p class="sub">Each local code, how often it occurs, and the standard concept the model proposed (the Usagi step). Approve it, pick another concept, flag it for discussion, or reject it. Your name and note are saved with every change.</p>
 
+{% if gate.unreadable %}{{ reasons(gate) }}{% endif %}
+{% for problem in file_problems or [] %}<div class="callout bad">{{ problem }}</div>
+{% endfor %}
 {% if decisions is none %}
-<div class="card"><p class="muted">There are no mappings yet. A pipeline run maps the codes once the ETL design is approved.</p></div>
+<div class="card"><p class="muted">There are no mappings yet. A pipeline run maps the codes once the ETL design is approved.</p>
+  {% if codes_gate.ready %}<p><a href="/p/{{ project.id }}/codes">Codes sent to the model for mapping</a> {{ badge(codes_gate.label) }}</p>{% endif %}</div>
 {% else %}
 
 <section class="card">
@@ -24,11 +28,11 @@
     <div class="stat"><div class="v">{{ counts.all }}</div><div class="k">in total{% if vocab %} in {{ vocab }}{% endif %}</div></div>
   </div>
   {% if changes %}
-    <div class="callout">{{ changes|length }} mapping(s) changed since the last approval:
+    <div class="callout">{{ changes|length }} mapping(s) changed since the last approval{% if sees %}:
       <ul class="small">{% for c in changes[:12] %}<li><code>{{ c.source_vocabulary_id }}</code> {{ c.source_code }}:
         {% if c.before %}{{ c.before.target_concept_id }} ({{ c.before.status|lower }}){% else %}new{% endif %} →
         {% if c.after %}{{ c.after.target_concept_id }} ({{ c.after.status|lower }}){% else %}removed{% endif %}</li>{% endfor %}
-        {% if changes|length > 12 %}<li>… and {{ changes|length - 12 }} more</li>{% endif %}</ul></div>
+        {% if changes|length > 12 %}<li>… and {{ changes|length - 12 }} more</li>{% endif %}</ul>{% else %}.{% endif %}</div>
   {% endif %}
   {% if gate.ready and not gate.current and counts.review %}
     <p class="small">{{ counts.review }} mapping(s) still need review.
@@ -38,6 +42,8 @@
   {{ approve_form('/p/' ~ project.id ~ '/mappings/approve', gate, csrf, 'code mappings', user) }}
 </section>
 
+{% if codes_gate.ready %}<p class="small"><a href="/p/{{ project.id }}/codes">Codes sent to the model for mapping</a> {{ badge(codes_gate.label) }}</p>{% endif %}
+{% if withheld %}<div class="callout">{{ withheld|length }} code(s) are withheld, with the concept each was mapped to: fewer than {{ min_people }} people have them, they read like a person's name or number, or their people were not counted. Reviewers and operators can see them.</div>{% endif %}
 {% if busy %}<div class="callout">A pipeline run is in progress. You can read the mappings, but edits are paused until it finishes.</div>{% endif %}
 {% if not db_ok %}<div class="callout">The vocabulary database cannot be reached right now. You can approve, flag or reject, but not search the vocabulary or choose a concept that is not listed.</div>{% endif %}
 
@@ -69,18 +75,18 @@
       <span>{{ badge(d.status|lower) }}</span>
       <span><span class="code">{{ d.source_code }}</span>{% if d.source_name and d.source_name != d.source_code %}<br><span class="muted small">{{ d.source_name }}</span>{% endif %}
         {% if not vocab %}<br><span class="muted small">{{ d.source_vocabulary_id }}</span>{% endif %}
-        <span class="muted small show-sm">{{ records(d) }} records</span></span>
+        <span class="muted small show-sm">records: {{ records(d) }}</span></span>
       <span class="n hide-sm">{{ records(d) }}</span>
-      <span class="target">{% if d.target_concept_id %}<strong>{{ d.target_concept_id }}</strong> {{ d.target_concept_name or '' }}<br><span class="muted small">{{ d.target_vocabulary_id or '' }} · {{ d.target_domain_id or '' }}</span>{% else %}<span class="muted">no standard concept</span>{% endif %}</span>
-      <span class="n hide-sm">{{ '%.2f'|format(d.confidence) }}</span>
+      <span class="target">{% if d.target_concept_id %}<strong>{{ d.target_concept_id }}</strong> {{ d.target_concept_name or '' }}<br><span class="muted small">{{ d.target_vocabulary_id or '' }} · {{ d.target_domain_id or '' }}</span>{% elif d.source_code in withheld %}<span class="muted">withheld</span>{% else %}<span class="muted">no standard concept</span>{% endif %}</span>
+      <span class="n hide-sm">{{ '' if d.source_code in withheld else '%.2f'|format(d.confidence) }}</span>
     </summary>
     <div class="term-body">
       <div>
         <h3>Why</h3>
-        <p class="why small">{{ d.rationale or '—' }}</p>
+        <p class="why small">{{ (d.rationale or '—') if sees else 'Shown to reviewers and operators only.' }}</p>
         <dl class="facts small">
           <dt>Method</dt><dd>{{ d.method }}</dd>
-          <dt>Equivalence</dt><dd>{{ d.equivalence|lower }}</dd>
+          {% if d.source_code not in withheld %}<dt>Equivalence</dt><dd>{{ d.equivalence|lower }}</dd>{% endif %}
           {% if d.target_domain %}<dt>Target domain</dt><dd>{{ d.target_domain }}{% if d.accepted_domains|length > 1 %} <span class="muted small">(also accepted: {{ d.accepted_domains[1:]|join(', ') }}; the record moves to the table of the concept's domain)</span>{% endif %}</dd>{% endif %}
           {% if d.reviewed_by %}<dt>Reviewed</dt><dd>{{ d.reviewed_by }}, {{ d.reviewed_at|dt }}</dd>{% endif %}
           {% if d.review_note %}<dt>Reviewer's note</dt><dd>{{ d.review_note }}</dd>{% endif %}

@@ -24,6 +24,8 @@ from typing import Any, Callable, TypeVar
 
 from pydantic import BaseModel
 
+from ..fsutil import atomic_write_text
+from ..people import RULE
 from ..workspace import Workspace
 
 # httpx logs every request at INFO with the full URL, and llm.base_url can carry a user, password
@@ -189,8 +191,9 @@ class LLMClient(ABC):
         if self.workspace is None:
             return
         calls_dir = self.workspace.llm_calls_dir
-        calls_dir.mkdir(exist_ok=True)
+        calls_dir.mkdir(mode=0o700, exist_ok=True)
         record = {
+            "rule": RULE,  # first: old_prompts.py reads no further
             "provider": self.provider,
             "model": self.model,
             "stage": stage,
@@ -204,11 +207,13 @@ class LLMClient(ABC):
             "usage": usage or {},
             "error": error,
         }
-        n = len(list(calls_dir.glob("*.json"))) + 1
+        # after the last one: earlier records may have been deleted (old_prompts.py)
+        n = max((int(m[0]) for p in calls_dir.glob("*.json") if (m := re.match(r"\d+", p.name))), default=0) + 1
         path = calls_dir / f"{n:04d}_{safe_key(stage)}_{safe_key(key)}.json"
         # a lone surrogate (text that cannot be UTF-8) is written as its \uXXXX escape, which JSON
         # reads back as the same string: the record never fails in place of the call's own error
-        path.write_text(json.dumps(record, indent=2, default=str, ensure_ascii=False), errors="backslashreplace")
+        text = json.dumps(record, indent=2, default=str, ensure_ascii=False)
+        atomic_write_text(path, text.encode("utf-8", "backslashreplace").decode("utf-8"), mode=0o600)
         self.workspace.audit(
             "llm_call",
             stage=stage,

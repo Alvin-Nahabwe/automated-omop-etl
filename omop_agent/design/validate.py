@@ -1410,12 +1410,11 @@ def _static_spec(spec: ETLSpec, cat: _SourceCatalog) -> list[SpecIssue]:
 
 
 def _offset_problem(col: ColumnProfile) -> str | None:
-    """Why the offsets profiled in ``col`` need etl.timezone, or None. Offsets seen fewer than
-    min_cell_count times are only counted (n_rare_offsets): with a listed offset they make several;
-    alone they may all be one offset, which is not flagged."""
+    """Why the offsets profiled in ``col`` need etl.timezone, or None. Offsets that fewer than
+    min_cell_count people have are only counted (n_rare_offsets, n_offsets), not named."""
     offsets = [v.value for v in col.tz_offsets]
-    if len(offsets) > 1 or (offsets and col.n_rare_offsets):
-        rare = " and others seen too rarely to name" if col.n_rare_offsets else ""
+    if len(offsets) > 1 or (offsets and col.n_rare_offsets) or col.n_offsets > 1:
+        rare = (" and others seen too rarely to name" if offsets else "too rare to name") if col.n_rare_offsets else ""
         return "several time zone offsets (" + ", ".join(repr(o) for o in offsets) + rare + ")"
     if offsets and offsets[0] in ("Z", "+00:00", "-00:00"):
         return f"the offset {offsets[0]!r} (UTC)"

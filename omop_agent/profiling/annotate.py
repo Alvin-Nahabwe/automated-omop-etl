@@ -61,7 +61,7 @@ Common Data Model v5.4. You are reading a scan report of the source, in the styl
 Rabbit: for every table, its row count; for every column, the inferred type, share of nulls, \
 number of distinct values, range, detected date format and most frequent values.
 
-The report contains aggregates only. Values seen fewer than the small-cell threshold have been \
+The report contains aggregates only. Values too few people share have been \
 withheld, and so has every value of columns flagged as direct identifiers (PII) and of \
 high-cardinality key columns. A value missing from a list therefore does not mean it is absent \
 from the data. Do not try to guess or reconstruct withheld values.

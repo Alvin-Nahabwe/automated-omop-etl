@@ -102,6 +102,9 @@ _Not run: no profile.json in the workspace._
 {% if annotations is none %}
 
 _Not run: no annotations.json in the workspace._
+{% elif annotations.left_out %}
+
+_{{ annotations.left_out }} left out of this copy._
 {% elif annotations.notes %}
 
 {% for n in annotations.notes %}
@@ -139,6 +142,11 @@ Fields by kind: {% for k in design.kinds_total %}{{ k.kind }} {{ k.n }}{{ ', ' i
 {% endfor %}
 {% endif %}
 
+{% if design.left_out %}
+
+_Left out of this copy: {{ design.left_out }}._
+{% else %}
+
 **Assumptions**
 {% if design.assumptions %}
 
@@ -159,6 +167,7 @@ _None recorded._
 {% else %}
 
 _None._
+{% endif %}
 {% endif %}
 {% else %}
 _Not run: no etl_spec.yaml in the workspace._
@@ -220,13 +229,17 @@ UNCHECKED mappings are {{ 'loaded into' if mapping.use_unchecked_in_etl else 'ex
 {% for r in mapping.review %}
 | {{ r.status }} | {{ r.vocabulary|md }} | {{ r.code|md }} | {{ r.name|md }} | {{ r.frequency|md }} | {{ r.concept|md }} | {{ r.equivalence }} | {{ r.confidence }} |
 {% endfor %}
-{% if mapping.review_total > mapping.review|length %}
+{% if mapping.review_total - mapping.review_withheld > mapping.review|length %}
 
-_{{ mapping.review_total - mapping.review|length }} more in mappings/*.csv._
+_{{ mapping.review_total - mapping.review_withheld - mapping.review|length }} more in mappings/*.csv._
 {% endif %}
-{% else %}
+{% elif not mapping.review_total %}
 
 _None: every term has been reviewed._
+{% endif %}
+{% if mapping.review_withheld %}
+
+_{{ mapping.review_withheld }} withheld: fewer than {{ project.min_cell_count }} people have them, they read like a person's name or number, or their people were not counted._
 {% endif %}
 {% else %}
 _Not run: no mappings/decisions.json in the workspace._
@@ -384,6 +397,7 @@ _The repair agent made no changes._
 
 {% if cdm %}
 Counts below {{ cdm.min_cell_count }} are shown as "&lt;{{ cdm.min_cell_count }}".{% if cdm.cdm_source %} CDM source: {{ cdm.cdm_source.cdm_source_name|md }} (CDM {{ cdm.cdm_source.cdm_version|md }}, vocabulary {{ cdm.cdm_source.vocabulary_version|md }}).{% endif %}
+{% if cdm.people_issue %} The groups below are withheld: {{ cdm.people_issue|md }}, so the people in each cannot be counted.{% endif %}
 
 
 **Record counts**
@@ -408,6 +422,10 @@ _The CDM tables are empty._
 | {{ r.concept_name|md }} | {{ r.concept_id }} | {{ r.display|md }} | {{ r.bar|textbar }} |
 {% endfor %}
 {% endif %}
+{% if cdm.gender_withheld %}
+
+_{{ cdm.gender_withheld }} group(s) withheld from persons by gender._
+{% endif %}
 {% if cdm.birth_decades %}
 
 **Year of birth by decade**
@@ -418,11 +436,15 @@ _The CDM tables are empty._
 | {{ r.decade }} | {{ r.display|md }} | {{ r.bar|textbar }} |
 {% endfor %}
 {% endif %}
+{% if cdm.decades_withheld %}
+
+_{{ cdm.decades_withheld }} group(s) withheld from year of birth by decade._
+{% endif %}
 {% if cdm.observation_period %}
 
 **Observation period length**: {{ cdm.observation_period.periods|md }} periods for {{ cdm.observation_period.persons|md }} persons;
 {% if cdm.observation_period.suppressed %}
-distribution withheld (fewer than {{ cdm.min_cell_count }} periods).
+distribution withheld (too few).
 {% else %}
 median {{ cdm.observation_period.median_days|num }} days (p10 {{ cdm.observation_period.p10_days|num }}, p90 {{ cdm.observation_period.p90_days|num }}).
 {% endif %}
@@ -433,12 +455,18 @@ Persons with more than one period: {{ cdm.observation_period.multi_period_person
 {% for t in cdm.top_concepts %}
 
 **Top concepts: {{ t.table }}** ({{ t.field }})
+{% if t.withheld %}
+
+_{{ t.withheld }} concept(s) withheld._
+{% endif %}
+{% if t.rows %}
 
 | Concept id | Name | Records | |
 |--:|---|--:|---|
 {% for r in t.rows %}
 | {{ r.concept_id }} | {{ r.concept_name|md }} | {{ r.display|md }} | {{ r.bar|textbar }} |
 {% endfor %}
+{% endif %}
 {% endfor %}
 {% if cdm.errors %}
 

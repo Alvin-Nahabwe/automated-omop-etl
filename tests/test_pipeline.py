@@ -389,7 +389,7 @@ def test_the_memory_marks_a_projects_text_as_allowed_only_while_its_privacy_revi
     llm = LLMConfig(provider="openai_compatible", base_url="http://127.0.0.1:8080/v1")  # not declared on premises
     remote = cfg.model_copy(update={"llm": llm, "mapping": cfg.mapping.model_copy(update={"memory_path": memory_path})})
     approved = MappingDecision(
-        source_vocabulary_id="SRC_DRUG", source_code="AL", source_name="Artemether lumefantrine tabs", frequency=50,
+        source_vocabulary_id="SRC_DRUG", source_code="AL", source_name="Artemether lumefantrine tabs", frequency=50, people=50,
         target_domain="Drug", target_concept_id=2000003001, target_concept_name="c", target_domain_id="Drug",
         equivalence="EQUAL", status="APPROVED", method="manual", reviewed_by="amina", reviewed_at="2026-11-01",
     )
@@ -511,8 +511,8 @@ def test_start_over_survives_a_privacy_stop(demo_project, monkeypatch):
 
 
 def test_cli_init(tmp_path, monkeypatch):
-    monkeypatch.delenv("PGUSER", raising=False)
-    monkeypatch.delenv("PGPASSWORD", raising=False)
+    for name in ("PGUSER", "PGPASSWORD", "OMOP_AGENT_DB_URL"):
+        monkeypatch.delenv(name, raising=False)
     result = CliRunner().invoke(app, ["init", str(tmp_path), "--name", "APHRC: Nairobi HDSS", "--source-type", "CSV"])
     assert result.exit_code == 0, result.output
     cfg = load_config(tmp_path / "omop_agent.yaml")
@@ -521,13 +521,18 @@ def test_cli_init(tmp_path, monkeypatch):
     assert cfg.llm.model == "gpt-oss-120b" and cfg.llm.base_url == "http://127.0.0.1:8080/v1" and cfg.privacy.min_cell_count == 5
     assert cfg.llm.reasoning_effort == "medium"   # explicit: on a CPU, high costs much more time
     assert (cfg.etl.timezone, cfg.etl.partial_dates, cfg.source.na_values) == (None, "widest", None)
-    assert cfg.mapping.memory_path == Path.home() / ".omop-agent" / "mapping_memory.sqlite"
+    # no mapping memory until the owner turns it on, whatever the environment says
     monkeypatch.setenv("OMOP_AGENT_MAPPING_MEMORY", str(tmp_path / "shared.sqlite"))
-    assert load_config(tmp_path / "omop_agent.yaml").mapping.memory_path == tmp_path / "shared.sqlite"
-    monkeypatch.setenv("OMOP_AGENT_MAPPING_MEMORY", "")
+    assert cfg.mapping.memory_path is None
     assert load_config(tmp_path / "omop_agent.yaml").mapping.memory_path is None
     # the commented settings work once uncommented
     text = (tmp_path / "omop_agent.yaml").read_text()
+    (tmp_path / "shares.yaml").write_text(text.replace("# memory_path:", "memory_path:"))
+    assert load_config(tmp_path / "shares.yaml").mapping.memory_path == tmp_path / "shared.sqlite"
+    monkeypatch.setenv("OMOP_AGENT_MAPPING_MEMORY", "")
+    assert load_config(tmp_path / "shares.yaml").mapping.memory_path is None
+    monkeypatch.delenv("OMOP_AGENT_MAPPING_MEMORY")
+    assert load_config(tmp_path / "shares.yaml").mapping.memory_path == Path.home() / ".omop-agent" / "mapping_memory.sqlite"
     assert "# timezone: Africa/Nairobi" in text and "# source_release_date: 2024-06-30" in text
     on = (text.replace("# timezone:", "timezone:").replace("# na_values:", "na_values:")
           .replace("# source_release_date:", "source_release_date:"))

@@ -17,9 +17,9 @@ Privacy:
 
 * ``count_records`` is not SQL. The model names a table, up to three columns to group by and a
   few filters; the tool builds the query itself (identifiers quoted, values bound as
-  parameters) and runs it read-only. It returns counts only: groups with fewer than
-  ``min_cell_count`` records are withheld (their number is reported) and a total below the
-  threshold is shown as ``<k``. Patient, visit and record keys, direct identifiers (PII), CDM
+  parameters) and runs it read-only. It returns rounded counts of records, and none that singles
+  out fewer than ``min_cell_count`` people, alone or beside an earlier answer (``counting.py`` has
+  the rules). Patient, visit and record keys, direct identifiers (PII), dates of birth, CDM
   ``*_id`` columns (except ``*_concept_id``), CDM fields the spec derives from identifiers or
   computes across records, and the person/visit id maps can never be grouped or filtered.
   Vocabulary tables are public reference data and are not suppressed. With
@@ -36,9 +36,9 @@ Privacy:
   the model wrote; every value slot is withheld. Small violated-row counts of failed checks are
   shown as ``<k``.
 
-Residual risk: exact counts over model-chosen filters allow differencing ("tracker") attacks,
-and whether a build succeeds is itself one bit. These channels are low-bandwidth and need a
-deliberate, multi-step effort; noise or query auditing would be needed to close them.
+Residual risk: three or more rounded counts can be combined to tell that a rare value exists, and
+whether a build succeeds is itself one bit. These channels are low-bandwidth and need a deliberate,
+multi-step effort; noise would be needed to close them.
 
 Tool names and input fields are part of recorded replays: do not rename them.
 """
@@ -79,6 +79,7 @@ from ..models import (
     SourceProfile,
     TableLoadResult,
     TableMapping,
+    staged_table,
 )
 from ..pii_reads import (
     SCOPE_REFUSED,
@@ -89,11 +90,16 @@ from ..pii_reads import (
     identifier_reads,
     mapping_scope,
 )
-from ..privacy import _entries, name_rule, pii_columns, pii_references, profile_prompt_text
+from ..literals import Masks, common_values, mask_spec
+from ..outside import count_pair, small_counts_withheld
+from ..lookalike import birth_date_name, looks_like
+from ..people import PeopleLinks, links_digest, load_links
+from ..privacy import _entries, listed_as_not_pii, name_rule, pii_columns, pii_references, profile_prompt_text, small_count
 from ..profiling.profiler import KEY_MAX_LISTED_DISTINCT, _is_key_column
 from ..sqlguard import fragment_issues, strip_literals, strip_values
 from ..workspace import Workspace, utcnow
 from .checks import derived_tables, repairable
+from .counting import FILTER_OPS, MAX_ANSWERS, Cell, Counter, History, about, counted_from
 
 log = logging.getLogger(__name__)
 
@@ -266,11 +272,12 @@ How to work:
    changed filter, a new or changed inner join, another source table, or blanking a populated field. When the cause lies in the source data or in the
    vocabulary coverage (unmapped local codes, implausible dates recorded at source), leave the spec as
    it is and explain the problem for a human.
-5. Privacy: you only ever see aggregates. count_records returns counts of records, optionally grouped by
-   up to three columns: groups with fewer records than the minimum cell count are withheld (only their
-   number is reported) and a small total is shown as "<k". Patient, visit and record identifiers, direct
-   identifiers and CDM *_id columns (except *_concept_id) cannot be grouped or filtered. Never try to
-   retrieve or reconstruct individual records or rare values.
+5. Privacy: you only ever see aggregates. count_records returns rounded counts of records, optionally
+   grouped by up to three columns. A count or group that is about fewer people than the minimum cell
+   count, or that would differ from another one by so few, is not shown. Filter only on values you have
+   been shown. Patient, visit and record identifiers, direct identifiers, dates of birth and CDM *_id
+   columns (except *_concept_id) cannot be grouped or filtered. Never try to retrieve or reconstruct
+   individual records or rare values.
 
 Finish with a short summary: what you changed and why, and what remains for a human to review."""
 
@@ -291,6 +298,14 @@ class RepairState:
     profile: SourceProfile | None = None
     # the columns a join may link on (privacy.link_columns: the reviewed flags only); every caller gives them
     link_columns: dict[str, set[str]] = field(kw_only=True)
+    # how each staged table leads to a person, as the owner confirmed it: what count_records counts by
+    links: PeopleLinks | None = None
+    counted: History = field(init=False)  # the counts already answered
+    # the spec as the model sees it (literals.py): the constants few people have are masked, and an edit
+    # stands there as the model wrote it
+    masks: Masks = field(init=False)
+    shown: ETLSpec = field(init=False)
+    start_shown: ETLSpec = field(init=False)  # and as it was at the start of this round
     iteration: int = 1
     actions: list[RepairAction] = field(default_factory=list)
     trigger: str = ""
@@ -306,6 +321,10 @@ class RepairState:
     def __post_init__(self) -> None:
         if self.start_spec is None:
             self.start_spec = self.spec
+        self.masks = Masks(common_values(self.profile, self.cfg.privacy) if self.cfg is not None else {})
+        self.shown = mask_spec(self.spec, self.masks)
+        self.start_shown = mask_spec(self.start_spec, self.masks)
+        self.counted = History(self.ws, links_digest(self.links) if self.links is not None else "")
 
     def guard_failed(self, guard: str, table: str, field: str | None, error: str, cause: str,
                      plan_error: str | None = None) -> None:
@@ -426,9 +445,9 @@ class RecordFilter(_ToolInput):
     column: str = Field(..., description="A column of the counted table.")
     op: FilterOp = Field(
         ...,
-        description="Comparison: =, <>, <, >, <=, >= and like (SQL LIKE pattern: % matches any text, _ one "
-        "character, and every other character, a backslash included, matches itself) take `value`; "
-        "in / not_in take `values`; is_null / not_null take neither.",
+        description="Comparison: = and <> take `value`; in / not_in take `values`; is_null / not_null take "
+        "neither. For vocabulary tables also <, >, <=, >= and like (SQL LIKE pattern: % matches any text, _ one "
+        "character, and every other character, a backslash included, matches itself), with `value`.",
     )
     value: str | int | float | None = Field(None, description="The value compared with (cast to the column's type).")
     values: list[str | int | float] = Field(
@@ -519,8 +538,17 @@ def _fm_text(fm: FieldMapping | None) -> str:
     return text
 
 
+def _trimmed(value: Any) -> Any:
+    """``value`` without the spaces around its texts: a masked comment leaves some, which a model may not repeat."""
+    if isinstance(value, BaseModel):
+        return {k: _trimmed(v) for k, v in value}
+    if isinstance(value, list):
+        return [_trimmed(v) for v in value]
+    return value.strip() if isinstance(value, str) else value
+
+
 def _same_logic(a: FieldMapping, b: FieldMapping) -> bool:
-    return a.model_dump(exclude={"rationale"}) == b.model_dump(exclude={"rationale"})
+    return _trimmed(a) | {"rationale": None} == _trimmed(b) | {"rationale": None}
 
 
 def _same_mapping_logic(a: TableMapping, b: TableMapping) -> bool:
@@ -534,6 +562,27 @@ def _same_mapping_logic(a: TableMapping, b: TableMapping) -> bool:
     fa = {f.target_field: f for f in a.fields}
     fb = {f.target_field: f for f in b.fields}
     return fa.keys() == fb.keys() and all(_same_logic(fa[n], fb[n]) for n in fa)
+
+
+def _with_what_was_not_shown(
+    new: TableMapping, seen: TableMapping, old: TableMapping, old_seen: TableMapping
+) -> TableMapping:
+    """``new`` with the reasons and SQL comments of ``old``, which the model was not shown, wherever it
+    changed no logic. It wrote ``seen`` from ``old_seen``; ``new`` and ``old`` are the same two mappings
+    with the withheld constants in them."""
+    was = {f.target_field: (f, s) for f, s in zip(old.fields, old_seen.fields)}
+
+    def field(f: FieldMapping, s: FieldMapping) -> FieldMapping:
+        if f.target_field not in was:
+            return f
+        before, shown = was[f.target_field]
+        kept = before if _same_logic(shown, s) else f
+        return kept.model_copy(update={"rationale": f.rationale or before.rationale})
+
+    same = {n: getattr(old, n) for n in ("where", "dedup_order", "joins")
+            if _trimmed(getattr(seen, n)) == _trimmed(getattr(old_seen, n))}
+    return new.model_copy(update={**same, "rationale": new.rationale or old.rationale,
+                                  "fields": [field(f, s) for f, s in zip(new.fields, seen.fields)]})
 
 
 def _mapping_diff(old: TableMapping | None, new: TableMapping) -> str:
@@ -622,11 +671,17 @@ def _pii_pattern(name: str, state: RepairState) -> bool:
     return name_rule(name, state.cfg.privacy) is not None
 
 
+BIRTH_DATE = "a date of birth"
+
+
 def source_column_denial(state: RepairState, table: str, column: str) -> str | None:
     """Why a staged source column may not be grouped or filtered (None if it may)."""
     col = column.lower()
     if col in pii_columns(state.profile, state.cfg.privacy).get(table.lower(), set()) or _pii_pattern(col, state):
         return "a direct identifier (PII)"
+    released = listed_as_not_pii(table, column, state.cfg.privacy)
+    if birth_date_name(column) and not released:
+        return BIRTH_DATE
     tp = state.profile.table(table) if state.profile is not None else None
     if tp is None and state.profile is not None:
         tp = next((t for t in state.profile.tables if t.name.lower() == table.lower()), None)
@@ -637,6 +692,8 @@ def source_column_denial(state: RepairState, table: str, column: str) -> str | N
         return None
     if cp.is_pii:
         return "a direct identifier (PII)"
+    if "birth" in cp.withheld and not released:
+        return BIRTH_DATE
     if _is_key_column(cp.name, cp.n_distinct):
         return "a patient, visit or record key"
     if cp.unique and cp.n_distinct >= state.min_cell_count and (
@@ -644,13 +701,6 @@ def source_column_denial(state: RepairState, table: str, column: str) -> str | N
     ):
         return "a unique record identifier"
     return None
-
-
-def _source_table_name(ref: str) -> str | None:
-    """The staged table a mapping's source/join table reference points at, or None."""
-    ref = ref.strip()
-    m = re.fullmatch(r"(?:\{src\}\.)?\"?([^\".{}]+)\"?", ref)
-    return m.group(1) if m else None
 
 
 _WINDOW_OR_SUBQUERY = re.compile(r"\b(select|over)\b", re.I)
@@ -666,11 +716,11 @@ def _derived_from_identifier(state: RepairState, fm: FieldMapping, tm: TableMapp
     for alias in [tm.source.alias] + [j.alias for j in tm.joins]:
         if re.search(rf"(?<![\w.$]){re.escape(alias)}\b(?!\s*\.)", bare, re.I):
             return f"built from whole source rows ({alias}) in the ETL spec"
-    tables = [t for t in (_source_table_name(r) for r in [tm.source.table] + [j.table for j in tm.joins]) if t]
+    tables = [t for t in (staged_table(r) for r in [tm.source.table] + [j.table for j in tm.joins]) if t]
     for token in sorted(_tokens(fm.expression)):
         for t in tables or [""]:
             reason = source_column_denial(state, t, token)
-            if reason:
+            if reason and not (reason == BIRTH_DATE and fm.target_field.lower() in ("year_of_birth", "month_of_birth")):
                 return f"loaded from {token}, {reason}, in the ETL spec"
     return None
 
@@ -680,17 +730,23 @@ def cdm_column_denial(state: RepairState, table: str, column: str) -> str | None
     col = column.lower()
     if col in ("person_id", "person_source_value"):
         return "a person identifier"
+    if col in ("birth_datetime", "day_of_birth"):
+        return BIRTH_DATE
     if col.endswith("_id") and not col.endswith("_concept_id"):
         return "a record identifier (CDM *_id column)"
     if _pii_pattern(col, state):
         return "a direct identifier (PII)"
-    for tm in state.spec.table_mappings:
-        if tm.target_table.lower() != table.lower():
-            continue
-        fm = next((f for f in tm.fields if f.target_field.lower() == col), None)
-        reason = _derived_from_identifier(state, fm, tm) if fm is not None else None
-        if reason:
-            return reason
+    # the build was made by the spec of the round's start; an edit does not change what it loaded
+    for spec, shown in ((state.start_spec, state.start_shown), (state.spec, state.shown)):
+        for tm, seen in zip(spec.table_mappings, shown.table_mappings):  # type: ignore[union-attr]
+            if tm.target_table.lower() != table.lower():
+                continue
+            fm = next((f for f in tm.fields if f.target_field.lower() == col), None)
+            reason = _derived_from_identifier(state, fm, tm) if fm is not None else None
+            if reason:
+                return reason
+            if any(f.target_field.lower() == col and state.masks.loads_a_stand_in(f.expression) for f in seen.fields):
+                return "loaded with a withheld constant in the ETL spec"
     return None
 
 
@@ -698,6 +754,8 @@ def cdm_column_denial(state: RepairState, table: str, column: str) -> str | None
 
 LOGICAL_SCHEMAS = ("src", "cdm", "vocab", "etl")
 ETL_COUNTABLE = ("source_to_concept_map",)
+# its rows are source codes, some of them one person's: how many there are, by vocabulary, says no more
+STCM_COUNTABLE = ("source_vocabulary_id", "target_vocabulary_id", "invalid_reason")
 ETL_DENIED = ("person_map", "visit_map", "person_map_retired", "visit_map_retired")
 # ETL tables that only generated steps use. Their columns are generic words ('name', 'value') that
 # spec SQL never names, so redact_error does not treat them as identifiers.
@@ -750,7 +808,9 @@ def _denial(state: RepairState, logical: str, table: str, column: str) -> str | 
         return source_column_denial(state, table, column)
     if logical == "cdm":
         return cdm_column_denial(state, table, column)
-    return None  # vocab (public) and etl.source_to_concept_map
+    if logical == "etl" and column.lower() not in STCM_COUNTABLE:
+        return "a code or its description"
+    return None  # vocab is public
 
 
 def _filter_sql(f: RecordFilter, column: str) -> tuple[pgsql.Composable, list[str]] | str:
@@ -793,12 +853,12 @@ def _table_text(rows: list[dict], cols: list[str]) -> list[str]:
 
 
 def count_records(state: RepairState, inp: CountRecordsInput) -> str:
-    """Counts only: the query is built here from the structured input, never from model SQL. An error
+    """Counts only: the query is built here from the structured input, never from model SQL, and records
+    of people are counted by the rules of ``counting``. An error
     about the count's SQL (a filter value its column cannot read) gets one fixed text
     (``COUNT_RECORDS_FAILED``). A count the database cancels at its statement timeout ends the repair
     loop (``CheckTimedOut``); one it cannot run otherwise (a lost connection, a refused permission of
     the connection's role) stops the run (``ToolStopped``)."""
-    k = state.min_cell_count
     try:
         with _readonly(state.conn):
             apply_session(state.conn, state.cfg)  # compare dates and times as the build does
@@ -853,34 +913,28 @@ def count_records(state: RepairState, inp: CountRecordsInput) -> str:
                     return f"ERROR: {built}"
                 where.append(built[0])
                 params += built[1]
-            src = pgsql.SQL("FROM {} WHERE {}").format(
-                pgsql.Identifier(physical, table), pgsql.SQL(" AND ").join(where) if where else pgsql.SQL("TRUE")
-            )
             label = f"{logical}.{table}"
             if filters:
                 label += " WHERE " + " AND ".join(_describe_filter(f, c) for f, c in filters)
+            if group_by:
+                label += " GROUP BY " + ", ".join(group_by)
+            if not public:
+                return _count_people(state, logical, physical, table, columns, filters, group_by, inp.limit, label)
 
+            src = pgsql.SQL("FROM {} WHERE {}").format(
+                pgsql.Identifier(physical, table), pgsql.SQL(" AND ").join(where) if where else pgsql.SQL("TRUE")
+            )
             if not group_by:
                 n = int(_rows(state.conn, pgsql.SQL("SELECT COUNT(*) AS n {}").format(src), params)[0]["n"])
-                if public or n >= k:
-                    return f"{label}: n = {n}"
-                return f"{label}: n < {k} (totals below the minimum cell count of {k} are not shown)"
-
-            label += " GROUP BY " + ", ".join(group_by)
+                return f"{label}: n = {n}"
             idents = pgsql.SQL(", ").join(pgsql.Identifier(c) for c in group_by)
             n_name = "n" if "n" not in group_by else "n_records"
-            threshold = 0 if public else k
             # positional ORDER BY: the count column, then the group columns
             order = ", ".join([f"{len(group_by) + 1} DESC"] + [f"{i + 1} NULLS LAST" for i, _ in enumerate(group_by)])
-            main = pgsql.SQL(
-                "SELECT {g}, COUNT(*) AS {n} {src} GROUP BY {g} HAVING COUNT(*) >= %s ORDER BY {o} LIMIT %s"
-            ).format(g=idents, n=pgsql.Identifier(n_name), src=src, o=pgsql.SQL(order))
-            rows = _rows(state.conn, main, [*params, threshold, inp.limit])
-            stats = pgsql.SQL(
-                "SELECT COUNT(*) FILTER (WHERE n >= %s) AS shown, COUNT(*) FILTER (WHERE n < %s) AS withheld "
-                "FROM (SELECT COUNT(*) AS n {src} GROUP BY {g}) s"
-            ).format(src=src, g=idents)
-            st = _rows(state.conn, stats, [threshold, threshold, *params])[0]
+            rows = _rows(state.conn, pgsql.SQL("SELECT {g}, COUNT(*) AS {n} {src} GROUP BY {g} ORDER BY {o} LIMIT %s").format(
+                g=idents, n=pgsql.Identifier(n_name), src=src, o=pgsql.SQL(order)), [*params, inp.limit])
+            shown = int(_rows(state.conn, pgsql.SQL("SELECT COUNT(*) AS n FROM (SELECT 1 {src} GROUP BY {g}) s").format(
+                src=src, g=idents), params)[0]["n"])
     except psycopg.Error as e:  # about the SQL: one fixed text, its type audited, never its text
         _raise_unless_about_the_sql(e)
         try:
@@ -890,19 +944,81 @@ def count_records(state: RepairState, inp: CountRecordsInput) -> str:
                              "(%s)", type(e).__name__, type(record_error).__name__)
         return COUNT_RECORDS_FAILED
 
-    shown, withheld = int(st["shown"]), int(st["withheld"])
     lines = [label]
     if rows:
         lines += _table_text(rows, group_by + [n_name])
     footer = f"({len(rows)} group(s) shown"
     if shown > len(rows):
         footer += f" of {shown}; raise limit (max 50) or add filters to see the rest"
-    if public:
-        footer += "; vocabulary tables are public reference data, not suppressed"
-    else:
-        footer += f"; {withheld} group(s) with fewer than {k} records withheld (small-cell suppression)"
-    lines.append(footer + ")")
+    lines.append(footer + "; vocabulary tables are public reference data, not suppressed)")
     return "\n".join(lines)
+
+
+def _count_people(state: RepairState, logical: str, physical: str, table: str, columns: dict[str, str],
+                  filters: list[tuple[RecordFilter, str]], group_by: list[str], limit: int, label: str) -> str:
+    """The answer of ``count_records`` about records of people, by the rules of ``counting``."""
+    k, name = state.min_cell_count, f"{logical}.{table}"
+    for f, _ in filters:
+        if f.op not in FILTER_OPS:
+            return (f"REFUSED: '{f.op}' filters are only for vocabulary tables. Filter with "
+                    "=, <>, in, not_in, is_null or not_null, on values you have been shown.")
+    try:
+        source = counted_from(logical, physical, table, columns, state.links, (state.start_spec, state.spec))
+        earlier = state.counted.cells(name)
+        answers = state.counted.answers(name)
+    except ValueError as e:
+        return f"REFUSED: {name}: {e}."
+    conditions = tuple(dict.fromkeys(
+        (c, f.op, tuple(str(v) for v in (f.values if f.op in ("in", "not_in") else [f.value] if f.value is not None else [])))
+        for f, c in filters))
+    asked = state.counted.asked(name, conditions, group_by)
+    if not asked and len(answers) >= MAX_ANSWERS:
+        return (f"REFUSED: {MAX_ANSWERS} counts of {name} have been answered, the most until the source is staged "
+                "again. Work with those, or leave the question to a human.")
+    counter = Counter(lambda query, params: _rows(state.conn, query, params), source, k, earlier)
+    refused = (f"{label}: not shown: fewer than {k} people match, or have one of the filter's values, or are left out "
+               "by one of the filters, or make the difference to an earlier count")
+    if counter.rare_value(conditions):
+        return refused
+
+    if not group_by:
+        n, people = counter.total(conditions)
+        cell = Cell(conditions, (), people)
+        if people < k or min([*counter.left_out([cell])[0], *counter.differences([cell])[0], k]) < k:
+            return refused
+        if not cell.said(earlier):
+            state.counted.add(name, conditions, group_by, [cell])
+        return f"{label}: n = {about(n)}"
+
+    groups, n_groups, small = counter.groups(conditions, group_by, limit)
+    cells = [c for c, _ in groups]
+    near = [out + diff for out, diff in zip(counter.left_out(cells), counter.differences(cells))]
+    kept = [(c, n) for (c, n), counts in zip(groups, near)
+            if not any(0 < x < k for x in counts) and not _reads_like_a_person(state, logical, table, c)]
+    # a repeated question is held to every answer since, and a group that only now is shown is an answer too
+    new = [c for c, _ in kept if not c.said(earlier)]
+    if new or not asked:
+        state.counted.add(name, conditions, group_by, new)
+    n_name = "n" if "n" not in group_by else "n_records"
+    rows = [{**{g: (c[2][0] if c[2] else None) for g, c in zip(group_by, cell.group)}, n_name: about(n)}
+            for cell, n in sorted(kept, key=lambda x: (-round(x[1], -1), [str(c[2]) for c in x[0].group]))]
+    footer = f"({len(rows)} group(s) shown"
+    if n_groups > len(groups):
+        footer += "; there are more: raise limit (max 50) or add filters to see the rest"
+    if small or len(kept) < len(groups):
+        footer += f"; one or more groups are withheld (they single out fewer than {k} people, or read like a person's name or number)"
+    return "\n".join([label, *(_table_text(rows, group_by + [n_name]) if rows else []), footer + ")"])
+
+
+def _reads_like_a_person(state: RepairState, logical: str, table: str, cell: Cell) -> bool:
+    """Whether a value of the group reads like a person's name or a long number of theirs, in a column
+    the owner has not released from that rule."""
+    for column, _, values in cell.group:
+        if column.lower().endswith("_concept_id") or not values or looks_like(values[0]) is None:
+            continue
+        if not (logical == "src" and listed_as_not_pii(table, column, state.cfg.privacy)):
+            return True
+    return False
 
 
 # ---- error redaction -----------------------------------------------------------------
@@ -1228,7 +1344,7 @@ def _pii_tokens(state: RepairState, tm: TableMapping) -> list[str]:
     tokens = set().union(*(_tokens(t) for t in texts))
     hits: list[str] = []
     for ref in [tm.source.table] + [j.table for j in tm.joins]:
-        table = _source_table_name(ref)
+        table = staged_table(ref)
         if table is None:
             continue
         cols = set(pii.get(table.lower(), set()))
@@ -2019,20 +2135,25 @@ def _apply(
     target_field: str | None,
     change: str,
     rationale: str,
+    seen: TableMapping,
+    told: str,
 ) -> str:
+    """Check an edit and make it. ``seen`` and ``told`` are ``new_tm`` and ``change`` as the model wrote them:
+    the checks that compare texts compare what it was shown, and its answer names no constant withheld from it."""
     old_tm = state.spec.table_mappings[pos] if pos is not None else None
-    eras = era_issues(state.spec, new_tm, old_tm)
+    old_seen = state.shown.table_mappings[pos] if pos is not None else None
+    eras = era_issues(state.shown, seen, old_seen)
     if eras:
         return ("REJECTED: " + "; ".join(eras) + ". Describe the change you would make in your summary, for a person "
                 "to decide.")
-    loss = data_loss_issues(old_tm, new_tm)
+    loss = data_loss_issues(old_seen, seen)
     if loss:
         return (
             "REJECTED: " + "; ".join(loss) + ". The repair agent may not remove records or data to make a check "
             "pass. If records really should be excluded, leave the spec as it is and explain why in your summary, "
             "for a person to decide."
         )
-    periods = observation_period_end_issues(old_tm, new_tm)
+    periods = observation_period_end_issues(old_seen, seen)
     if periods:
         return (
             "REJECTED: " + "; ".join(periods) + ". The repair agent may not change how long people are observed to "
@@ -2042,7 +2163,7 @@ def _apply(
     if pos is None:
         from ..etl.routing import same_table_twin
 
-        twin = same_table_twin(state.spec, new_tm)
+        twin = same_table_twin(state.shown, seen)
         if twin is not None:
             index = sum(1 for tm in state.spec.table_mappings[:twin]
                         if tm.target_table.lower() == new_tm.target_table.lower())  # its mapping_index
@@ -2059,7 +2180,13 @@ def _apply(
     else:
         mappings[pos] = new_tm
     new_spec = state.spec.model_copy(update={"table_mappings": mappings}, deep=True)
-    routed = routing_issues(old_tm, new_tm, state.spec, new_spec)
+    seen_mappings = list(state.shown.table_mappings)
+    if pos is None:
+        seen_mappings.append(seen)
+    else:
+        seen_mappings[pos] = seen
+    new_shown = state.shown.model_copy(update={"table_mappings": seen_mappings}, deep=True)
+    routed = routing_issues(old_seen, seen, state.shown, new_shown)
     if routed:
         return (
             "REJECTED: " + "; ".join(routed) + ". The build moves every record to the table of its concept's domain "
@@ -2067,15 +2194,15 @@ def _apply(
         )
     issues = mapping_issues(state, new_tm)
     if issues:
-        return "REJECTED: " + "; ".join(issues)
+        return "REJECTED: " + state.masks.hide("; ".join(issues))
     # before anything prepares the new SQL: what is told to the model during the run is decided
     # from the spec, the catalog and the model's own input, never from a record
     error = scope_issue(state, new_tm) or identifier_issue(state, new_tm)
     if error:
-        return f"REJECTED: {error}"
-    identity = identity_issues(old_tm, new_tm)
+        return f"REJECTED: {state.masks.hide(error)}"
+    identity = identity_issues(old_seen, seen)
     if identity and old_tm is not None and _never_loaded(old_tm, state.spec, state.conn, state.schemas, state.cfg):
-        identity = identity_issues(old_tm, new_tm, old_runs=False)  # it never loaded a record
+        identity = identity_issues(old_seen, seen, old_runs=False)  # it never loaded a record
         state.guard_skipped("identity", old_tm.target_table)
     if identity:
         return (
@@ -2092,13 +2219,13 @@ def _apply(
     if state.stopped:  # a defence: a check made during the run stops the repair by raising, never by returning
         raise RepairStopped()
     if error:
-        return f"REJECTED: {error}"
+        return f"REJECTED: {state.masks.hide(error)}"
     # the answer and the record are made first, and the edit is applied last: a failure before that
     # point leaves the spec and the round's edits as they were, as the refusal on error says
     start = state.start_spec.table_mappings if state.start_spec is not None else []
     first = start[pos] if pos is not None and pos < len(start) else None  # this mapping at the start of the round
     answer = (
-        f"OK: {new_tm.target_table}{'.' + target_field if target_field else ''} updated ({change}). "
+        f"OK: {new_tm.target_table}{'.' + target_field if target_field else ''} updated ({told}). "
         "It passed the checks that read no record, and the table's SQL is valid; after you finish, the dry run plans "
         "each table you changed, and runtime errors (e.g. NOT NULL violations) show up when the ETL is rebuilt. "
         + (COUNTED_EDIT if _counted(first, new_tm, new_spec, state.schemas, state.cfg) else UNCOUNTED_EDIT)
@@ -2112,7 +2239,7 @@ def _apply(
         rationale=rationale,
         trigger=state.trigger_for(new_tm.target_table),
     )
-    state.spec = new_spec
+    state.spec, state.shown = new_spec, new_shown
     state.actions.append(action)
     return answer
 
@@ -2229,12 +2356,12 @@ def build_repair_tools(state: RepairState) -> list[AgentTool]:
                 f"ERROR: no mapping #{inp.mapping_index} for {inp.target_table} (it has {n}). "
                 f"Mapped tables: {_mapped_tables(state.spec)}"
             )
-        tm = state.spec.table_mappings[pos]
+        tm = state.shown.table_mappings[pos]
         text = f"# TableMapping {tm.target_table} #{inp.mapping_index} ({n} mapping(s) feed this table)\n{_yaml(tm)}"
         from ..etl.compiler import CompileError, compile_table
 
         try:
-            text += "\n-- compiled SQL\n" + compile_table(tm, state.spec, state.schemas, etl=state.cfg.etl)
+            text += "\n-- compiled SQL\n" + compile_table(tm, state.shown, state.schemas, etl=state.cfg.etl)
         except CompileError as e:  # the compiler's own refusal; anything else is a bug (``_refused_on_error``)
             text += f"\n-- the mapping does not compile: {e}"
         return text
@@ -2268,7 +2395,10 @@ def build_repair_tools(state: RepairState) -> list[AgentTool]:
         cdm = load_cdm_spec()
         if cdm.has_table(old_tm.target_table) and cdm.table(old_tm.target_table).field(target_field) is None:
             return f"REJECTED: {old_tm.target_table} has no field {target_field!r}"
-        new_fm = FieldMapping(
+        # ``seen``: the mapping as the model sees it. What it is told is decided by that one, so a constant
+        # it guessed is not confirmed by an answer that it changed nothing
+        seen_tm = state.shown.table_mappings[pos]
+        seen_fm = FieldMapping(
             target_field=target_field,
             kind=inp.kind,
             expression=inp.expression,
@@ -2277,19 +2407,26 @@ def build_repair_tools(state: RepairState) -> list[AgentTool]:
             concept_role=inp.concept_role,
             rationale=inp.rationale,
         )
-        old_fm = next((f for f in old_tm.fields if f.target_field == target_field), None)
-        if old_fm is not None and _same_logic(old_fm, new_fm):
+        old_seen = next((f for f in seen_tm.fields if f.target_field == target_field), None)
+        if old_seen is not None and _same_logic(old_seen, seen_fm):
             return (
-                f"UNCHANGED: {old_tm.target_table}.{target_field} already maps as {_fm_text(old_fm)}; nothing to "
+                f"UNCHANGED: {old_tm.target_table}.{target_field} already maps as {_fm_text(old_seen)}; nothing to "
                 "apply (no repair recorded)."
             )
-        if old_fm is not None:
-            fields = [new_fm if f.target_field == target_field else f for f in old_tm.fields]
-        else:
-            fields = [*old_tm.fields, new_fm]
-        new_tm = old_tm.model_copy(update={"fields": fields})
-        change = f"{_fm_text(old_fm)} → {_fm_text(new_fm)}"
-        return _apply(state, pos, new_tm, target_field=target_field, change=change, rationale=inp.rationale)
+
+        def put(tm: TableMapping, new: FieldMapping) -> TableMapping:
+            fields = [new if f.target_field == target_field else f for f in tm.fields]
+            return tm.model_copy(update={"fields": fields if any(f is new for f in fields) else [*fields, new]})
+
+        try:
+            restored = state.masks.restore_in(put(seen_tm, seen_fm), [state.start_shown, state.shown])
+            new_fm = next(f for f in restored.fields if f.target_field == target_field)
+        except ValueError as e:
+            return f"REJECTED: {e}"
+        old_fm = next((f for f in old_tm.fields if f.target_field == target_field), None)
+        return _apply(state, pos, put(old_tm, new_fm), target_field=target_field,
+                      change=f"{_fm_text(old_fm)} → {_fm_text(new_fm)}", rationale=inp.rationale,
+                      seen=put(seen_tm, seen_fm), told=f"{_fm_text(old_seen)} → {_fm_text(seen_fm)}")
 
     def replace_table_mapping(inp: ReplaceTableMappingInput) -> str:
         try:
@@ -2304,20 +2441,27 @@ def build_repair_tools(state: RepairState) -> list[AgentTool]:
         if str(data["target_table"]).lower() != inp.target_table.lower():
             return f"REJECTED: mapping_yaml is for {data['target_table']!r}, not {inp.target_table!r}"
         try:
-            new_tm = TableMapping.model_validate(data)
+            seen = TableMapping.model_validate(data)
         except ValidationError as e:
             return clip(f"REJECTED: not a valid TableMapping: {e}", 2000)
+        try:
+            new_tm = state.masks.restore_in(seen, [state.start_shown, state.shown])
+        except ValueError as e:
+            return f"REJECTED: {e}"
         pos, n = _locate(state.spec, inp.target_table, inp.mapping_index)
         if pos is None and inp.mapping_index != n:
             return f"REJECTED: {inp.target_table} has {n} mapping(s); mapping_index must be 0..{n}"
         old_tm = state.spec.table_mappings[pos] if pos is not None else None
-        if old_tm is not None and _same_mapping_logic(old_tm, new_tm):
+        old_seen = state.shown.table_mappings[pos] if pos is not None else None
+        if old_seen is not None and _same_mapping_logic(old_seen, seen):
             return (
                 f"UNCHANGED: the new {inp.target_table} mapping #{inp.mapping_index} is the same as the current "
                 "one; nothing to apply (no repair recorded)."
             )
-        change = _mapping_diff(old_tm, new_tm)
-        return _apply(state, pos, new_tm, target_field=None, change=change, rationale=inp.rationale)
+        if old_tm is not None and old_seen is not None:
+            new_tm = _with_what_was_not_shown(new_tm, seen, old_tm, old_seen)
+        return _apply(state, pos, new_tm, target_field=None, change=_mapping_diff(old_tm, new_tm),
+                      rationale=inp.rationale, seen=seen, told=_mapping_diff(old_seen, seen))
 
     k = state.min_cell_count
     return [_refused_on_error(state, tool) for tool in [
@@ -2344,11 +2488,11 @@ def build_repair_tools(state: RepairState) -> list[AgentTool]:
             "count_records",
             "Count the records of one table - a staged source table (src.<table>), a CDM table (cdm.<table>), a "
             "vocabulary table (vocab.<table>) or etl.source_to_concept_map - optionally grouped by up to 3 of "
-            "its columns and filtered with simple conditions (combined with AND). Returns counts only, largest "
-            f"groups first: groups with fewer than {k} records are withheld (their number is reported) and a "
-            f"total below {k} is shown as '<{k}'. Vocabulary tables are public reference data and are not "
-            "suppressed. Patient, visit and record identifiers, direct identifiers (PII) and CDM *_id columns "
-            "(except *_concept_id) cannot be grouped or filtered, and the person/visit id maps cannot be counted.",
+            "its columns and filtered with simple conditions (combined with AND). Returns rounded counts only, "
+            f"largest groups first. A count that singles out fewer than {k} people, alone or beside an earlier one, "
+            "is not shown. Vocabulary tables are public reference data: exact and not suppressed. Patient, visit "
+            "and record identifiers, direct identifiers (PII), dates of birth and CDM *_id columns (except "
+            "*_concept_id) cannot be grouped or filtered, and the person/visit id maps cannot be counted.",
             CountRecordsInput,
             count,
         ),
@@ -2470,34 +2614,17 @@ def _clip_sql(sql: str | None, n: int) -> str:
     return _clip(text, n)
 
 
-def _small_count(n: int | None, k: int) -> str:
-    """A record count for a prompt: counts between 1 and k-1 are shown as '<k'."""
-    if n is None:
-        return "?"
-    return f"<{k}" if 0 < n < k else str(n)
-
-
-# "<n> of <m>" in a check description: the form in which descriptions give counts (not inside a date
-# or a decimal number)
-_COUNT_PAIR = re.compile(r"(?<![\w.<-])(\d+) of (\d+)\b(?![.-]\d)")
-
-
 def _check_summary(r: CheckResult, k: int) -> tuple[str, str]:
-    """(one-line summary, description) with counts below k suppressed: the violated and denominator
-    counts, and every other "<n> of <m>" count of the description."""
-    v, d = r.num_violated_rows, r.num_denominator_rows
-    description = _COUNT_PAIR.sub(lambda m: f"{_small_count(int(m[1]), k)} of {_small_count(int(m[2]), k)}",
-                                  r.description)
-    if not (0 < v < k or 0 < d < k):
-        head = (
-            f"{r.key} ({r.severity}): {v} of {d} ({r.pct_violated_rows:.2%}) violated, threshold {r.threshold_pct:g}%"
-        )
+    """(one-line summary, description) with small counts withheld (``outside.count_pair``): the violated
+    and denominator counts, and every other "<n> of <m>" count of the description."""
+    n, of = count_pair(r.num_violated_rows, r.num_denominator_rows, k)
+    description = small_counts_withheld(r.description, k)
+    if isinstance(n, int) and isinstance(of, int):
+        head = f"{r.key} ({r.severity}): {n} of {of} ({r.pct_violated_rows:.2%}) violated, threshold {r.threshold_pct:g}%"
         return head, description
-    pct = f"<{k / d:.2%}" if d >= k and v < k else "percentage withheld"
-    head = (
-        f"{r.key} ({r.severity}): {_small_count(v, k)} of {_small_count(d, k)} ({pct}) violated, threshold "
-        f"{r.threshold_pct:g}% (counts below {k} are not shown)"
-    )
+    pct = f"<{k / of:.2%}" if n == f"<{k}" and isinstance(of, int) else "percentage withheld"
+    head = (f"{r.key} ({r.severity}): {n} of {of} ({pct}) violated, threshold {r.threshold_pct:g}% (counts below {k} are "
+            "not shown)")
     return head, description
 
 
@@ -2520,6 +2647,10 @@ def _routing_line(spec: ETLSpec) -> str:
 DROPPED_ROUND_NOTE = "The previous round's edits were not kept. Propose a different fix."
 
 
+WITHHELD_NOTE = ("A constant written '<withheld n>' is a source value that few people have. To keep it in an edit, write "
+                 "'<withheld n>' as it is shown; do not guess what it is.")
+
+
 def build_repair_prompt(
     spec: ETLSpec,
     iteration: int,
@@ -2533,6 +2664,8 @@ def build_repair_prompt(
 ) -> str:
     k = cfg.privacy.min_cell_count
     known = known_identifiers(profile, schemas)
+    masks = Masks(common_values(profile, cfg.privacy))
+    spec = mask_spec(spec, masks)
     lines: list[str] = [f"Repair iteration {iteration} of at most {cfg.quality.max_repair_iterations}."]
     if previous_dropped:
         lines.append(DROPPED_ROUND_NOTE)
@@ -2540,11 +2673,11 @@ def build_repair_prompt(
         lines.append(f"The last ETL build failed: {len(etl_errors)} step(s) raised an error.\n\nFAILED ETL STEPS")
         for i, s in enumerate(etl_errors, 1):
             lines.append(f"{i}. step {s.step} (target table {s.target_table})")
-            lines.append(f"   error: {redact_error(s.error, known=known)}")
+            lines.append(f"   error: {masks.hide(redact_error(s.error, known=known))}")
             if s.source_rows is not None:
-                lines.append(f"   source rows: {_small_count(s.source_rows, k)}")
+                lines.append(f"   source rows: {small_count(s.source_rows, k)}")
             if s.sql:
-                lines.append("   failing SQL:\n```sql\n" + _clip_sql(s.sql, 4000) + "\n```")
+                lines.append("   failing SQL:\n```sql\n" + _clip_sql(masks.hide(s.sql), 4000) + "\n```")
     else:
         lines.append(
             f"The data-quality checks found {len(checks)} failure(s) with a severity the pipeline repairs "
@@ -2559,13 +2692,15 @@ def build_repair_prompt(
                 description = redact_error(r.description, known=known)
             else:
                 head, description = _check_summary(r, k)
-            lines.append(f"{i}. {head}")
-            lines.append(f"   {r.check_level} check: {description}")
+            lines.append(f"{i}. {masks.hide(head)}")
+            lines.append(f"   {r.check_level} check: {masks.hide(description)}")
             if r.sql:
-                lines.append("   check SQL:\n```sql\n" + _clip_sql(r.sql, 1500) + "\n```")
+                lines.append("   check SQL:\n```sql\n" + _clip_sql(masks.hide(r.sql), 1500) + "\n```")
         if len(checks) > MAX_FAILURES_IN_PROMPT:
             lines.append(f"... and {len(checks) - MAX_FAILURES_IN_PROMPT} more failures (fix the ones above first).")
     lines.append("\nTABLE MAPPINGS IN THE ETL SPEC")
+    if masks.withheld:
+        lines.append(WITHHELD_NOTE)
     counts: dict[str, int] = {}
     for tm in spec.table_mappings:
         idx = counts.get(tm.target_table, 0)
@@ -2672,11 +2807,13 @@ def repair_spec(
     ws: Workspace | None,
     profile: SourceProfile | None,
     link_columns: dict[str, set[str]],
+    links: PeopleLinks | None = None,
     log: Callable[[str], None] | None = None,
     previous_dropped: bool = False,
 ) -> RepairResult:
     """Let the repair agent fix ``spec`` for the current failures.
     ``link_columns``: the columns a join may link on (``privacy.link_columns``: the reviewed flags only).
+    ``links``: how each staged table leads to a person (default: as confirmed in ``ws``).
     ``previous_dropped``: the previous round's edits were dropped (the prompt says so, and nothing more).
     During the agent run each edit is answered from checks that read no record; on every exit that
     keeps edits (the run returns, reaches its iteration limit, or the model fails with ``LLMError``)
@@ -2715,6 +2852,7 @@ def repair_spec(
         ws=ws,
         log=log,
         start_spec=spec,
+        links=links if links is not None or ws is None else load_links(ws),
     )
     prompt = build_repair_prompt(spec, iteration, etl_errors, checks, cfg, profile=profile, schemas=schemas,
                                  previous_dropped=previous_dropped)

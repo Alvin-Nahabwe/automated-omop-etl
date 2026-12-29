@@ -11,13 +11,13 @@ consequential choices were made, and [known-issues.md](known-issues.md) lists op
 ```mermaid
 flowchart LR
     SRC[(Source data<br/>CSV / database)] --> STAGE[Stage to Postgres<br/><i>text copy</i>]
-    STAGE --> PROF[Profile<br/><i>White Rabbit</i>]
+    STAGE -->|people confirmed| PROF[Profile<br/><i>White Rabbit</i>]
     PROF -->|privacy review| ANN[Interpret profile<br/><b>LLM</b>]
     ATH[Athena download] --> VLOAD[Load vocabulary]
     ANN --> DES[Design ETL<br/><i>Rabbit-in-a-Hat</i><br/><b>LLM</b> + validator]
     VLOAD --> DES
     DES -->|human review| VEVAL[Evaluate vocabulary<br/>coverage]
-    VEVAL --> MAP[Map source codes<br/><i>Usagi</i><br/>lexical search + <b>LLM</b> rerank]
+    VEVAL -->|codes review| MAP[Map source codes<br/><i>Usagi</i><br/>lexical search + <b>LLM</b> rerank]
     MAP -->|human review| BUILD[Compile + run SQL<br/><i>R / PostgreSQL</i>]
     BUILD --> DQ[Quality checks<br/><i>DQD rules, Achilles-lite</i>]
     DQ -->|fail| REP[Repair agent<br/><b>LLM</b> + tools]
@@ -35,15 +35,15 @@ flowchart LR
    choose among candidates or ids that exist. Generated SQL is `EXPLAIN`ed before it runs.
    Data-quality results come from SQL, never from the model.
 2. **Patient data never goes to the LLM.** Prompts contain aggregate metadata only: names,
-   types, counts, coarsened ranges and frequent values. Values seen fewer than
-   `min_cell_count` times, and every value of a detected direct identifier (names, phones,
+   types, counts, coarsened ranges and frequent values. Values that fewer than
+   `min_cell_count` different people have, dates of birth, and every value of a detected direct identifier (names, phones,
    e-mail, ID numbers, addresses, GPS, free text), are withheld by construction
    (`omop_agent/privacy.py`). Detection uses column-name rules (including common local ones
    such as `nupi`, `ccc_no` and the WHO verbal-autopsy name fields) and value patterns; a
    column the LLM labels as an identifier or free text is withheld from then on. Before the
    first call a reviewer approves the profile exactly as the LLM will see it (the privacy
    review, `privacy_review.py`). The repair agent can
-   only count records through a tool that builds the query itself, withholds small groups and
+   only count records through a tool that builds the query itself, refuses what is about few people and
    refuses identifiers. Database errors are redacted before they reach the model. Every prompt
    and tool result is stored verbatim in `work/llm_calls/` for audit; a model call whose record
    cannot be written keeps nothing from its round (if a stop ended the call, the round's edits are
@@ -51,7 +51,8 @@ flowchart LR
    round's edits are recorded as reverted, and fails its stage).
 3. **Human in the loop at the right places.** What is sent to the LLM, the ETL spec
    (`etl_spec.yaml`) and the vocabulary mappings (`mappings/*.csv`, Usagi-like columns) are
-   each reviewed before the pipeline moves on, unless `--yes` is passed. Spec and mappings are
+   each reviewed before the pipeline moves on, unless `--yes` is passed. How each table leads to a
+   person is always confirmed. Spec and mappings are
    plain files; edits are picked up on the next step.
 4. **Deterministic replays.** Every LLM call has a `(stage, key)` name. With
    `llm.record_dir` a live run is recorded; with `provider: replay` it runs offline. The demo
@@ -69,12 +70,14 @@ flowchart LR
 | Stage | Module | Output |
 |---|---|---|
 | Stage source | `profiling/loader.py` | `src.*` text tables, `staging_manifest.json` |
-| Profile | `profiling/profiler.py`, `profiling/render.py` | `profile.json`, `profile.md` |
+| Confirm the links to people | `people.py`, `people_review.py` | `people.yaml`, `people_facts.json`, `people_review.json`, `people_review.md` |
+| Profile | `profiling/profiler.py`, `profiling/render.py`, `lookalike.py` | `profile.json`, `profile.md` |
 | Privacy review | `privacy.py`, `privacy_review.py` | `privacy_review.json`, `privacy_review.md` |
 | Interpret | `profiling/annotate.py` | `annotations.json` |
 | Load vocabulary | `vocab/loader.py` | vocabulary tables |
 | Design | `design/designer.py`, `design/validate.py`, `design/render.py`, `llm/resume.py` | `etl_spec.yaml`, `etl_spec.md`; `llm_answers/design/` while unfinished |
 | Evaluate vocabulary | `vocab/evaluate.py` | `vocab_evaluation.json` |
+| Review the codes to send | `codes_review.py` | `codes_review.json`, `codes_review.md` |
 | Map codes | `vocab/mapper.py`, `vocab/review.py` | `mappings/*.csv`, `etl.source_to_concept_map` |
 | Build | `etl/compiler.py`, `etl/runner.py`, `etl/tolerant.py`, `etl/policies.py`, `etl/routing.py`, `etl/session.py`, `etl/functions.sql` | `sql/*.sql`, CDM tables, `etl_run.json` |
 | Quality | `quality/checks.py`, `quality/dqd_r.py` | `dq_results.json` |
@@ -111,7 +114,7 @@ build does: any one of `- / . _` may stand for a separator, a time (and a time z
 follow a date, a timestamp has seconds only when its format has them, and an impossible date such
 as 31/02 does not fit. Minimum and maximum use complete, valid dates only. The scan also lists
 value shapes (`99/99/9999 99:99`: 9 for a digit, a / A for a letter) and the time zone offsets
-written after the times. Shapes, offsets and listed values follow the small-cell rule: rarer
+written after the times. Shapes, offsets and listed values follow the same privacy limit: rarer
 offsets are only counted, and a key column's shape needs that many different keys. Direct
 identifiers get no shapes. A note flags a date column in which one date after the profile date is
 common: in an exit-date column that is usually a "still resident" placeholder. `profile.md` and
@@ -675,7 +678,7 @@ too rare to list count towards "several" only next to a listed one.
 
 The mapping stage (`vocab/mapper.py`) searches the loaded vocabulary for candidates and lets the
 model choose among them. The mapping memory (`vocab/memory.py`, `mapping.memory_path`) adds what
-reviewers decided before. It is one SQLite file shared by the projects on a server, and it is used
+reviewers decided before. It is one SQLite file shared by the projects that name it, and it is used
 in two ways with different trust ([decision 0005](decisions/0005-mapping-memory-reuse.md)):
 
 * **Reuse** (`MappingMemory.same`). A term takes the concept reviewers chose for the same normalised
@@ -697,15 +700,16 @@ systems still match.
 
 * the project that recorded it lets values reach a model, under a privacy review that is approved
   for what it sends now or is not needed (`values_to_llm`, set by `Pipeline.remember_mappings`);
-* the term was seen at least the receiving project's `privacy.min_cell_count` times;
+* at least the receiving project's `privacy.min_cell_count` people had the term where it was recorded;
 * the receiving project's own prompts stay on the site; and
 * the recording project's privacy settings are still those its entries were recorded with.
 
 Otherwise the prompt gets the concept without the text.
 
 **When privacy settings change.** Each entry carries a fingerprint of the settings that decide
-sharing (`privacy_fingerprint`, over the settings named in `_SHARING_SETTINGS` and `llm.provider`,
-`llm.on_premises` and `llm.model`). `withhold_on_privacy_change` runs at the end of
+sharing (`privacy_fingerprint`, over the settings named in `_SHARING_SETTINGS`, `llm.provider`,
+`llm.on_premises`, `llm.model`, the server's address, and the rule and links by which people are
+counted). `withhold_on_privacy_change` runs at the end of
 `config.load_config`, which every command and the web app go through. When the fingerprint differs or
 is missing, the project's entries are withheld until it records again.
 
@@ -773,9 +777,9 @@ count the rows a mapping's own filter or inner join wrongly leaves out, except t
 not decide. When the run does not pass, the repair agent gets the failures and a set of tools:
 
 * `get_table_mapping`, `get_cdm_table`, `get_source_profile`: read context;
-* `count_records`: counts only. The tool builds `SELECT g…, COUNT(*) AS n FROM <table>
-  WHERE <typed filters> GROUP BY g HAVING COUNT(*) >= min_cell_count` itself, with bound
-  parameters. Identifiers, patient keys and record ids can't be grouped or filtered.
+* `count_records`: counts only. The tool builds the query itself from typed filters, with bound
+  parameters, and `quality/counting.py` decides by the number of people what it may answer (below).
+  Identifiers, patient keys and record ids can't be grouped or filtered.
   Vocabulary tables are reference data and are not suppressed;
 * `update_field_mapping`, `replace_table_mapping`: change the spec. A change is applied only
   if it passes the SQL guard (`sqlguard.py`) and the PII and person-link rules, the checks that
@@ -800,7 +804,7 @@ exists in the CDM or whose records are whose:
 While the agent runs, no answer to an edit depends on a record
 ([decision 0010](decisions/0010-repair-edits-are-counted-after-the-run.md)). The edit tools answer
 from the spec, the database catalog and the model's own input. `count_records` answers with counts
-(on patient data, totals and groups below `privacy.min_cell_count` are withheld), with a refusal or
+(on patient data, as `quality/counting.py` allows), with a refusal or
 an error decided from the catalog and its input, or with one fixed text when its count's SQL fails
 (`COUNT_RECORDS_FAILED`). An accepted edit is told whether it is counted, from the edit alone.
 
@@ -944,9 +948,10 @@ functions' default cost puts large steps above the JIT thresholds, and compiling
 back-to-back moves, gaps, open and inverted episodes, a death for one person in 17, and 2 million
 records): the `observation_period` insert took 21 s, the merge into 3.8 million periods 33 s and
 the fill (556 people without a valid episode) 4 s; the whole build 99 s and its checks 48 s
-(`withinObservationPeriod` under a second). Profiling these sources took 65 s for the
-5-million-row residency table (three columns, two of them day-first dates), 18 s for the 2 million
-records and 17 s for the register.
+(`withinObservationPeriod` under a second). Proposing how these four tables lead to a person took
+17 s. Profiling them, with people counted for every value, took 157 s for the 5-million-row
+residency table (three columns, two of them day-first dates), 40 s for the 2 million records and
+35 s for the register.
 
 **Candidate search of the vocab_map stage**, per local term, for 30 drug, 30 lab and 30 diagnosis
 names, each with the other domains its field accepts (median and 90th percentile, in seconds):
@@ -967,20 +972,55 @@ about a tenth to their time.
 
 ## Review gates, the web app and deployment
 
-The pipeline stops three times for people:
+The pipeline stops up to five times:
 
+* **people**: after the source is staged and before it is profiled, always;
 * **privacy**: before the first call to a model not declared to run on your infrastructure
   (`openai_compatible` without `llm.on_premises: true`);
 * **design**: after the ETL design;
+* **codes**: before mapping, when a project that needs the privacy gate would send codes that its review
+  did not show;
 * **vocab_map**: after code mapping.
+
+### Counting people
+
+A source value may be shown to the model, a viewer or a reader of the shareable report only when at least
+`privacy.min_cell_count` different people have it
+([decision 0016](decisions/0016-the-privacy-limit-counts-people.md)).
+
+* **The links** (`people.py`). `work/people.yaml` says for each staged table how a row leads to a person.
+  `people_sql` turns that into the expression every count uses: the key without its capitals, punctuation
+  and leading zeros (`person_key`), or the key reached through other tables. A row that leads to several
+  people counts for nobody.
+* **The gate** (`people_review.py`). Its digest covers the links, `min_cell_count`, the provider, the server's
+  address, `llm.on_premises`, and the columns of each table that is not about people or whose warning was
+  accepted. The statistics it rests on are deleted when a copy of the source starts and written when it ends, so
+  an interrupted copy has no valid confirmation. `_people_gate` in `pipeline.py` accepts a recorded approval or an answer at
+  the terminal, never `auto_approve`; only the demo passes `synthetic=True`. Serious warnings have to be
+  accepted by name.
+* **The test** (`privacy.common`). Counts carry `people` beside `count` (`ValueFreq`, `SourceTerm`,
+  `MappingDecision`, the memory's entries). A value without it is not common, and a profile without the
+  current `RULE` lists nothing and is made again.
+* **By look** (`lookalike.py`). Dates of birth, names and long numbers are withheld at any count, and
+  `ColumnProfile.withheld` keeps how many values each reason took.
+* **What others than reviewers get** (`literals.py`, `outside.py`). The repair agent, viewers and the shareable report
+  get a masked spec: a text or number that is not a listed common value reads `'<withheld n>'`. What cannot
+  come from a row stays readable: 0 and 1, concept ids, date templates, lengths and units. In the
+  repair agent's edits the constant is put back before they are checked (`Masks.restore_in`), but only in a
+  comparison it was already shown in, and a CDM column that is loaded with a withheld constant cannot be
+  counted by. The reasons and comments that the agent is not shown are kept where it changed no logic.
+* **The repair agent's counts** (`quality/counting.py`). Filters compare only with common values. An answer
+  is refused when fewer than `min_cell_count` people match, are left out by one of its filters, or make the
+  difference to an earlier answer about the same table, across rounds and runs (`work/count_queries.json`).
+  Every refusal reads the same. Answers are rounded to ten.
 
 ### The privacy gate
 
 The reviewer sees the withheld columns and the profile text exactly as it will be sent. The digest
-covers that text, the privacy settings and the LLM provider and model, so a new source extract or a
-change to one of those needs a new approval. The review also shows the destination (scheme, host and
-port of `llm.base_url`, never its user, password, path or query), but the digest leaves it out:
-changing `base_url` does not withdraw an approval.
+covers that text, the privacy settings, the LLM provider and model, and the server's address, so a new
+source extract or a change to one of those needs a new approval. The review shows the address as scheme,
+host and port. The digest also covers its path, hashed, because two tenants of a gateway can differ in
+nothing else (`destination_id`). User, password and query are in neither.
 
 `sends_to_llm` (`privacy_review.py`) decides whether the gate applies. It is false only for
 `replay`, `none`, and `openai_compatible` with `llm.on_premises: true`. The server's address is never
@@ -1019,7 +1059,7 @@ an error does not pass, whoever the approver is
 
 ### How a gate decides
 
-* `omop-agent run` asks at the terminal. `--yes` skips all gates (for demos and CI), and the report
+* `omop-agent run` asks at the terminal. `--yes` skips all gates but `people` (for CI), and the report
   then says the run was not fully reviewed. It does not skip the design check.
 * `omop-agent run --recorded-approvals`, and every run started from the web app, continue only when
   a reviewer approved what the gate shows *as it is now*. `approvals.py` stores each approval in
@@ -1087,14 +1127,14 @@ helpers, `web/app.py`). A viewer gets:
 * the design checks without their messages, and no reviewers' or approvers' notes;
 * of an activity, only the fields in `AUDIT_VIEWER_FIELDS`. A field added later stays hidden until
   it is listed;
-* terms seen fewer than `min_cell_count` times withheld, together with their candidates, and their
-  counts as `<k`;
+* terms that fewer than `min_cell_count` people have withheld, together with their candidates and concepts,
+  and their counts as `<k`;
+* the masked design, without YAML, changes, descriptions, reasons or questions;
+* the withheld columns and the state of the privacy and codes reviews, not their text;
 * the repair agent's unapplied edits without expression or rationale. An entry counts as applied only
   when it is a valid edit whose `reverted` is a JSON `false`;
-* the shareable report in place of the full one, refused when it is older than the full one.
-
-The privacy page is the same for every role: its text holds only values seen at least
-`min_cell_count` times.
+* the shareable report in place of the full one, refused when it is older than the full one or was written
+  before people were counted (`RULE_MARK`).
 
 **Model errors.** The shareable report shows a model error by its type and a fixed sentence
 (`_withhold_model_errors`, `report/inspection.py`), because its message comes from the model server.

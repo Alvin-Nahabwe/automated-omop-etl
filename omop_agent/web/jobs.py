@@ -10,6 +10,7 @@ its record shows as interrupted.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import secrets
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import threading
 from datetime import datetime, timedelta
+from itertools import islice
 from pathlib import Path
 from typing import Literal
 
@@ -26,6 +28,8 @@ from pydantic import BaseModel
 from ..fsutil import atomic_write_text
 from ..runlock import lock_holder
 from ..workspace import Workspace, utcnow
+
+logger = logging.getLogger(__name__)
 
 JOB_ID = re.compile(r"^\d{8}T\d{6}-[0-9a-f]{6}$")
 # What each kind of run passes to Pipeline.run_all.
@@ -95,13 +99,19 @@ class JobStore:
             path = self.path(job_id)
         except ValueError:
             return None
-        return Job.model_validate_json(path.read_text()) if path.exists() else None
+        if not path.exists():
+            return None
+        try:
+            return Job.model_validate_json(path.read_text())
+        except (OSError, ValueError) as e:  # the run lock, not the record, says whether a run is in progress
+            logger.warning("%s cannot be read (%s); the run is not listed", path.name, type(e).__name__)
+            return None
 
     def list(self, limit: int = 50) -> list[Job]:
         if not self.dir.exists():
             return []
         names = sorted((p.stem for p in self.dir.glob("*.json") if JOB_ID.match(p.stem)), reverse=True)
-        return [j for j in (self.get(n) for n in names[:limit]) if j is not None]
+        return list(islice((j for j in map(self.get, names) if j is not None), limit))
 
     def running(self) -> bool:
         """True while anyone (a run from this app or the command line) holds the run lock."""

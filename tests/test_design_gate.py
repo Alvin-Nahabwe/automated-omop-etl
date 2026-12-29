@@ -30,6 +30,7 @@ from omop_agent.design.validate import SpecIssue
 from omop_agent.models import SourceProfile
 from omop_agent.pipeline import Pipeline, SpecInvalid, auto_approve
 from omop_agent.workspace import Workspace
+from conftest import counted
 
 DB_URL = os.environ.get("OMOP_AGENT_TEST_DB_URL")
 SPEC = Path(__file__).parent / "fixtures" / "demo_etl_spec.yaml"
@@ -176,8 +177,8 @@ def _offline(tmp_path) -> ProjectConfig:
     ws = Workspace(cfg.workdir)
     shutil.copy(SPEC, ws.spec_yaml)
     # a profiled source, without identifier columns: the gate refuses a source never profiled
-    ws.save_json(ws.profile_json, SourceProfile(source_type="csv", generated_at=datetime.now(timezone.utc),
-                                                min_cell_count=5, tables=[]))
+    ws.save_json(ws.profile_json, counted(SourceProfile(source_type="csv", generated_at=datetime.now(timezone.utc),
+                                                min_cell_count=5, tables=[])))
     return cfg
 
 
@@ -779,7 +780,7 @@ def test_the_vocabulary_re_measure_runs_only_what_the_build_would(designed, monk
         if not p.ws.vocab_eval_json.exists():
             p.ws.vocab_eval_json.write_text("{}")
         measured: list = []
-        monkeypatch.setattr(evaluate, "evaluate_vocabulary", lambda conn, schemas, spec, cfg: measured.append(spec)
+        monkeypatch.setattr(evaluate, "evaluate_vocabulary", lambda conn, schemas, spec, cfg, links: measured.append(spec)
                             or evaluate.VocabEvaluation())
         spec = p.load_spec()
         tm = spec.mapping_for("measurement")

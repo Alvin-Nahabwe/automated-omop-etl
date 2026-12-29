@@ -2,7 +2,9 @@
 
 ::
 
-    stage source ─ profile ─ interpret ─ load vocabulary ─ design ─┐
+    stage source ─┐
+                  ▼  (confirm who each row belongs to: people.yaml)
+             profile ─ interpret ─ load vocabulary ─ design ─┐
                                                                   ▼  (review etl_spec.yaml)
                           evaluate vocabulary ─ map source codes ─┐
                                                                   ▼  (review mappings/*.csv)
@@ -28,17 +30,21 @@ from .cdm.ddl import create_cdm_tables, create_etl_tables
 from .config import ProjectConfig
 from .db import Schemas, connect, short_error
 from .textclip import clip
-from .fsutil import atomic_write_text
+from .fsutil import UnreadableFile, atomic_write_text
 from .llm import LLMClient, make_llm
 from .llm.base import model_error_type
-from .models import DQReport, ETLRunResult, ETLSpec, MappingDecision, SourceAnnotations, SourceProfile, TableLoadResult
+from .models import (
+    DQReport, ETLRunResult, ETLSpec, MappingDecision, SavedAnnotations, SourceAnnotations, SourceProfile, SourceTerm,
+    TableLoadResult,
+)
 from .workspace import Workspace
 
 # Called at review gates with (stage, message, artifact paths); returns True to continue. An
 # approver may have a ``mode`` attribute, recorded with each gate: "interactive" (asked at the
 # terminal), "recorded" (passes only with a recorded approval of the artifact as it is now),
 # "skip" (--yes: gates are not checked) or "stage" (a single stage command: the design and mapping
-# gates are not checked there, the privacy gate needs a recorded approval).
+# gates are not checked there, the privacy gate needs a recorded approval). Whatever the approver
+# answers, the ``people`` gate passes only with a recorded confirmation (``Pipeline._people_gate``).
 Approver = Callable[[str, str, list[str]], bool]
 
 
@@ -57,6 +63,14 @@ def auto_approve(stage: str, message: str, paths: list[str]) -> bool:
 
 
 auto_approve.mode = "skip"  # type: ignore[attr-defined]
+
+
+class StepNeeded(RuntimeError):
+    """An earlier step must be run first: the message names its command."""
+
+
+class NoProfile(StepNeeded, FileNotFoundError):
+    """There is no profile yet."""
 
 
 class PipelineStopped(Exception):
@@ -126,7 +140,7 @@ class Pipeline:
     def _gate(self, stage: str, message: str, paths: list[str]) -> None:
         mode = getattr(self.approver, "mode", "custom")
         if mode == "stage":
-            mode = "recorded" if stage == "privacy" else "stage"
+            mode = "recorded" if stage in RECORDED_GATES else "stage"
         ok = self.approver(stage, message, paths)
         outcome = "stopped" if not ok else {"skip": "skipped", "stage": "not_checked"}.get(mode, "approved")
         self.ws.audit("review_gate", stage=stage, outcome=outcome, mode=mode, artifacts=paths)
@@ -135,8 +149,11 @@ class Pipeline:
         if not ok:
             self.ws.mark(stage, "awaiting_review")
             if mode == "recorded":
-                from .approvals import GATE_PHRASES
+                from .approvals import GATE_PHRASES, gate_state
 
+                again = "; ".join(gate_state(self.ws, stage).reasons)
+                if again:
+                    self.log(f"  the earlier approval no longer holds: {again}")
                 raise PipelineStopped(
                     f"Waiting for a reviewer to approve the {GATE_PHRASES.get(stage, stage)} (in the web app, or "
                     f"`omop-agent approve {stage} --by NAME` after checking {', '.join(paths)}).",
@@ -144,18 +161,87 @@ class Pipeline:
                 )
             raise PipelineStopped(f"Stopped for review at '{stage}'. Edit {', '.join(paths)} and re-run.", stage)
 
+    def _people_gate(self) -> None:
+        """Before the source is profiled and before any model call: a person has confirmed how each
+        table leads to a person, for where the prompts go now. Unlike the other gates this one reads the
+        recorded confirmation itself: no mode of running and no approver passes it without one."""
+        from . import people_review
+        from .approvals import gate_state
+
+        review = people_review.refresh(self.cfg, self.ws)
+        if review is None:
+            raise StepNeeded("Stage the source first (`omop-agent profile`): how each table leads to a person must "
+                             "be confirmed before the source is profiled or a model is called.")
+        state = gate_state(self.ws, "people")
+        path = self.ws.root / people_review.REVIEW_MD
+        mode = getattr(self.approver, "mode", "custom")
+        passes = state.current and not review["errors"]
+        if not passes and not review["errors"] and getattr(self.approver, "confirms_people", False):
+            # it records what the person at the terminal says; the record is then read as in any mode
+            self.approver("people", "Check the column that identifies the person in each table.", [str(path)])
+            state = gate_state(self.ws, "people")
+            passes = state.current
+        self.ws.audit("review_gate", stage="people", outcome="approved" if passes else "stopped", mode=mode,
+                      artifacts=[str(path)])
+        if passes:
+            if self.ws.stage_status("people") != "done":
+                self.ws.mark("people", "done")
+            return
+        self.ws.mark("people", "awaiting_review")
+        warnings = people_review.serious_warnings(review)
+        said = [f"Waiting for someone to confirm how each table leads to a person. Check {path}, then confirm it in the "
+                f"web app or with `omop-agent approve people --by NAME{' --accept-warnings' if warnings else ''}`, and "
+                "run again."]
+        if state.reasons:
+            said.append(f"The earlier confirmation no longer holds: {'; '.join(state.reasons)}.")
+        said += [f"Error: {e}." for e in review["errors"]]
+        said += [f"Warning: {w}" for w in warnings]
+        said.append(f"If the source files are corrected, copy them again: {people_review.RESTAGE}.")
+        raise PipelineStopped("\n".join(said), "people")
+
+    def _profile_is_current(self) -> bool:
+        """Whether profile.json was made by this version's counting rule and the links as they are now."""
+        from .people import RULE, links_digest, load_links
+
+        if not self.ws.profile_json.exists():
+            return False
+        profile, links = self._read_profile(), load_links(self.ws)
+        return profile.rule == RULE and links is not None and profile.links == links_digest(links)
+
+    def _read_profile(self) -> SourceProfile:
+        """The profile as staged. A damaged file is named, with the command that writes it again."""
+        try:
+            return self.ws.load_json(self.ws.profile_json, SourceProfile)
+        except FileNotFoundError as e:
+            raise NoProfile("Profile the source first (`omop-agent profile`).") from e
+
+    def _annotations_are_current(self) -> bool:
+        """Whether the model wrote annotations.json from a profile made as the present one."""
+        if not self.ws.annotations_json.exists():
+            return False
+        ann = self.ws.load_json(self.ws.annotations_json, SavedAnnotations)
+        profile = self._read_profile()
+        return (ann.rule, ann.links) == (profile.rule, profile.links)
+
     def _privacy_gate(self) -> None:
-        """Before any step that sends source data to the model: the privacy review must be approved."""
+        """Before any step that sends source data to the model: the links to a person are confirmed,
+        the profile was made by them, and the privacy review is approved."""
         from .privacy_review import (
             REVIEW_MD, declare_hint, destination, not_needed_reason, on_premises_warnings, refresh, sends_to_llm,
         )
 
+        self._people_gate()  # also when the rest was checked in this run: people.yaml can be edited meanwhile
+        if self.ws.profile_json.exists() and not self._profile_is_current():
+            raise StepNeeded(
+                "Profile the source again (`omop-agent profile`): the profile was made by an earlier version or "
+                "with other links to a person, so its values may not be used."
+            )
         if self._privacy_checked:
             return
         if self.cfg.llm.provider not in ("replay", "none") and not self.ws.profile_json.exists():
             # also when the review is not needed: the profile finds the columns that identify
             # people, which the repair agent's tools keep from any model (quality/repair.py)
-            raise RuntimeError(
+            raise StepNeeded(
                 "Profile the source first (`omop-agent profile`): it finds the columns that identify "
                 "people, which are kept from the model wherever it runs."
             )
@@ -173,7 +259,7 @@ class Pipeline:
         if hint:
             self.log(f"  {hint}")
         if not self.ws.profile_json.exists() or refresh(self.cfg, self.ws) is None:
-            raise RuntimeError(
+            raise StepNeeded(
                 "Profile the source first (`omop-agent profile`): the privacy review is built from the "
                 "profile and must be approved before anything is sent to the model."
             )
@@ -185,6 +271,23 @@ class Pipeline:
         if self.ws.stage_status("privacy") != "done":
             self.ws.mark("privacy", "done")
         self._privacy_checked = True
+
+    def _codes_gate(self, terms: list[SourceTerm], profile: SourceProfile | None) -> None:
+        """Before source codes are sent for mapping: those the approved profile text did not show."""
+        from . import codes_review
+        from .privacy_review import sends_to_llm
+
+        if codes_review.refresh(self.cfg, self.ws, terms, profile) is None:
+            self.ws.audit("codes_review_not_needed")
+            waiting = self.ws.stage_status("codes") == "awaiting_review"
+            if waiting:
+                self.ws.mark("codes", "done", note="no code to show: nothing new is sent")
+            if waiting or not sends_to_llm(self.cfg):
+                codes_review.discard(self.ws)
+            return  # otherwise the review of the codes sent earlier stays, approved or not, for the report
+        self._gate("codes", "Check the source codes that will be sent to the model for mapping.",
+                   [str(self.ws.root / codes_review.REVIEW_MD)])
+        self.ws.mark("codes", "done")
 
     # A run that stops at a review gate is continued by a plain run, so what the operator asked
     # for (start over, redraft, map again) is kept here until the step has been done.
@@ -231,6 +334,9 @@ class Pipeline:
             # a database error's str() carries the statement excerpt (LINE/QUERY/CONTEXT), with the
             # literals of the SQL that failed; viewers see the stage state and the audit log
             error = short_error(e)  # a database error without its statement excerpt (the SQL's literals)
+            if isinstance(e, PipelineStopped):  # a review the stage itself asks for (codes): it has not failed
+                self.ws.mark(stage, "pending")
+                raise
             self.ws.mark(stage, "failed", error=clip(error, 500), **_error_kind(e))
             self.ws.audit("stage_failed", stage=stage, error=clip(error, 2000))
             raise
@@ -243,7 +349,7 @@ class Pipeline:
         not_pii_columns, and columns the model labelled as identifiers or free text)."""
         from .privacy import apply_overrides
 
-        profile = self.ws.load_json(self.ws.profile_json, SourceProfile)
+        profile = self._read_profile()
         return apply_overrides(profile, self.cfg.privacy, self.load_annotations())
 
     def link_columns(self) -> dict[str, set[str]]:
@@ -251,7 +357,7 @@ class Pipeline:
         profile as staged, without the model's labels). Its callers run on a profiled source."""
         from .privacy import link_columns
 
-        return link_columns(self.ws.load_json(self.ws.profile_json, SourceProfile), self.cfg.privacy)
+        return link_columns(self._read_profile(), self.cfg.privacy)
 
     def load_annotations(self) -> SourceAnnotations | None:
         p = self.ws.annotations_json
@@ -261,15 +367,61 @@ class Pipeline:
         return self.ws.load_yaml(self.ws.spec_yaml, ETLSpec)
 
     # ---- stages ------------------------------------------------------------------------
-    def stage_and_profile(self) -> SourceProfile:
+    def _staged_manifest(self) -> dict[str, Any] | None:
+        """The manifest of the tables staged now, or None when they (or it) are not there."""
+        from .db import list_tables
+        from .profiling.loader import MANIFEST
+
+        path = self.ws.root / MANIFEST
+        if not path.exists():
+            return None
+        try:
+            manifest = json.loads(path.read_text())
+        except ValueError as e:
+            from .people_review import RESTAGE
+
+            raise UnreadableFile(f"{MANIFEST} cannot be read ({type(e).__name__}). Copy the source again: {RESTAGE}.") from e
+        there = set(list_tables(self.conn, self.schemas.src))
+        return manifest if manifest and set(manifest) <= there else None
+
+    def stage_and_profile(self, restage: bool | None = None) -> SourceProfile:
+        """Copy the source, have the links to a person confirmed, and profile the copy.
+
+        A run that stopped for the confirmation goes on with the tables it staged (``restage`` None);
+        ``restage=False`` profiles the staged tables again whatever staged them, when they are there."""
+        from .people import FACTS_JSON, load_links, update_links
+        from .people_review import review_path
+        from .quality.counting import HISTORY_JSON
         from .profiling.loader import stage_source
         from .profiling.profiler import profile_staging
         from .profiling.render import render_profile_md
 
-        def run() -> SourceProfile:
+        def stage() -> dict[str, Any]:
+            # until the statistics of the new tables are written, nothing confirmed for the old ones holds
+            self._done_pending("staged")
+            for path in (self.ws.root / FACTS_JSON, review_path(self.ws)):
+                path.unlink(missing_ok=True)
             manifest = stage_source(self.cfg, self.conn, self.schemas, self.ws, strict=not self.cfg.source.skip_ragged_rows)
             self.log(f"  staged {len(manifest)} tables into schema '{self.schemas.src}'")
-            profile = profile_staging(self.conn, self.schemas, self.cfg, manifest)
+            update_links(self.conn, self.schemas.src, self.ws)
+            (self.ws.root / HISTORY_JSON).unlink(missing_ok=True)  # the repair's counts of the tables replaced
+            self._save_pending({**self._pending(), "staged": True})
+            return manifest
+
+        if restage is None:
+            restage = not self._pending().get("staged")
+        manifest = None if restage else self._staged_manifest()
+        if manifest is None:
+            manifest = self._run_stage("staging", stage)  # type: ignore[assignment]
+        else:
+            self.log(f"▶ staging: using the {len(manifest)} tables staged earlier")
+            if load_links(self.ws) is None:  # staged by a version that asked for no links
+                update_links(self.conn, self.schemas.src, self.ws)
+        self._privacy_checked = False
+        self._people_gate()
+
+        def run() -> SourceProfile:
+            profile = profile_staging(self.conn, self.schemas, self.cfg, manifest, links=load_links(self.ws))
             self.ws.save_json(self.ws.profile_json, profile)
             self.ws.profile_md.write_text(render_profile_md(profile))
             n_pii = sum(c.is_pii for t in profile.tables for c in t.columns)
@@ -279,6 +431,7 @@ class Pipeline:
         profile = self._run_stage("profile", run)
         self._privacy_checked = False  # a new profile needs its own review
         self._done_pending("profile")
+        self._done_pending("staged")
         return profile  # type: ignore[return-value]
 
     def annotate(self) -> SourceAnnotations:
@@ -287,8 +440,10 @@ class Pipeline:
         self._privacy_gate()
 
         def run() -> SourceAnnotations:
-            ann = annotate(self.load_profile(), self.cfg, self.llm)
-            self.ws.save_json(self.ws.annotations_json, ann)
+            profile = self.load_profile()
+            ann = annotate(profile, self.cfg, self.llm)
+            self.ws.save_json(self.ws.annotations_json, SavedAnnotations(
+                **ann.model_dump(), rule=profile.rule, links=profile.links))
             for note in ann.notes:
                 self.log(f"  note: {note}")
             return ann
@@ -308,7 +463,7 @@ class Pipeline:
                 counts = load_athena(self.conn, self.schemas, self.cfg.vocabulary.athena_dir, self.ws, force=force)
                 self.log(f"  vocabulary: {counts.get('concept', 'already loaded')} concepts")
             elif not vocab_loaded(self.conn, self.schemas):
-                raise RuntimeError(
+                raise StepNeeded(
                     "No vocabulary loaded. Download vocabularies from https://athena.ohdsi.org and set "
                     "vocabulary.athena_dir, or load them into the vocab schema yourself."
                 )
@@ -343,18 +498,23 @@ class Pipeline:
             # this draft unless etl_spec.yaml changes after it (run_all)
             self._save_pending({**self._pending(), "redesign": True}, spec=self._spec_digest())
             self._privacy_gate()
+            annotations = self.load_annotations()
+            if annotations is not None and not self._annotations_are_current():
+                self.log("  the notes in annotations.json were written from an earlier profile and are not sent: "
+                         "`omop-agent annotate` writes them again")
+                annotations = None
 
             def run() -> ETLSpec:
                 if self.ws.spec_yaml.exists():
                     n = 1
                     while (backup := self.ws.root / f"etl_spec.{n}.yaml").exists():
                         n += 1
-                    backup.write_text(self.ws.spec_yaml.read_text())
+                    backup.write_bytes(self.ws.spec_yaml.read_bytes())
                     self.log(f"  previous spec saved as {backup.name}")
                     self.ws.audit("spec_backup", path=backup.name)
                 try:
                     spec = design_etl(
-                        self.load_profile(), self.load_annotations(), self.cfg, self.llm, self.conn, self.schemas,
+                        self.load_profile(), annotations, self.cfg, self.llm, self.conn, self.schemas,
                         self.ws, link_columns=self.link_columns(),
                     )
                 except Exception:
@@ -448,6 +608,7 @@ class Pipeline:
             source_vocabulary_domains,
             write_source_to_concept_map,
         )
+        from .people import load_links
         from .privacy_review import sends_to_llm
         from .vocab.review import export_review, import_review
 
@@ -462,7 +623,8 @@ class Pipeline:
             # version's, as the vocabulary load does (a project mapped again after an upgrade)
             create_etl_tables(self.conn, self.schemas, self.cfg.target.etl_role)
             self.conn.commit()
-            ev = evaluate_vocabulary(self.conn, self.schemas, spec, self.cfg)
+            links = load_links(self.ws)
+            ev = evaluate_vocabulary(self.conn, self.schemas, spec, self.cfg, links)
             self.ws.save_json(self.ws.vocab_eval_json, ev)
             (self.ws.root / "vocab_evaluation.md").write_text(render_vocab_evaluation_md(ev))
             for issue in ev.issues:
@@ -470,7 +632,8 @@ class Pipeline:
             profile = self.load_profile() if self.ws.profile_json.exists() else None
             for f in pii_concept_fields(spec, profile, self.cfg.privacy, self.conn, self.schemas, self.cfg):
                 self.log(f"  skipped {f}: direct identifiers are never mapped or loaded")
-            terms = collect_terms(self.conn, self.schemas, spec, profile, self.cfg.privacy, self.ws, cfg=self.cfg)
+            terms = collect_terms(self.conn, self.schemas, spec, profile, self.cfg.privacy, self.ws, cfg=self.cfg,
+                                  links=links)
             prior: dict[tuple[str, str], MappingDecision] = {}
             if not remap and self.ws.decisions_json.exists():
                 # the domains the spec accepts now, before the reviewer's edits are checked against them
@@ -478,12 +641,14 @@ class Pipeline:
                 prior = {(d.source_vocabulary_id, d.source_code): d
                          for d in import_review(self.ws, self.conn, self.schemas, domains=domains)}
             by_key = {(t.source_vocabulary_id, t.source_code): t for t in terms}
-            kept = [d.model_copy(update={"frequency": by_key[k].frequency, "target_domain": by_key[k].target_domain,
+            kept = [d.model_copy(update={"frequency": by_key[k].frequency, "people": by_key[k].people,
+                                         "looks_like": by_key[k].looks_like, "target_domain": by_key[k].target_domain,
                                          "accepted_domains": list(by_key[k].accepted_domains)})
                     for k, d in prior.items() if k in by_key]
             new_terms = [t for t in terms if (t.source_vocabulary_id, t.source_code) not in prior]
             if kept:
                 self.log(f"  kept {len(kept)} earlier/reviewed decisions; mapping {len(new_terms)} new terms")
+            self._codes_gate(new_terms, profile)
             memory = self.mapping_memory()
             decisions = kept + (map_terms(self.conn, self.schemas, new_terms, self.llm, self.cfg, self.ws, memory=memory,
                                           memory_text=not sends_to_llm(self.cfg)) if new_terms else [])
@@ -775,9 +940,9 @@ class Pipeline:
 
                         try:  # the profile only adds names the summary may keep
                             profile = self.load_profile() if self.ws.profile_json.exists() else None
-                        except (OSError, ValueError) as e:
+                        except (OSError, ValueError):
                             profile = None
-                            self.log(f"  note: {self.ws.profile_json.name} could not be read ({type(e).__name__}); "
+                            self.log(f"  note: {self.ws.profile_json.name} could not be read; "
                                      "the R summary keeps only CDM and ETL names")
                         known = known_identifiers(profile, self.schemas)
                         summary = r_failure_summary(
@@ -833,7 +998,7 @@ class Pipeline:
         if self.ws.repairs_json.exists():  # repairs.json describes this build session only
             self.ws.repairs_json.replace(self.ws.root / "repairs.previous.json")
         if self.ws.spec_yaml.exists():  # the spec exactly as reviewed, before any automatic repair
-            (self.ws.root / "etl_spec.before_repair.yaml").write_text(self.ws.spec_yaml.read_text())
+            (self.ws.root / "etl_spec.before_repair.yaml").write_bytes(self.ws.spec_yaml.read_bytes())
         spec = self.validated_spec()
         profile = self.load_profile()
         link_cols = self.link_columns()
@@ -941,6 +1106,7 @@ class Pipeline:
     def _refresh_vocab_evaluation(self, spec: ETLSpec) -> None:
         """Re-measure vocabulary coverage for the spec that built the CDM: repairs and hand edits
         change the vocab_code expressions after the mapping stage measured them."""
+        from .people import load_links
         from .vocab.evaluate import VocabEvaluation, evaluate_vocabulary, render_vocab_evaluation_md
 
         from .pii_reads import SQLScopeError, mapping_scope
@@ -958,7 +1124,8 @@ class Pipeline:
                 except SQLScopeError as e:
                     self.log(f"  {tm.target_table}: left out of the vocabulary re-measure: {e}")
                     left_out.append({"target_table": tm.target_table, "why": "refused" if e.refused else "unreadable"})
-            ev = evaluate_vocabulary(self.conn, self.schemas, spec.model_copy(update={"table_mappings": kept}), self.cfg)
+            ev = evaluate_vocabulary(self.conn, self.schemas, spec.model_copy(update={"table_mappings": kept}), self.cfg,
+                                     load_links(self.ws))
         except psycopg.Error as e:  # the database, not the spec: the earlier measure stays, marked as such
             if not self.conn.closed:
                 self.conn.rollback()
@@ -1039,7 +1206,7 @@ class Pipeline:
             fresh=fresh, redesign=redesign, remap=remap,
         )
         try:
-            asked = {"profile": fresh, "annotate": fresh, "redesign": fresh or redesign, "remap": fresh or remap}
+            asked = {"staged": False, "profile": fresh, "annotate": fresh, "redesign": fresh or redesign, "remap": fresh or remap}
             earlier = self._pending()
             if earlier.get("redesign") and not asked["redesign"]:
                 # The spec was written or edited since the redesign was asked for (e.g. by hand after
@@ -1070,12 +1237,17 @@ class Pipeline:
                         "cannot be removed. Remove that folder and run again with --redesign."
                     )
                 self._done_pending("discard_answers")
-            if todo["profile"] or not self.ws.profile_json.exists():
+            if asked["profile"]:
+                self.stage_and_profile(restage=True)
+            elif todo["profile"] or todo["staged"] or not self.ws.profile_json.exists():
                 self.stage_and_profile()
+            elif not self._profile_is_current():
+                self.log("  the profile was made by an earlier version or with other links to a person: profiling again")
+                self.stage_and_profile(restage=False)
             else:
                 self.log("▶ profile: reusing the staged source and profile.json")
             self._privacy_gate()
-            if todo["annotate"] or not self.ws.annotations_json.exists():
+            if todo["annotate"] or not self._annotations_are_current():
                 self.annotate()
             self.load_vocabulary()
             spec = self.design(redraft=todo["redesign"] or not self.ws.spec_yaml.exists())
@@ -1088,7 +1260,10 @@ class Pipeline:
             self.close()
 
 
-PENDING_STEPS = ("profile", "annotate", "redesign", "remap", "discard_answers")
+# Gates that a single stage command checks too: they decide what may reach a model.
+RECORDED_GATES = ("people", "privacy", "codes")
+# "staged": the source is staged and waits for its links to a person to be confirmed
+PENDING_STEPS = ("staged", "profile", "annotate", "redesign", "remap", "discard_answers")
 # How often the design gate checks a spec that changed while its approver was asked, before it stops.
 DESIGN_REVIEW_ROUNDS = 3
 # in pending_run.json beside a pending redesign: the digest of etl_spec.yaml (or "absent") when it was asked for

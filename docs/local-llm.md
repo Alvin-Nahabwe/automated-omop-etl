@@ -5,7 +5,8 @@ choosing standard concepts for source codes, and the repair agent's tool loop. I
 **self-hosted open-weight model** served through an OpenAI-compatible API
 (`llm.provider: openai_compatible`). When the model runs on your own machines, prompts never leave
 your infrastructure. Declare that with `llm.on_premises: true`, and the privacy review is not required
-(see [privacy.md](privacy.md#where-prompts-go)).
+(see [privacy.md](privacy.md#where-prompts-go)). The links from each table to a person are confirmed either
+way, because they decide which values the model sees.
 
 ## Choosing a model for a CPU-only server
 
@@ -204,7 +205,7 @@ looked up, not reasoned. omop-agent retrieves where it matters most:
   re-search with better terms. It cannot invent a concept id.
 * **The CDM conventions** for each target table (the field-level ETL conventions of the OMOP CDM
   v5.4 specification) are put into each design prompt.
-* **The mapping memory** adds what reviewers decided before, across projects
+* **The mapping memory** adds what reviewers decided before, in every project that names the same file
   ([usage.md](usage.md#the-mapping-memory)).
 
 Candidates are found by spelling, not by meaning: there is no semantic (embedding) search yet.

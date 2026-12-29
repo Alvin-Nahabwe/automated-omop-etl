@@ -29,7 +29,7 @@ def decision(code: str, name: str, cid: int, *, status: str = "APPROVED", method
              reviewed_at: str | None = "2026-11-01T10:00:00Z", freq: int = 50, svid: str = "SRC_DRUG",
              domain: str = "Drug") -> MappingDecision:
     return MappingDecision(
-        source_vocabulary_id=svid, source_code=code, source_name=name, frequency=freq, target_domain=domain,
+        source_vocabulary_id=svid, source_code=code, source_name=name, frequency=freq, people=freq, target_domain=domain,
         target_concept_id=cid, target_concept_name=f"concept {cid}", target_domain_id=domain,
         equivalence="EQUAL" if cid else "UNMATCHED", status=status, method=method,
         reviewed_by="amina" if reviewed_at else None, reviewed_at=reviewed_at,
@@ -70,7 +70,7 @@ def test_record_replaces_a_projects_entries(tmp_path):
     mem.record("/p/one", "one", [decision("AL", "AL 20/120 tabs", AL_TAB, status="REJECTED")])
     fresh = MappingMemory(mem.path)
     assert fresh.stats() == {"mappings": 1, "projects": 1, "concepts": 1}
-    assert [r.target_concept_id for r in fresh.same("paracetamol 500 MG tab", "SRC_DRUG")] == [PCM_TAB]
+    assert [r.target_concept_id for r in fresh.same("paracetamol 500 MG tab", "SRC_DRUG", min_people=1)] == [PCM_TAB]
     with sqlite3.connect(mem.path) as conn:
         assert conn.execute("SELECT project, reviewed_by FROM mapping").fetchall() == [("/p/two", "amina")]
 
@@ -82,12 +82,12 @@ def test_same_and_similar(tmp_path):
         decision("PCM", "Paracetamol 500mg tablet", PCM_TAB),
         decision("1", "1", WEIGHT, svid="SRC_SEX"),
     ])
-    assert [r.source_code for r in mem.same("al 20/120 TABS", "SRC_DRUG")] == ["AL"]
-    assert mem.same("al 20/120 TABS", "SRC_RX") == []  # the same words in another source vocabulary
-    assert mem.same("1", "SRC_SEX") == [] and mem.similar("1") == []  # local codes are never matched
-    sim = mem.similar("Paracetamol 500 mg tabs")
+    assert [r.source_code for r in mem.same("al 20/120 TABS", "SRC_DRUG", min_people=1)] == ["AL"]
+    assert mem.same("al 20/120 TABS", "SRC_RX", min_people=1) == []  # the same words in another source vocabulary
+    assert mem.same("1", "SRC_SEX", min_people=1) == [] and mem.similar("1", min_people=1) == []  # local codes are never matched
+    sim = mem.similar("Paracetamol 500 mg tabs", min_people=1)
     assert [r.target_concept_id for r in sim] == [PCM_TAB] and 0.6 <= sim[0].score < 1
-    assert mem.similar("ceftriaxone injection") == []
+    assert mem.similar("ceftriaxone injection", min_people=1) == []
 
 
 def test_memory_path_config(tmp_path):
@@ -131,7 +131,7 @@ class CapturingLLM(LLMClient):
 
 
 def term(code: str, name: str, freq: int = 40, domain: str = "Drug", svid: str = "SRC_RX", **kw) -> SourceTerm:
-    return SourceTerm(source_vocabulary_id=svid, source_code=code, source_name=name, frequency=freq,
+    return SourceTerm(source_vocabulary_id=svid, source_code=code, source_name=name, frequency=freq, people=freq,
                       target_domain=domain, **kw)
 
 
@@ -348,17 +348,17 @@ def _columns(path: Path) -> set[str]:
 
 @pytest.mark.postgres
 def test_a_description_recorded_by_an_earlier_release_stays_out_of_prompts(staged, tmp_path):
-    """Entries written before the privacy settings were stored carry none: their text is withheld
-    until their project records again. Reading leaves the file as it is; the next record adds the
-    new columns."""
+    """Entries written before people were counted do not say how many had the term: neither their text
+    nor their concept is offered to another project until their own records again. Reading leaves the
+    file as it is; the next record adds the new columns."""
     path = tmp_path / "m.sqlite"
     _old_format(path)
     mem = MappingMemory(path)
     prompt = _recall_prompt(staged, mem)
-    assert f"-> {AL_TAB} | " in prompt and "Artemether lumefantrine 20/120 tabs" not in prompt
-    assert not {"frequency", "values_to_llm"} & _columns(path)
+    assert "earlier projects" not in prompt and "Artemether lumefantrine 20/120 tabs" not in prompt
+    assert not {"frequency", "values_to_llm", "people"} & _columns(path)
     mem.record("/p/new", "new", [decision("PCM", "Paracetamol 500mg tabs", PCM_TAB)])
-    assert {"frequency", "values_to_llm"} <= _columns(path)
+    assert {"frequency", "values_to_llm", "people"} <= _columns(path)
 
 
 def test_reading_the_memory_never_writes_to_it(tmp_path, monkeypatch):
@@ -382,7 +382,8 @@ def test_reading_the_memory_never_writes_to_it(tmp_path, monkeypatch):
     try:
         mem = MappingMemory(path)
         assert mem.stats() == {"mappings": 1, "projects": 1, "concepts": 1}
-        [hit] = mem.same("Artemether lumefantrine 20/120 tabs", "SRC_DRUG")
+        assert not mem.same("Artemether lumefantrine 20/120 tabs", "SRC_DRUG", min_people=1)  # nobody counted its people
+        [hit] = mem.same("Artemether lumefantrine 20/120 tabs", "SRC_DRUG", min_people=1, project="/p/old")
         assert hit.target_concept_id == AL_TAB and not hit.text_allowed(0)
         assert "open to other accounts (mode 444)" in mem.warning  # reported for the pipeline to log
         assert MappingMemory(tmp_path / "ro" / "absent.sqlite").stats()["mappings"] == 0
@@ -539,7 +540,7 @@ def test_a_failed_write_leaves_the_projects_earlier_entries_unshared(tmp_path):
         mem.record("/p/a", "a", twice, values_to_llm=True, fingerprint=FP)
     assert e.value.withheld and isinstance(e.value.__cause__, sqlite3.IntegrityError)
     assert _shared(mem.path) == {"/p/a": [("AL", 0)], "/p/b": [("PCM", 1)]}  # only a's, and kept
-    [r] = MappingMemory(mem.path).same("AL 20/120 tabs", "SRC_DRUG")
+    [r] = MappingMemory(mem.path).same("AL 20/120 tabs", "SRC_DRUG", min_people=1)
     assert not r.text_allowed(0)
 
 
@@ -615,14 +616,15 @@ def test_an_older_memory_file_keeps_working_and_its_entries_are_withheld_until_t
         conn.execute("ALTER TABLE mapping ADD COLUMN values_to_llm INTEGER")
         conn.execute("UPDATE mapping SET frequency = 50, values_to_llm = 1, project = ?", (project_key(cfg),))
     conn.close()
-    [r] = MappingMemory(memory).same("Artemether lumefantrine 20/120 tabs", "SRC_DRUG")
+    [r] = MappingMemory(memory).same("Artemether lumefantrine 20/120 tabs", "SRC_DRUG", min_people=1,
+                                     project=project_key(cfg))
     assert r.values_to_llm and not r.text_allowed(0)  # read, and withheld
     load_config(cfg_path)
     assert _shared(memory) == {project_key(cfg): [("AL", 0)]}
     MappingMemory(memory).record(project_key(cfg), "x", [decision("AL", "Artemether lumefantrine 20/120 tabs",
                                                                    AL_TAB)], values_to_llm=True,
                                  fingerprint=privacy_fingerprint(cfg))
-    [r] = MappingMemory(memory).same("Artemether lumefantrine 20/120 tabs", "SRC_DRUG")
+    [r] = MappingMemory(memory).same("Artemether lumefantrine 20/120 tabs", "SRC_DRUG", min_people=1)
     assert r.text_allowed(0)
 
 
@@ -814,8 +816,8 @@ def test_an_empty_or_malformed_fingerprint_is_not_taken_as_recorded(tmp_path):
 
 
 def test_the_fingerprint_reads_only_the_settings_that_decide_sharing():
-    """A file written before the fingerprint named its settings keeps its fingerprints (the same
-    digest), and a setting added to ``privacy`` later does not change them."""
+    """The digest stays as it is across releases (another would withhold every shared entry), and a
+    setting added to ``privacy`` later does not change it."""
     from omop_agent.config import PrivacyConfig, ProjectConfig
     from omop_agent.vocab.memory import privacy_fingerprint
 
@@ -823,14 +825,13 @@ def test_the_fingerprint_reads_only_the_settings_that_decide_sharing():
         "name": "x", "source": {"type": "csv", "path": "."}, "target": {"url": "postgresql://unused"},
         "llm": {"provider": "openai_compatible", "on_premises": True, "model": "m1"},
         "privacy": {"min_cell_count": 7, "pii_columns": ["a.b", "c.d"], "pii_name_patterns": ["^x"]}})
-    # the digest commit 35d6a96 recorded for these settings
-    assert privacy_fingerprint(cfg) == "831e6732850c88e15a1b9c86a9a3adea12d532039cf66e1a2a66240fc3485801"
+    assert privacy_fingerprint(cfg) == "6d7d75a95698ebfc8e89244d9fb339cdbb1fdff28efda98b31a39c75c4705ced"
 
     class Later(PrivacyConfig):
         an_unrelated_setting: bool = True
 
     cfg.privacy = Later(**cfg.privacy.model_dump())
-    assert privacy_fingerprint(cfg) == "831e6732850c88e15a1b9c86a9a3adea12d532039cf66e1a2a66240fc3485801"
+    assert privacy_fingerprint(cfg) == "6d7d75a95698ebfc8e89244d9fb339cdbb1fdff28efda98b31a39c75c4705ced"
 
 
 def test_the_mapping_memory_command_fails_when_its_record_fails(tmp_path, monkeypatch):

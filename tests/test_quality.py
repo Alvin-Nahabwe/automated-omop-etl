@@ -14,8 +14,8 @@ import pydantic
 import pytest
 import yaml
 
-from conftest import complete_profile
-from omop_agent.config import ProjectConfig
+from conftest import complete_profile, counted, person_links
+from omop_agent.config import PrivacyConfig, ProjectConfig
 from omop_agent.db import execute, qi, scalar
 from omop_agent.llm.base import NullLLM, ToolStopped
 from omop_agent.llm.replay import ReplayLLM, save_recording
@@ -31,6 +31,7 @@ from omop_agent.models import (
 )
 from omop_agent.quality import dqd_r
 from omop_agent.quality import repair
+from omop_agent.quality.counting import about
 from omop_agent.quality.checks import (
     etl_checks,
     gate,
@@ -760,7 +761,7 @@ def _profile() -> SourceProfile:
         return ColumnProfile(name=name, inferred_type="string", n_rows=400, n_null=0, n_distinct=n_distinct,
                              unique=unique, is_pii=pii, pii_reason="column name" if pii else None)
 
-    return SourceProfile(
+    return counted(SourceProfile(
         source_type="csv", generated_at=NOW, min_cell_count=5,
         tables=[
             TableProfile(name="individuals", n_rows=400,
@@ -771,7 +772,7 @@ def _profile() -> SourceProfile:
                          columns=[col("visit_id", n_distinct=890, unique=True), col("individual_id", n_distinct=380),
                                   col("visit_type", n_distinct=3), col("discharge_date", n_distinct=90)]),
         ],
-    )
+    ))
 
 
 @pytest.fixture
@@ -782,7 +783,8 @@ def repair_env(staged):
     profile = complete_profile(_profile(), conn, schemas, cfg)
     state = RepairState(spec=load_ref(), conn=conn, schemas=schemas, cfg=cfg, profile=profile,
                         link_columns=link_columns(profile, cfg.privacy), iteration=1,
-                        actions=[], trigger="isRequired.visit_occurrence.visit_end_date")
+                        actions=[], trigger="isRequired.visit_occurrence.visit_end_date",
+                        links=person_links(conn, schemas))
     tools = {t.name: t for t in build_repair_tools(state)}
     assert set(tools) == {"get_table_mapping", "get_cdm_table", "get_source_profile", "count_records",
                           "update_field_mapping", "replace_table_mapping"}
@@ -802,35 +804,39 @@ def test_count_records_suppression(repair_env):
     state, tools = repair_env
     count = tools["count_records"].invoke
 
-    # 202 x '2', 196 x '1' and 2 x '9': the rare group is withheld and only its number is reported
+    # 202 x '2', 196 x '1' and 2 x '9': the rare group is withheld
     out = count({"table": "src.individuals", "group_by": ["sex"]})
-    assert out.splitlines()[0] == "src.individuals GROUP BY sex"
-    assert "202" in out and "196" in out and "| 2\n" not in out and "\n9 " not in out
-    assert "(2 group(s) shown; 1 group(s) with fewer than 5 records withheld (small-cell suppression))" in out
     lines = out.splitlines()
-    assert lines[1].split() == ["sex", "|", "n"] and lines[3].split()[0] == "2"  # largest group first
+    assert lines[0] == "src.individuals GROUP BY sex" and lines[1].split() == ["sex", "|", "n"]
+    assert [x.split() for x in lines[3:-1]] == [["1", "|", "about", "200"], ["2", "|", "about", "200"]]
+    assert lines[-1].startswith("(2 group(s) shown; one or more groups are withheld")
 
-    # totals: exact when >= k, "<k" below k (including 0)
-    assert count({"table": "src.individuals"}) == "src.individuals: n = 400"
+    # totals are rounded; what few people have, or few lack, is refused in the same words
+    assert count({"table": "src.individuals"}) == "src.individuals: n = about 400"
     small = count({"table": "src.individuals", "filters": [{"column": "sex", "op": "=", "value": "9"}]})
-    assert small == "src.individuals WHERE sex = '9': n < 5 (totals below the minimum cell count of 5 are not shown)"
+    assert small.startswith("src.individuals WHERE sex = '9': not shown: fewer than 5 people match")
     none = count({"table": "src.individuals", "filters": [{"column": "sex", "op": "=", "value": "no such"}]})
-    assert "n < 5" in none
+    assert none == small.replace("'9'", "'no such'")
 
-    # filters combine with AND; in / is_null / like
+    # filters combine with AND
     out = count({"table": "src.clinic_visits", "group_by": ["visit_type"],
                  "filters": [{"column": "discharge_date", "op": "is_null"}]})
-    assert "OPD" in out and "EMERG" in out and "IPD" not in out and "0 group(s) with fewer" in out
+    assert "OPD" in out and "EMERG" in out and "IPD" not in out
     out = count({"table": "src.individuals", "filters": [{"column": "sex", "op": "in", "values": ["1", 2]},
-                                                         {"column": "village", "op": "like", "value": "T%"}]})
-    assert out.startswith("src.individuals WHERE sex IN ('1', 2) AND village LIKE 'T%': n = ")
-    assert int(out.rsplit("= ", 1)[1]) == scalar(
-        state.conn, f"SELECT COUNT(*) FROM {qi(state.schemas.src)}.individuals WHERE sex IN ('1','2') AND village LIKE 'T%'")
+                                                         {"column": "village", "op": "=", "value": "Tumaini"}]})
+    assert "not shown" in out  # everyone in the village but 0 to 4 people has one of the two
+    out = count({"table": "src.individuals", "filters": [{"column": "sex", "op": "=", "value": 2},
+                                                         {"column": "village", "op": "=", "value": "Tumaini"}]})
+    n = scalar(state.conn, f"SELECT COUNT(*) FROM {qi(state.schemas.src)}.individuals WHERE sex = '2' AND village = 'Tumaini'")
+    assert out == f"src.individuals WHERE sex = 2 AND village = 'Tumaini': n = {about(n)}"
+    # a pattern or a range could spell a value out
+    assert count({"table": "src.individuals", "filters": [{"column": "village", "op": "like", "value": "T%"}]}).startswith(
+        "REFUSED: 'like' filters are only for vocabulary tables")
 
     # limit: the largest groups are shown and the rest is announced
     out = count({"table": "src.individuals", "group_by": ["village"], "limit": 2})
     assert "Tumaini" in out and "Neema" in out and "Amani" not in out
-    assert "(2 group(s) shown of 6; raise limit" in out
+    assert "(2 group(s) shown; there are more: raise limit" in out
 
     # two group columns; a column may be written as table.column
     out = count({"table": "{src}.clinic_visits", "group_by": ["clinic_visits.visit_type", "discharge_date"],
@@ -928,7 +934,7 @@ def test_count_records_without_values(repair_env):
     assert count({"table": "cdm.condition_occurrence", "group_by": ["condition_concept_id"]}).startswith("cdm.")
     assert "Visit" in count({"table": "vocab.concept", "group_by": ["vocabulary_id"]})
     assert count({"table": "src.clinic_visits", "filters": [{"column": "visit_type", "op": "=", "value": "OPD"}]}) == (
-        "src.clinic_visits WHERE visit_type = 'OPD': n = 720")
+        "src.clinic_visits WHERE visit_type = 'OPD': n = about 720")
 
 
 @pytest.mark.postgres
@@ -939,10 +945,10 @@ def test_count_records_binds_values(repair_env):
     execute(state.conn, f"CREATE TABLE {qi(state.schemas.src)}.y (a int)")
     state.conn.commit()
     out = count({"table": "src.individuals", "filters": [{"column": "sex", "op": "=", "value": evil}]})
-    assert out.startswith("src.individuals WHERE sex = ") and "n < 5" in out
+    assert out.startswith("src.individuals WHERE sex = ") and "not shown" in out
     out = count({"table": "src.individuals", "group_by": ["sex"],
                  "filters": [{"column": "village", "op": "not_in", "values": [evil, "') OR TRUE --"]}]})
-    assert "202" in out
+    assert "not shown" in out
     assert count({"table": "src.individuals", "group_by": ['sex"; DROP TABLE y; --']}).startswith("ERROR: src.individuals has no column")
     assert count({"table": 'src.y"; DROP TABLE y; --'}).startswith("ERROR")
     assert scalar(state.conn, f"SELECT COUNT(*) FROM {qi(state.schemas.src)}.y") == 0  # still there
@@ -1562,9 +1568,10 @@ def test_dry_run_guards_after_a_join_changes(repair_env):
         return doc
 
     def replace(doc: dict) -> str:
-        start, out = state.spec, tools["replace_table_mapping"].invoke(
+        start = state.spec, state.shown
+        out = tools["replace_table_mapping"].invoke(
             {"target_table": "visit_occurrence", "mapping_yaml": yaml.safe_dump(doc), "rationale": "x"})
-        state.spec = start
+        state.spec, state.shown = start
         state.actions.clear()
         return out
 
@@ -1572,6 +1579,7 @@ def test_dry_run_guards_after_a_join_changes(repair_env):
     joined = type(current).model_validate(mapping("i", before))
     state.spec = state.spec.model_copy(update={"table_mappings": [
         joined if tm is current else tm for tm in state.spec.table_mappings]})
+    state.shown = repair.mask_spec(state.spec, state.masks)
     refused = "REJECTED: " + repair._unpaired_issue("visit_occurrence", "visit_start_date")
     answers = {f"{d} more": replace(mapping("i2", before + more[:d])) for d in (0, 1, k)}
     answers["k others in place of the current k"] = replace(mapping("i2", others))
@@ -1769,9 +1777,9 @@ def test_a_count_that_fails_at_run_time_stops_the_repair(repair_env, tmp_path):
     vid, vtype = row["visit_id"], row["visit_type"]
     other = conn.execute(f"SELECT min(visit_type) AS t FROM {src}.clinic_visits WHERE visit_type <> %s",
                          [vtype]).fetchone()["t"]
-    spec, told, asked, refused = state.spec, {}, {}, {}
+    spec, shown, told, asked, refused = state.spec, state.shown, {}, {}, {}
     for value in (vtype, other):
-        state.spec, state.actions, state.stopped = spec, [], False
+        state.spec, state.shown, state.actions, state.stopped = spec, shown, [], False
         state.ws = Workspace(tmp_path / f"ws_{value}")
         edit = {"target_table": "visit_occurrence", "target_field": "visit_start_date", "kind": "expression",
                 "expression": _probe(vid, value), "rationale": "x"}
@@ -2176,7 +2184,8 @@ def test_repair_spec_replay(staged, tmp_path):
     ])
     llm = ReplayLLM(replay_dir, ws)
     new_spec, actions, dropped = repair_spec(spec, iteration=1, dq=None, etl_result=etl, llm=llm, conn=conn,
-                                             schemas=schemas, cfg=cfg, ws=ws, profile=None, link_columns={})
+                                             schemas=schemas, cfg=cfg, ws=ws, profile=None, link_columns={},
+                                             links=person_links(conn, schemas))
 
     (action,) = actions
     assert not dropped
@@ -2202,7 +2211,8 @@ def test_repair_spec_replay(staged, tmp_path):
     reviewed = "# reviewed by a human\n" + ws.spec_yaml.read_text()
     ws.spec_yaml.write_text(reviewed)
     same_spec, no_actions, _ = repair_spec(new_spec, iteration=1, dq=None, etl_result=etl, llm=llm, conn=conn,
-                                        schemas=schemas, cfg=cfg, ws=ws, profile=None, link_columns={})
+                                        schemas=schemas, cfg=cfg, ws=ws, profile=None, link_columns={},
+                                             links=person_links(conn, schemas))
     assert no_actions == [] and same_spec == new_spec and ws.spec_yaml.read_text() == reviewed
     unchanged = [json.loads(p.read_text()) for p in sorted((ws.root / "llm_calls").glob("*repair*.json"))][-1]
     assert unchanged["tool_calls"][2]["result"].startswith("UNCHANGED:")
@@ -2219,7 +2229,8 @@ def test_repair_spec_replay(staged, tmp_path):
                           "ELSE d.icd10 END",
             "vocabulary": "ICD10", "rationale": "normalise codes written without the dot"}}]})
     new_spec2, actions2, _ = repair_spec(new_spec, iteration=2, dq=dq, etl_result=None, llm=llm, conn=conn,
-                                      schemas=schemas, cfg=cfg, ws=ws, profile=None, link_columns={})
+                                      schemas=schemas, cfg=cfg, ws=ws, profile=None, link_columns={},
+                                             links=person_links(conn, schemas))
     assert actions2[0].trigger == "standardConceptRecordCompleteness.condition_occurrence.condition_concept_id"
     assert [r["iteration"] for r in json.loads(ws.repairs_json.read_text())] == [1, 2]
     assert new_spec2.mapping_for("visit_occurrence") == new_spec.mapping_for("visit_occurrence")
@@ -3359,19 +3370,21 @@ def test_every_error_cut_is_marked():
         ('design/designer.py', 'lines.append(f"- {name}: {first[:220]}.")'),
         ('llm/base.py', 'return re.sub(r"[^A-Za-z0-9_.-]+", "_", key).strip("_")[:120] or "call"'),
         ('llm/check.py', 'return ok, f"tool calls {asked}, answer {res.final_text[:120]!r}", res'),
-        ('profiling/profiler.py', 'shapes = [ValueFreq(value=r["sh"], count=int(r["n"])) for r in rows][:MAX_SHAPES] if want_values else []'),
-        ('profiling/profiler.py', 'odd_shapes = [ValueFreq(value=r["sh"], count=int(r["n_odd"])) for r in odd_rows][:MAX_SHAPES]'),
+        ('profiling/profiler.py', 'shapes, odd_shapes = (shapes[:MAX_SHAPES] if want_values else []), odd_shapes[:MAX_SHAPES]'),
         ('profiling/render.py', 'shown: list[ValueFreq] = kept[:TOP_VALUES_SHOWN]'),
+        ('quality/counting.py', 'jobs = jobs[:_MAX_PAIRS]'),
         ('quality/repair.py', 'return ", ".join(keys)[:500] if keys else self.trigger'),
         ('quality/repair.py', 'for i, r in enumerate(checks[:MAX_FAILURES_IN_PROMPT], 1):'),
         ('quality/repair.py', 'trigger=", ".join(keys)[:500],'),
         ('quality/repair.py', 'summary=final_text[:2000],'),
         ('report/inspection.py', 'for u in unmatched[:MAX_UNMATCHED_SHOWN]'),
         ('report/inspection.py', 'for d in pending[:MAX_REVIEW_ROWS]'),
-        ('vocab/evaluate.py', 'unmatched=[u for u in unmatched if u.count >= cfg.privacy.min_cell_count][:MAX_UNMATCHED],'),
+        ('vocab/evaluate.py', 'unmatched=suppress_small_cells(unmatched, cfg.privacy.min_cell_count)[0][:MAX_UNMATCHED],'),
         ('vocab/mapper.py', 'phrases[t.source_code] = suggested[:MAX_RETRY_PHRASES]'),
         ('vocab/mapper.py', 'd.source_code[:255],'),
         ('vocab/mapper.py', 'd.source_name[:255],'),
+        ('report/inspection.py', "texts = [f\"{v.get('value')} ({small_cell(_int(v.get('count')), k)['display']})\" for v in shown[:MAX_UNMATCHED_SHOWN]]"),
+        ('report/inspection.py', 'for d in shown[:MAX_REVIEW_ROWS]'),
         ('vocab/memory.py', 'near = sorted(shared, key=lambda i: (-shared[i], i))[:SIMILAR_POOL]'),
         ('web/app.py', 'user = users.authenticate(name or "-", password[:PASSWORD_MAX])'),
         ('web/app.py', 'expected, note = form.get("expected_digest", ""), form.get("note", "")[:NOTE_MAX]'),
@@ -4079,7 +4092,6 @@ def test_the_repair_agent_clears_entries_as_privacy_normalises_them():
     privacy.pii_columns also lists stays an identifier."""
     from types import SimpleNamespace
 
-    from omop_agent.config import PrivacyConfig
     from omop_agent.quality.repair import _cleared
 
     privacy = PrivacyConfig(pii_columns=[" Individuals.Phone "],
@@ -4131,9 +4143,9 @@ def test_a_database_or_credential_stop_records_the_iterations_edits_as_reverted(
     monkeypatch.setattr(repair, "build_repair_tools", tools)
     monkeypatch.setattr(repair, "repair_system", lambda cfg: "s")
     ws = Workspace(tmp_path / "w")
-    cfg = SimpleNamespace(llm=SimpleNamespace(max_agent_iterations=5))
+    cfg = SimpleNamespace(llm=SimpleNamespace(max_agent_iterations=5), privacy=PrivacyConfig())
     with pytest.raises(type(error)):
-        repair.repair_spec("SPEC", iteration=1, dq=None, etl_result=None, llm=TwoCalls(), conn=None, schemas=None,
+        repair.repair_spec(load_ref(), iteration=1, dq=None, etl_result=None, llm=TwoCalls(), conn=None, schemas=None,
                            cfg=cfg, ws=ws, profile=None, link_columns={})
     saved = json.loads(ws.repairs_json.read_text())
     assert len(saved) == 1 and saved[0]["reverted"] is True
@@ -4168,8 +4180,8 @@ def test_a_database_or_credential_stop_survives_a_failing_audit(monkeypatch, tmp
 
     monkeypatch.setattr(ws, "audit", audit)
     with caplog.at_level(logging.ERROR, logger="omop_agent.quality.repair"), pytest.raises(ToolStopped):
-        repair.repair_spec("SPEC", iteration=1, dq=None, etl_result=None, llm=Stops(), conn=None, schemas=None,
-                           cfg=SimpleNamespace(llm=SimpleNamespace(max_agent_iterations=5)), ws=ws, profile=None,
+        repair.repair_spec(load_ref(), iteration=1, dq=None, etl_result=None, llm=Stops(), conn=None, schemas=None,
+                           cfg=SimpleNamespace(llm=SimpleNamespace(max_agent_iterations=5), privacy=PrivacyConfig()), ws=ws, profile=None,
                            link_columns={})
     assert any("PermissionError" in r.getMessage() for r in caplog.records)
 

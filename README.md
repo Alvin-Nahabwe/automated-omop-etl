@@ -69,8 +69,9 @@ HTTPS, accounts and backups are in [docs/deploy.md](docs/deploy.md). Without Doc
 
 ## Privacy
 
-No patient row, rare value or direct identifier is sent to the model, by rules enforced in code. A
-project whose model server is not declared to run on your own machines stops for a privacy review
+No patient row, direct identifier or value that few people have is sent to the model, by rules enforced
+in code. Every project first asks you to confirm how each table leads to a person, so that people can be
+counted. A project whose model server is not declared to run on your own machines stops for a privacy review
 before the first call, and shows the reviewer exactly what would be sent. Identifier detection is
 rule-based, so that review matters. Read [docs/privacy.md](docs/privacy.md) and
 [docs/limitations.md](docs/limitations.md#privacy) before using real data.
@@ -87,7 +88,7 @@ rule-based, so that review matters. Read [docs/privacy.md](docs/privacy.md) and
 | [docs/upgrading.md](docs/upgrading.md) | what to do when updating an existing install |
 | [docs/architecture.md](docs/architecture.md), [docs/decisions/](docs/decisions/README.md) | how it works inside, and why |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | setting up, testing and changing the code |
-| [docs/product/](docs/product/README.md) | a proposal for where the product should go next, not yet approved |
+| [docs/product/](docs/product/README.md) | where the product should go next: slices S1 and S2 are approved, the rest is a proposal |
 
 ## Attribution
 

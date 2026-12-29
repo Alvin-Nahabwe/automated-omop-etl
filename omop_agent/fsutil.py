@@ -20,6 +20,10 @@ except ImportError:  # pragma: no cover - Windows: locking is skipped
     fcntl = None  # type: ignore[assignment]
 
 
+class UnreadableFile(ValueError):
+    """A project file is damaged. The message names it, and the place where that is known, but no value in it."""
+
+
 _UMASK = os.umask(0)
 os.umask(_UMASK)
 

@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..fsutil import atomic_write_text
 from ..workspace import Workspace
 from .base import STOPPED_RESULT, AgentResult, AgentStopped, AgentTool, LLMClient, LLMUnavailable, T, ToolStopped, safe_key
 
@@ -29,8 +30,7 @@ def recording_path(root: Path, stage: str, key: str) -> Path:
 def save_recording(root: Path, stage: str, key: str, payload: dict[str, Any]) -> Path:
     path = recording_path(root, stage, key)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
-    return path
+    return atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n", mode=0o600)
 
 
 class ReplayMissing(LLMUnavailable):

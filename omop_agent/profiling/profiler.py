@@ -37,9 +37,11 @@ from typing import Any
 import psycopg
 
 from ..config import ProjectConfig
-from ..db import Schemas, fetch_all, fetch_one, qi
+from ..db import Schemas, execute, fetch_all, fetch_one, qi
+from ..lookalike import birth_date_name, looks_like
 from ..models import ColumnProfile, SourceProfile, TableProfile, ValueFreq
-from ..privacy import PII_MIN_VALUES, detect_pii, suppress_small_cells
+from ..people import PERSON, RULE, PeopleLinks, basis, links_digest, people_sql
+from ..privacy import PII_MIN_VALUES, detect_pii, listed_as_not_pii, suppress_small_cells
 from ..workspace import utcnow
 
 TYPE_MATCH_RATIO = 0.95  # share of sampled non-null values a pattern must match
@@ -52,6 +54,8 @@ KEY_MAX_LISTED_DISTINCT = 50  # other id-named columns with more distinct values
 MAX_REGEXES = 28  # distinct regular expressions per query (PostgreSQL caches 32 compiled ones)
 MAX_SHAPES = 10  # value shapes (and shapes of non-conforming values) listed per column
 MAX_SHAPE_LENGTH = 32  # longer values get no shape
+# a date column in which this share of the dates is this many years old holds dates of birth
+BIRTH_MIN_SHARE, BIRTH_MIN_AGE = 0.10, 40
 PLACEHOLDER_MIN_SHARE = 0.01  # one future date this common in a date column is reported
 _MAX_TARGETS = 600  # select-list entries per aggregate query (Postgres caps it at 1664)
 # Keys of people (patients, HDSS individuals and their parents or household heads): never listed.
@@ -499,6 +503,8 @@ class _Col:
     notes: list[str] = field(default_factory=list)
     pii_reason: str | None = None
     stats: dict[str, Any] = field(default_factory=dict)
+    released: bool = False  # by the owner, from the rules that judge values by their look (privacy.not_pii_columns)
+    birth: bool = False  # dates of birth: never listed
 
 
 def profile_staging(
@@ -507,11 +513,14 @@ def profile_staging(
     cfg: ProjectConfig,
     manifest: dict | None = None,
     top_n: int = 50,
+    links: PeopleLinks | None = None,
 ) -> SourceProfile:
-    """Scan every table in ``schemas.src`` and return the privacy-safe source profile."""
+    """Scan every table in ``schemas.src`` and return the privacy-safe source profile. ``links`` (the
+    owner's, confirmed) say how each table leads to a person; the values of a table without a link,
+    or of every table when there are none, are only counted, never listed."""
     tables = _tables(conn, schemas.src, manifest)
     profiles = [
-        _profile_table(conn, schemas.src, name, is_base, cfg, (manifest or {}).get(name), top_n)
+        _profile_table(conn, schemas.src, name, is_base, cfg, (manifest or {}).get(name), top_n, links)
         for name, is_base in tables
     ]
     return SourceProfile(
@@ -519,6 +528,8 @@ def profile_staging(
         generated_at=utcnow(),
         min_cell_count=cfg.privacy.min_cell_count,
         tables=profiles,
+        rule=RULE,
+        links=links_digest(links) if links is not None else None,
     )
 
 
@@ -542,8 +553,10 @@ def _profile_table(
     cfg: ProjectConfig,
     manifest_entry: dict | None,
     top_n: int,
+    links: PeopleLinks | None = None,
 ) -> TableProfile:
-    tbl = f"{qi(schema)}.{qi(table)}"
+    base = f"{qi(schema)}.{qi(table)}"
+    counted = basis(links, table)
     manifest_cols = {c["name"]: c for c in (manifest_entry or {}).get("columns", [])}
     col_rows = fetch_all(
         conn,
@@ -560,13 +573,24 @@ def _profile_table(
         )
         for i, r in enumerate(col_rows)
     ]
-    n_rows = int(fetch_one(conn, f"SELECT count(*) AS n FROM {tbl}")["n"])  # type: ignore[index]
+    who = _people_rows(conn, schema, table, links, [c.name for c in cols])
+    n_rows = int(fetch_one(conn, f"SELECT count(*) AS n FROM {base}")["n"])  # type: ignore[index]
     min_cell = cfg.privacy.min_cell_count
 
     for c in cols:
-        _inspect_sample(conn, tbl, table, c, n_rows, is_base, cfg)
-    _aggregate_pass(conn, tbl, cols)
-    _verify_text_extremes(conn, tbl, cols, min_cell)
+        _inspect_sample(conn, base, table, c, n_rows, is_base, cfg)
+    _aggregate_pass(conn, base, cols)
+    for c in cols:
+        c.released = listed_as_not_pii(table, c.name, cfg.privacy)
+        if not c.stats["nn"] or c.pii_reason is not None:
+            continue
+        _shared_range(conn, who, c, min_cell)
+        c.birth = not c.released and _birth_dates(c)
+        if c.birth:  # the year is as much of a birth date as a range may show
+            c.stats["lo"], c.stats["hi"] = (str(v)[:4] if v else None for v in (c.stats["lo"], c.stats["hi"]))
+            if c.inferred_type not in ("date", "datetime"):
+                c.stats["lo"] = c.stats["hi"] = c.stats["mean"] = None
+    _verify_text_extremes(conn, who, cols, min_cell)
 
     profiles = []
     for c in cols:
@@ -575,19 +599,29 @@ def _profile_table(
         top: list[ValueFreq] = []
         n_hidden = 0
         key = False
+        withheld: dict[str, int] = {}
         if c.pii_reason is None and nn:
             key = _is_key_column(c.name, nd)
-            if key:
+            if counted is None:
+                withheld = {"undecided": nd}
+            elif key:
                 # Frequencies of a patient/visit key are per-person record counts: withhold them.
                 s["lo"] = s["hi"] = s["mean"] = None
+                withheld = {"key": nd}
+            elif c.birth:
+                withheld = {"birth": nd}
             elif not (nd == nn and min_cell > 1) and top_n > 0:
-                top = _top_values(conn, tbl, c, min_cell, top_n)
+                top, withheld = _top_values(conn, who, c, min_cell, top_n)
+            else:
+                withheld = {"few": nd} if min_cell > 1 else {}
+            if counted == "rows" and "few" in withheld:
+                withheld["few_rows"] = withheld.pop("few")
             n_hidden = nd - len(top)
         # text shapes only where the listed values leave most of the column unseen
-        shapes, odd_shapes = _shapes(conn, tbl, c, min_cell, 2 * sum(v.count for v in top) < nn, key)
+        shapes, odd_shapes = _shapes(conn, who, c, min_cell, 2 * sum(v.count for v in top) < nn, key)
         if c.reading is not None and len(shapes) == 1 and shapes[0].count == nn:
             shapes = []  # one shape for every value says no more than the format
-        offsets, rare_offsets = _offsets(conn, tbl, c, min_cell)
+        offsets, rare_offsets, n_offsets = _offsets(conn, who, c, min_cell)
         if c.inferred_type == "date":
             c.notes += _placeholder_notes(c, top, nn, min_cell)
         na_markers = sum((manifest_cols.get(c.name, {}).get("na_markers") or {}).values())
@@ -608,6 +642,7 @@ def _profile_table(
                 date_format=c.date_format,
                 top_values=top,
                 n_suppressed_values=n_hidden,
+                withheld=withheld,
                 is_pii=c.pii_reason is not None,
                 pii_reason=c.pii_reason,
                 n_na_markers=na_markers,
@@ -617,10 +652,77 @@ def _profile_table(
                 value_shapes=shapes,
                 tz_offsets=offsets,
                 n_rare_offsets=rare_offsets,
+                n_offsets=n_offsets,
                 format_notes=[] if c.pii_reason else c.notes,
             )
         )
-    return TableProfile(name=table, n_rows=n_rows, columns=profiles)
+    if who.temporary:
+        execute(conn, f"DROP TABLE {who.temporary}")
+    return TableProfile(name=table, n_rows=n_rows, columns=profiles, counted_in=counted)
+
+
+@dataclass
+class _Rows:
+    """A table's rows with the person of each (``sql``, a FROM item), and ``people``: the SQL that
+    counts the different people of a group of them. ``people`` is NULL when nobody has said who they
+    are, which passes no comparison with the threshold."""
+
+    sql: str
+    people: str
+    temporary: str | None = None
+
+
+def _people_rows(
+    conn: psycopg.Connection, schema: str, table: str, links: PeopleLinks | None, columns: list[str]
+) -> _Rows:
+    counted = basis(links, table)
+    if counted != "people":
+        return _Rows(f"{qi(schema)}.{qi(table)}", "count(*)" if counted == "rows" else "NULL::bigint")
+    # the people are found once, not again for each column, and numbered: whole numbers are counted faster
+    name = "omop_agent_people_rows"
+    number = f'CASE WHEN {PERSON} IS NOT NULL THEN dense_rank() OVER (ORDER BY {PERSON} COLLATE "C") END'
+    execute(conn, f"DROP TABLE IF EXISTS pg_temp.{name}")
+    execute(conn, f"CREATE TEMP TABLE {name} ON COMMIT DROP AS SELECT {''.join(f'{qi(c)}, ' for c in columns)}"
+                  f"{number} AS {PERSON} FROM {people_sql(schema, links, table)} src")
+    execute(conn, f"ANALYZE {name}")
+    return _Rows(name, f"count(DISTINCT {PERSON})", name)
+
+
+def _shared_range(conn: psycopg.Connection, who: _Rows, c: _Col, min_cell: int) -> None:
+    """Replace a column's range by one with ``min_cell`` people at or beyond each end, so that no end
+    is the value of the one person who has it. A column that fewer people have a value in keeps
+    neither a range nor a mean: they would be theirs."""
+    k = max(1, int(min_cell))
+    s = c.stats
+    if "count" not in who.people:
+        s["lo"] = s["hi"] = s["mean"] = None
+        return
+    i = c.idx
+    value = f'k_{i} COLLATE "C"' if c.reading is not None else f"x_{i}" if c.inferred_type in ("integer", "float") else None
+    person = PERSON in who.people
+    rows = _classified(who.sql, [c], f" WHERE {c.expr} IS NOT NULL", person=person)
+    v = value or f'r_{i} COLLATE "C"'
+    each = (f"SELECT min({v}) AS lo, max({v}) AS hi FROM ({rows}) s WHERE {PERSON} IS NOT NULL GROUP BY {PERSON}"
+            if person else f"SELECT {v} AS lo, {v} AS hi FROM ({rows}) s")
+    row = fetch_one(conn, f"""
+        WITH e AS MATERIALIZED ({each})
+        SELECT (SELECT count(*) FROM (SELECT 1 FROM e LIMIT {k}) x) AS n,
+               (SELECT count(lo) FROM (SELECT lo FROM e WHERE lo IS NOT NULL LIMIT {k}) x) AS ends,
+               (SELECT max(lo)::text FROM (SELECT lo FROM e ORDER BY lo LIMIT {k}) x) AS lo,
+               (SELECT min(hi)::text FROM (SELECT hi FROM e WHERE hi IS NOT NULL ORDER BY hi DESC LIMIT {k}) x) AS hi""") or {}
+    if int(row.get("n") or 0) < k or int(row.get("ends") or 0) < k:
+        s["lo"] = s["hi"] = s["mean"] = None
+    elif value is not None:  # the ends of a text column are listed values (_verify_text_extremes)
+        lo, hi = row["lo"], row["hi"]
+        s["lo"], s["hi"] = (_iso(lo, c.inferred_type), _iso(hi, c.inferred_type)) if c.inferred_type in (
+            "date", "datetime") else (lo, hi)
+
+
+def _birth_dates(c: _Col) -> bool:
+    """By its name, or because a good part of its dates are too old to be when something was recorded."""
+    if birth_date_name(c.name):
+        return True
+    return c.inferred_type in ("date", "datetime") and int(c.stats.get("old") or 0) >= BIRTH_MIN_SHARE * c.stats["nn"]
 
 
 def _is_key_column(name: str, n_distinct: int) -> bool:
@@ -833,7 +935,7 @@ def _chunks(items: list[_Col], per_item: int) -> list[list[_Col]]:
     return [items[i : i + size] for i in range(0, len(items), size)] or [[]]
 
 
-def _classified(tbl: str, cols: list[_Col], where: str = "") -> str:
+def _classified(tbl: str, cols: list[_Col], where: str = "", person: bool = False) -> str:
     """A subquery over ``tbl`` with, per column i: r_i (raw value), v_i (trimmed); for date-like
     columns k_i (the sort key of a complete, valid value), p_i (1: a partial date) and tz_i (1: an
     offset follows the time); for integer and boolean columns ok_i, for integer and float
@@ -846,6 +948,8 @@ def _classified(tbl: str, cols: list[_Col], where: str = "") -> str:
         for later in layers[j + 1 :]:
             later.append(name)
 
+    if person:
+        add(0, PERSON, PERSON)
     for c in cols:
         i, e = c.idx, c.expr
         v = f"v_{i}"
@@ -939,6 +1043,9 @@ def _aggregate_pass(conn: psycopg.Connection, tbl: str, cols: list[_Col]) -> Non
                           f"count(p_{i}) AS np_{i}"]
                 if c.reading.offsets:
                     parts.append(f"count(tz_{i}) AS ntz_{i}")
+                if c.reading.dated:
+                    old = f"{utcnow().year - BIRTH_MIN_AGE}-01-01"
+                    parts.append(f"count(*) FILTER (WHERE k_{i} COLLATE \"C\" < '{old}') AS old_{i}")
             elif c.inferred_type in ("integer", "float"):
                 x = f"x_{i}"
                 parts += [f"min({x})::text AS lo_{i}", f"max({x})::text AS hi_{i}", f"avg({x})::float8 AS mean_{i}"]
@@ -957,6 +1064,7 @@ def _aggregate_pass(conn: psycopg.Connection, tbl: str, cols: list[_Col]) -> Non
                 "nc": row.get(f"nc_{i}") or 0,
                 "np": row.get(f"np_{i}") or 0,
                 "ntz": row.get(f"ntz_{i}") or 0,
+                "old": row.get(f"old_{i}") or 0,
             }
             mean = row.get(f"mean_{i}")
             if mean is not None:
@@ -975,42 +1083,58 @@ def _iso(key: str | None, kind: str) -> str | None:
         return key
 
 
-def _verify_text_extremes(conn: psycopg.Connection, tbl: str, cols: list[_Col], min_cell: int) -> None:
-    """Keep lexical min/max of text columns only if each value occurs >= min_cell times."""
+def _verify_text_extremes(conn: psycopg.Connection, who: _Rows, cols: list[_Col], min_cell: int) -> None:
+    """Keep lexical min/max of text columns only if enough people have each value, and neither reads
+    like a name or a long number of theirs."""
     text_cols = [c for c in cols if c.inferred_type in ("string", "boolean") and c.stats.get("lo") is not None]
     for chunk in _chunks(text_cols, 2):
         if not chunk:
             continue
         parts, params = [], []
         for c in chunk:
-            parts += [f"count(*) FILTER (WHERE {c.expr} = %s) AS clo_{c.idx}", f"count(*) FILTER (WHERE {c.expr} = %s) AS chi_{c.idx}"]
+            parts += [f"{who.people} FILTER (WHERE {c.expr} = %s) AS c{end}_{c.idx}" if "count" in who.people
+                      else f"NULL::bigint * count(%s) AS c{end}_{c.idx}" for end in ("lo", "hi")]
             params += [c.stats["lo"], c.stats["hi"]]
-        row = fetch_one(conn, f"SELECT {', '.join(parts)} FROM {tbl}", params) or {}
+        row = fetch_one(conn, f"SELECT {', '.join(parts)} FROM {who.sql}", params) or {}
         for c in chunk:
-            if (row.get(f"clo_{c.idx}") or 0) < min_cell or (row.get(f"chi_{c.idx}") or 0) < min_cell:
+            read_as = not c.released and any(looks_like(c.stats[end]) for end in ("lo", "hi"))
+            if read_as or (row.get(f"clo_{c.idx}") or 0) < min_cell or (row.get(f"chi_{c.idx}") or 0) < min_cell:
                 c.stats["lo"] = c.stats["hi"] = None
 
 
-def _top_values(conn: psycopg.Connection, tbl: str, c: _Col, min_cell: int, top_n: int) -> list[ValueFreq]:
+def _top_values(
+    conn: psycopg.Connection, who: _Rows, c: _Col, min_cell: int, top_n: int
+) -> tuple[list[ValueFreq], dict[str, int]]:
+    """(the most frequent values that enough people have, how many others each rule withheld)."""
     rows = fetch_all(
         conn,
-        f"""SELECT {c.expr} AS value, count(*) AS n FROM {tbl} WHERE {c.expr} IS NOT NULL
-            GROUP BY {c.expr} HAVING count(*) >= {int(min_cell)}
+        f"""SELECT {c.expr} AS value, count(*) AS n, {who.people} AS people, count(*) OVER () AS enough
+            FROM {who.sql} WHERE {c.expr} IS NOT NULL
+            GROUP BY {c.expr} HAVING {who.people} >= {max(1, int(min_cell))}
             ORDER BY count(*) DESC, {c.expr} COLLATE "C" LIMIT {int(top_n)}""",
     )
-    kept, _ = suppress_small_cells([ValueFreq(value=r["value"], count=int(r["n"])) for r in rows], min_cell)
-    return kept
+    kept, _ = suppress_small_cells(
+        [ValueFreq(value=r["value"], count=int(r["n"]), people=int(r["people"])) for r in rows], min_cell)
+    withheld = {"few": int(c.stats["nd"]) - (int(rows[0]["enough"]) if rows else 0)}
+    if not c.released:
+        for v in kept:
+            if look := looks_like(v.value):
+                withheld[look] = withheld.get(look, 0) + 1
+        kept = [v for v in kept if not looks_like(v.value)]
+    return kept, {why: n for why, n in withheld.items() if n}
 
 
 def _shapes(
-    conn: psycopg.Connection, tbl: str, c: _Col, min_cell: int, values_hidden: bool, key: bool = False
+    conn: psycopg.Connection, who: _Rows, c: _Col, min_cell: int, values_hidden: bool, key: bool = False
 ) -> tuple[list[ValueFreq], list[ValueFreq]]:
-    """(value shapes, shapes of the non-conforming values), each seen at least ``min_cell``
-    times. Value shapes are listed for dates, timestamps and times, and for text whose values
+    """(value shapes, shapes of the non-conforming values), each of at least ``min_cell``
+    people. Value shapes are listed for dates, timestamps and times, and for text whose values
     are mostly not listed (``values_hidden``); non-conforming shapes for every typed column. None
     for identifiers. In a key column (``key``) a shape also needs ``min_cell`` different values:
     the rows of one key are one person's (or visit's) records."""
     if c.pii_reason is not None or not c.stats.get("nn"):
+        return [], []
+    if "count" not in who.people:  # nobody has said whose rows these are
         return [], []
     nc = _nonconforming(c)
     want_values = c.reading is not None or (c.inferred_type == "string" and values_hidden)
@@ -1019,45 +1143,51 @@ def _shapes(
         return [], []
     i, k = c.idx, int(min_cell)
     if want_odd:  # read every value again to tell which ones do not conform
-        source, odd = _classified(tbl, [c], f" WHERE {c.expr} IS NOT NULL"), nc
+        source, odd = _classified(who.sql, [c], f" WHERE {c.expr} IS NOT NULL", person=PERSON in who.people), nc
     else:
-        source, odd = f"SELECT {_trim(c.expr)} AS v_{i} FROM {tbl} WHERE {c.expr} IS NOT NULL", "false"
+        person = f", {PERSON}" if PERSON in who.people else ""
+        source, odd = f"SELECT {_trim(c.expr)} AS v_{i}{person} FROM {who.sql} WHERE {c.expr} IS NOT NULL", "false"
     keep = "" if want_values else f" WHERE {odd}"
-    having, n_odd = f"count(*) >= {k}", f"count(*) FILTER (WHERE {odd})"
+    having, n_odd = f"{who.people} >= {k}", f"count(*) FILTER (WHERE {odd})"
+    people_odd = f"{who.people} FILTER (WHERE {odd})"
     if key:
         having += f" AND count(DISTINCT v_{i}) >= {k}"
-        n_odd = f"CASE WHEN count(DISTINCT v_{i}) FILTER (WHERE {odd}) >= {k} THEN {n_odd} ELSE 0 END"
+        people_odd = f"least({people_odd}, count(DISTINCT v_{i}) FILTER (WHERE {odd}))"
     rows = fetch_all(
         conn,
-        f"""SELECT sh, n, n_odd FROM (
-              SELECT {_shape(f'v_{i}')} AS sh, count(*) AS n, {n_odd} AS n_odd
+        f"""SELECT sh, n, n_odd, people, people_odd FROM (
+              SELECT {_shape(f'v_{i}')} AS sh, count(*) AS n, {n_odd} AS n_odd,
+                     {who.people} AS people, {people_odd} AS people_odd
               FROM ({source}) s{keep}
               GROUP BY 1 HAVING {having}) g
             WHERE sh IS NOT NULL ORDER BY n DESC, sh COLLATE "C" LIMIT 500""",
     )
-    shapes = [ValueFreq(value=r["sh"], count=int(r["n"])) for r in rows][:MAX_SHAPES] if want_values else []
-    odd_rows = sorted((r for r in rows if int(r["n_odd"]) >= min_cell), key=lambda r: (-int(r["n_odd"]), r["sh"]))
-    odd_shapes = [ValueFreq(value=r["sh"], count=int(r["n_odd"])) for r in odd_rows][:MAX_SHAPES]
+    shapes = [ValueFreq(value=r["sh"], count=int(r["n"]), people=int(r["people"])) for r in rows]
+    odd_rows = sorted((r for r in rows if int(r["people_odd"]) >= min_cell), key=lambda r: (-int(r["n_odd"]), r["sh"]))
+    odd_shapes = [ValueFreq(value=r["sh"], count=int(r["n_odd"]), people=int(r["people_odd"])) for r in odd_rows]
+    shapes, odd_shapes = (shapes[:MAX_SHAPES] if want_values else []), odd_shapes[:MAX_SHAPES]
     return shapes, odd_shapes
 
 
-def _offsets(conn: psycopg.Connection, tbl: str, c: _Col, min_cell: int) -> tuple[list[ValueFreq], int]:
+def _offsets(conn: psycopg.Connection, who: _Rows, c: _Col, min_cell: int) -> tuple[list[ValueFreq], int, int]:
     """The offsets written after the times of a date or timestamp column ('Z', '+03:00'; '+03'
-    and '+0300' are read as '+03:00'), each seen at least ``min_cell`` times, and the number of
-    values with a rarer offset."""
+    and '+0300' are read as '+03:00'), each of at least ``min_cell`` people, the number of
+    values with a rarer offset, and how many different offsets there are."""
     if c.pii_reason is not None or c.reading is None or not c.reading.offsets or not c.stats.get("ntz"):
-        return [], 0
+        return [], 0, 0
+    person = f", {PERSON}" if PERSON in who.people else ""
     off = ("CASE WHEN tz = 'Z' THEN 'Z' ELSE left(tz, 3) || ':' || "
            "coalesce(nullif(substr(replace(tz, ':', ''), 4, 2), ''), '00') END")
     rows = fetch_all(
         conn,
-        f"""SELECT {off} AS off, count(*) AS n FROM (
-              SELECT {_offset_of('v')} AS tz FROM (
-                SELECT {_trim(c.expr)} AS v FROM {tbl} WHERE strpos({c.expr}, ':') > 0) s0 OFFSET 0) s
+        f"""SELECT {off} AS off, count(*) AS n, {who.people} AS people FROM (
+              SELECT {_offset_of('v')} AS tz{person} FROM (
+                SELECT {_trim(c.expr)} AS v{person} FROM {who.sql} WHERE strpos({c.expr}, ':') > 0) s0 OFFSET 0) s
             WHERE tz IS NOT NULL GROUP BY 1 ORDER BY count(*) DESC, 1""",
     )
-    kept, _ = suppress_small_cells([ValueFreq(value=r["off"], count=int(r["n"])) for r in rows], min_cell)
-    return kept, sum(int(r["n"]) for r in rows) - sum(v.count for v in kept)
+    kept, _ = suppress_small_cells([ValueFreq(value=r["off"], count=int(r["n"]), people=r["people"]) for r in rows],
+                                   min_cell)
+    return kept, sum(int(r["n"]) for r in rows) - sum(v.count for v in kept), len(rows)
 
 
 def _read_date(value: str, c: _Col) -> date | None:

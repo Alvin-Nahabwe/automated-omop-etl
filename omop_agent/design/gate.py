@@ -28,6 +28,7 @@ import yaml
 from ..approvals import Approval
 from ..config import ProjectConfig
 from ..db import Schemas, error_trace
+from ..fsutil import UnreadableFile
 from ..textclip import clip
 from ..models import ETLSpec, SourceAnnotations, SourceProfile
 from ..workspace import Workspace
@@ -99,7 +100,8 @@ def check_design(
         profile = apply_overrides(staged, cfg.privacy, ann)
         links = link_columns(staged, cfg.privacy)  # the reviewed flags only: the model's labels never link
     except (OSError, ValueError) as e:
-        return _unchecked(spec, digest, f"the source profile cannot be read ({type(e).__name__})")
+        return _unchecked(spec, digest, str(e) if isinstance(e, UnreadableFile)
+                          else f"the source profile cannot be read ({type(e).__name__})")
     conn = None
     try:
         conn = open_conn()

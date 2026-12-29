@@ -7,8 +7,8 @@ a server. Each project's entries are replaced whenever its decisions are written
 Only decisions a person approved are remembered: a reviewer's own concept (method ``manual``)
 or a suggestion a reviewer approved in the web app (a ``reviewed_at`` stamp). Automatic
 approvals (exact matches, confident model answers, earlier memory reuse) are not, so the
-memory never learns from itself. Terms seen fewer than ``privacy.min_cell_count`` times are
-left out.
+memory never learns from itself. Terms that fewer than ``privacy.min_cell_count``
+people have are left out.
 
 When terms are mapped (``vocab.mapper``), the memory is used in two ways:
 
@@ -57,6 +57,7 @@ from typing import Iterable
 from ..config import ProjectConfig
 from ..fsutil import atomic_write_text
 from ..models import MappingDecision
+from ..privacy import common
 from ..workspace import append_audit, utcnow
 
 log = logging.getLogger(__name__)
@@ -95,6 +96,7 @@ CREATE TABLE IF NOT EXISTS mapping (
     frequency INTEGER,
     values_to_llm INTEGER,
     privacy_fingerprint TEXT,
+    people INTEGER,
     PRIMARY KEY (project, source_vocabulary_id, source_code)
 );
 CREATE INDEX IF NOT EXISTS mapping_name_key ON mapping (name_key);
@@ -102,11 +104,11 @@ CREATE INDEX IF NOT EXISTS mapping_name_key ON mapping (name_key);
 
 # Columns added after the first release: a file an earlier release made gains them when a project next
 # records, and its rows have NULL there, which counts as not allowed (their text stays out of prompts).
-_ADDED_COLUMNS = {"frequency": "INTEGER", "values_to_llm": "INTEGER", "privacy_fingerprint": "TEXT"}
+_ADDED_COLUMNS = {"frequency": "INTEGER", "values_to_llm": "INTEGER", "privacy_fingerprint": "TEXT", "people": "INTEGER"}
 _COLUMNS = ("project", "project_name", "source_vocabulary_id", "source_code", "source_name", "name_key",
             "target_domain", "target_concept_id", "target_concept_name", "target_domain_id", "target_vocabulary_id",
             "equivalence", "reviewed_by", "reviewed_at", "recorded_at", "frequency", "values_to_llm",
-            "privacy_fingerprint")
+            "privacy_fingerprint", "people")
 
 _WORD = re.compile(r"[a-z]{3,}")
 
@@ -129,6 +131,7 @@ class Remembered:
     frequency: int | None = None  # how often the recording project saw the term
     values_to_llm: bool = False  # the recording project let its source values reach a model
     privacy_fingerprint: str | None = None  # of the recording project's privacy settings then
+    people: int | None = None  # how many different people of that project had it (NULL: rows were counted)
     score: float = 1.0  # similarity of its description to the term it was retrieved for
 
     def where(self, project: str | None = None) -> str:
@@ -144,10 +147,10 @@ class Remembered:
         """Whether its description may go into a prompt of a project whose small-cell threshold is
         ``min_count``: only if the recording project let its values reach a model under the privacy
         settings recorded with it (an entry without them, from an earlier release, counts as changed),
-        and the term was seen at least ``min_count`` times."""
+        and at least ``min_count`` people had the term."""
         return (self.values_to_llm and self.privacy_fingerprint is not None
                 and _FINGERPRINT.fullmatch(self.privacy_fingerprint) is not None
-                and self.frequency is not None and self.frequency >= min_count)
+                and common(self, min_count))
 
 
 def name_key(text: str) -> str:
@@ -171,10 +174,21 @@ def privacy_fingerprint(cfg: ProjectConfig) -> str:
     """A digest of the settings that decide whether a project's descriptions may be shared: the
     ``privacy`` settings named in :data:`_SHARING_SETTINGS` (whether values reach a model, the
     small-cell threshold, which columns are identifiers), and the model settings its privacy review
-    covers and depends on (``llm.provider``, ``llm.on_premises``, ``llm.model``). Any change of
-    these counts, which errs toward withholding; a setting outside them does not."""
+    covers and depends on (``llm.provider``, the server's address, ``llm.on_premises``, ``llm.model``),
+    and how its people are counted (the rule and the links, people.py). Any change of these counts,
+    which errs toward withholding; a setting outside them does not."""
+    from ..people import RULE, links_digest, load_links
+    from ..privacy_review import destination_id
+
+    try:
+        links = load_links(cfg.workdir)
+        counted = links_digest(links) if links is not None else None
+    except (OSError, ValueError):  # a people.yaml that cannot be read: a value no recorded entry has
+        counted = "unreadable"
     payload = {"privacy": cfg.privacy.model_dump(mode="json", include=_SHARING_SETTINGS),
-               "llm": {"provider": cfg.llm.provider, "on_premises": cfg.llm.on_premises, "model": cfg.llm.model}}
+               "llm": {"provider": cfg.llm.provider, "on_premises": cfg.llm.on_premises, "model": cfg.llm.model,
+                       "destination": destination_id(cfg)},
+               "people": {"rule": RULE, "links": counted}}
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
@@ -531,6 +545,12 @@ def human_approved(d: MappingDecision) -> bool:
     return d.status == "APPROVED" and d.target_concept_id != 0 and (d.method == "manual" or bool(d.reviewed_at))
 
 
+def _offered(r: Remembered, min_people: int, project: str | None) -> bool:
+    """Whether a project may use the entry: its own, or one that enough people had where it was made
+    (that another project has a rare term at all can say something about a person there)."""
+    return r.project == project or common(r, min_people)
+
+
 class MappingMemory:
     """The SQLite store. Opened per use; safe to share between projects and processes."""
 
@@ -596,7 +616,7 @@ class MappingMemory:
         return conn
 
     def record(
-        self, project: str, project_name: str | None, decisions: Iterable[MappingDecision], min_count: int = 0,
+        self, project: str, project_name: str | None, decisions: Iterable[MappingDecision], min_count: int = 1,
         values_to_llm: bool = False, fingerprint: str | None = None,
     ) -> int:
         """Replace ``project``'s entries with its human-approved decisions; returns how many.
@@ -610,9 +630,9 @@ class MappingMemory:
             (project, project_name, d.source_vocabulary_id, d.source_code, d.source_name, name_key(d.source_name),
              d.target_domain, d.target_concept_id, d.target_concept_name, d.target_domain_id,
              d.target_vocabulary_id, d.equivalence, d.reviewed_by, d.reviewed_at, now, d.frequency,
-             int(values_to_llm), fingerprint)
+             int(values_to_llm), fingerprint, d.people)
             for d in decisions
-            if human_approved(d) and d.frequency >= min_count
+            if human_approved(d) and common(d, min_count)
         ]
         withheld = False
         try:
@@ -726,7 +746,7 @@ class MappingMemory:
                         target_concept_name=r["target_concept_name"], target_domain_id=r["target_domain_id"],
                         equivalence=r["equivalence"], reviewed_by=r["reviewed_by"], reviewed_at=r["reviewed_at"],
                         frequency=r["frequency"], values_to_llm=r["values_to_llm"] == 1,
-                        privacy_fingerprint=r["privacy_fingerprint"],
+                        privacy_fingerprint=r["privacy_fingerprint"], people=r["people"],
                     )
                     for r in rows
                 ]
@@ -741,20 +761,24 @@ class MappingMemory:
                         self._by_prefix.setdefault(p, set()).add(i)
         return self._rows
 
-    def same(self, source_name: str, source_vocabulary_id: str) -> list[Remembered]:
+    def same(self, source_name: str, source_vocabulary_id: str, *, min_people: int, project: str | None = None
+             ) -> list[Remembered]:
         """Remembered terms of the same source vocabulary with the same (normalised, meaningful)
         description. The vocabulary is required: the same words mean different things in different
-        source vocabularies, so a mapping is only ever reused within the one it was approved in."""
+        source vocabularies, so a mapping is only ever reused within the one it was approved in.
+        Another project's entry counts only if at least ``min_people`` people there had the term;
+        ``project``'s own always do."""
         key = name_key(source_name)
         if not meaningful(key):
             return []
         rows = self._all()
-        return [rows[i] for i in self._by_key.get(key, []) if rows[i].source_vocabulary_id == source_vocabulary_id]
+        return [rows[i] for i in self._by_key.get(key, [])
+                if rows[i].source_vocabulary_id == source_vocabulary_id and _offered(rows[i], min_people, project)]
 
-    def similar(self, source_name: str, limit: int = SIMILAR_LIMIT, min_score: float = SIMILAR_MIN_SCORE
-                ) -> list[Remembered]:
+    def similar(self, source_name: str, limit: int = SIMILAR_LIMIT, min_score: float = SIMILAR_MIN_SCORE,
+                *, min_people: int, project: str | None = None) -> list[Remembered]:
         """The remembered terms whose descriptions are most like ``source_name`` (best first, one per
-        concept)."""
+        concept), of those :meth:`same` may use."""
         from .mapper import text_score
 
         key = name_key(source_name)
@@ -765,7 +789,7 @@ class MappingMemory:
         # SIMILAR_POOL rows that share the most are scored
         shared: Counter[int] = Counter()
         for p in _prefixes(key):
-            shared.update(self._by_prefix.get(p, ()))
+            shared.update(i for i in self._by_prefix.get(p, ()) if _offered(rows[i], min_people, project))
         near = sorted(shared, key=lambda i: (-shared[i], i))[:SIMILAR_POOL]
         scored: dict[int, Remembered] = {}
         for i in near:

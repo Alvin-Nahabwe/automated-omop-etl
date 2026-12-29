@@ -30,7 +30,7 @@ from omop_agent.vocab.loader import load_athena
 from omop_agent.workspace import Workspace
 import hdss_cases as hc
 from hdss_cases import D
-from conftest import DB_URL, FIXTURE_VOCAB, FIXTURES, _drop, _new_schemas
+from conftest import DB_URL, FIXTURE_VOCAB, FIXTURES, _drop, _new_schemas, row_links
 
 pytestmark = pytest.mark.postgres
 
@@ -128,7 +128,7 @@ def test_staging_and_the_spec(hdss):
     assert scalar(hdss.conn, f"SELECT COUNT(*) FROM {hdss.schemas.src}.individuals WHERE dob IS NULL") == 1
     # the spec is valid for the profiled source; without etl.timezone, the offsets of submitted_at ('+03:00',
     # and one 'Z', too rare to name) are an error
-    profile = profile_staging(hdss.conn, hdss.schemas, hdss.cfg)
+    profile = profile_staging(hdss.conn, hdss.schemas, hdss.cfg, links=row_links(hdss.conn, hdss.schemas))
     issues = validate_spec(hdss.spec, profile, hdss.conn, hdss.schemas, cfg=hdss.cfg, link_columns={})
     assert [i for i in issues if i.severity == "error"] == [], issues
     unset = hdss.cfg.model_copy(update={"etl": hdss.cfg.etl.model_copy(update={"timezone": None})})
@@ -136,6 +136,12 @@ def test_staging_and_the_spec(hdss):
               if i.severity == "error"]
     assert len(errors) == 1 and errors[0].startswith("v.submitted_at holds timestamps written with several time zone "
                                                      "offsets ('+03:00' and others") and "etl.timezone" in errors[0]
+    # also when no offset may be named, because nobody has said how the table leads to a person
+    unnamed = profile_staging(hdss.conn, hdss.schemas, hdss.cfg)
+    assert unnamed.table("clinic_visits").column("submitted_at").tz_offsets == []
+    [error] = [i.message for i in validate_spec(hdss.spec, unnamed, hdss.conn, hdss.schemas, cfg=unset, link_columns={})
+               if i.severity == "error"]
+    assert "several time zone offsets (too rare to name)" in error and "+03:00" not in error
     hdss.conn.rollback()
 
 

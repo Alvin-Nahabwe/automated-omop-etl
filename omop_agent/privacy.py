@@ -3,14 +3,18 @@
 Rules (enforced by construction, not by prompt):
   * the LLM only ever sees aggregate metadata - table/column names, types, counts, ranges,
     and value frequencies; never a patient row;
-  * values seen fewer than ``min_cell_count`` times are suppressed everywhere they could reach
-    the LLM (profile top values, vocabulary terms, repair-agent query results);
+  * values that fewer than ``min_cell_count`` different people have are suppressed everywhere they
+    could reach the LLM (profile top values, vocabulary terms, repair-agent query results). Who a row
+    belongs to is the owner's confirmed answer (people.py); a value whose people were not counted is
+    suppressed too (``common``);
+  * dates of birth are never listed, nor values that read like a person's name or a long number of
+    theirs (lookalike.py), however many people have them;
   * columns detected as direct identifiers (names, phone numbers, national and register numbers,
     addresses, GPS, free text) get no values, no min/max, no value shapes, only counts; detection
     is heuristic, so a person reviews what will be sent before the first live call (the "privacy"
     review gate);
   * value shapes ('99/99/9999') and time zone offsets follow the same small-cell rule as values;
-    offsets seen fewer times are only counted; counts of values that do not fit, partial dates,
+    rarer offsets are only counted; counts of values that do not fit, partial dates,
     missing-value markers and values with a rare offset between 1 and ``min_cell_count`` - 1 are
     shown as "<k";
   * ``send_values_to_llm: false`` removes all values, shapes and offsets and keeps only statistics.
@@ -19,11 +23,12 @@ Rules (enforced by construction, not by prompt):
 from __future__ import annotations
 
 import re
-from typing import Iterable
+from typing import Any, Iterable
 
 from .config import PrivacyConfig
 from typing import TYPE_CHECKING
 
+from .lookalike import mostly_names, place_column
 from .models import ColumnProfile, SourceProfile, TableProfile, ValueFreq
 
 if TYPE_CHECKING:
@@ -189,7 +194,15 @@ def detect_pii(table: str, column: str, sample_values: Iterable[str], cfg: Priva
             return "the values look like GPS coordinates"
         if sum(_looks_like_text(v) for v in values) / n > 0.5:
             return "the values look like free text (notes and narratives can contain names)"
+        if mostly_names(values, place_column(column)):
+            return "the values look like people's names"
     return None
+
+
+def listed_as_not_pii(table: str, column: str, cfg: PrivacyConfig) -> bool:
+    """Whether the owner released the column from the rules that judge values by what they look like."""
+    key = f"{table}.{column}".lower()
+    return key in _entries(cfg.not_pii_columns) and key not in _entries(cfg.pii_columns)
 
 
 def _looks_like_text(v: str) -> bool:
@@ -235,9 +248,53 @@ def apply_overrides(
     return profile.model_copy(update={"tables": tables})
 
 
+def common(value: Any, min_cell_count: int) -> bool:
+    """Whether enough different people have a value (a ValueFreq, SourceTerm or MappingDecision) for it
+    to be shown to the model or a viewer, or put in a shareable report. One whose people were not
+    counted (an older file, a table nobody linked to people) is not common, nor is a code that reads
+    like a person's name or number."""
+    if getattr(value, "looks_like", None) is not None:
+        return False
+    return value.people is not None and value.people >= max(1, min_cell_count)
+
+
+def why_uncommon(value: Any, min_cell_count: int) -> str:
+    """Why ``common`` is false, for a reviewer."""
+    kind = getattr(value, "looks_like", None)
+    if kind is not None:
+        return ("it looks like a person's name" if kind == "name" else "it looks like a long identity or phone number") + (
+            " (privacy.not_pii_columns releases a column)")
+    if value.people is None:
+        return "nobody has said how its table leads to a person, or the people who have it could not be counted"
+    return f"fewer than {min_cell_count} people have it"
+
+
 def suppress_small_cells(values: list[ValueFreq], min_cell_count: int) -> tuple[list[ValueFreq], int]:
-    kept = [v for v in values if v.count >= min_cell_count]
+    kept = [v for v in values if common(v, min_cell_count)]
     return kept, len(values) - len(kept)
+
+
+# Why a column's values are not listed (ColumnProfile.withheld), as the profile text says it: {n} is
+# the number of different values, {k} the threshold.
+WITHHELD_WHY = {
+    "undecided": "nobody has said how this table leads to a person (work/people.yaml)",
+    "birth": "dates of birth",
+    "key": "a key of people or records",
+    "few": "{n} held by fewer than {k} people",
+    "few_rows": "{n} on fewer than {k} rows",
+    "name": "{n} withheld: looks like a person's name",
+    "number": "{n} withheld: looks like a long identity or phone number",
+}
+
+
+def withheld_text(c: ColumnProfile, k: int, listed: int | None = None) -> str:
+    """The reasons beside a column whose values are not all listed. ``listed``: how many are shown here."""
+    parts = [WITHHELD_WHY[why].format(n=n, k=k) for why, n in c.withheld.items() if why in WITHHELD_WHY and n]
+    if listed is not None and not {"undecided", "birth", "key"} & set(c.withheld):
+        rest = c.n_distinct - listed - sum(c.withheld.values())
+        if rest > 0:
+            parts.append(f"{rest} less frequent")
+    return "; ".join(parts)
 
 
 def redact_column(col: ColumnProfile) -> ColumnProfile:
@@ -251,15 +308,19 @@ def redact_column(col: ColumnProfile) -> ColumnProfile:
 
 def llm_view(profile: SourceProfile, cfg: PrivacyConfig) -> SourceProfile:
     """The version of the profile that is allowed into a prompt."""
+    from .people import RULE
+
     k = max(profile.min_cell_count, cfg.min_cell_count)  # the stricter of the profile's and the current threshold
     tables: list[TableProfile] = []
     for t in profile.tables:
+        few = "few_rows" if t.counted_in == "rows" else "few"
         cols = []
         for c in t.columns:
             if c.is_pii:  # identifiers: no values, no shapes, no notes
                 cols.append(redact_column(c).model_copy(update={"format_notes": []}))
                 continue
-            if not cfg.send_values_to_llm:
+            # an earlier version chose the values by counting rows; nobody said who an undecided table's rows are
+            if not cfg.send_values_to_llm or profile.rule != RULE or t.counted_in is None:
                 cols.append(redact_column(c))
                 continue
             kept, n_dropped = suppress_small_cells(c.top_values, k)
@@ -267,13 +328,18 @@ def llm_view(profile: SourceProfile, cfg: PrivacyConfig) -> SourceProfile:
             update: dict = {
                 "top_values": kept[: cfg.max_values_per_column],
                 "n_suppressed_values": c.n_suppressed_values + n_dropped,
+                "withheld": {**c.withheld, few: c.withheld.get(few, 0) + n_dropped} if n_dropped else c.withheld,
                 "value_shapes": suppress_small_cells(c.value_shapes, k)[0],
                 "nonconforming_shapes": suppress_small_cells(c.nonconforming_shapes, k)[0],
                 "tz_offsets": offsets,
                 # offsets the stricter threshold hides are counted with the rare ones
                 "n_rare_offsets": c.n_rare_offsets + sum(v.count for v in c.tz_offsets) - sum(v.count for v in offsets),
             }
-            if _range_reveals_rare_value(c, {v.value for v in kept}):
+            listed = {v.value for v in kept}
+            if k > profile.min_cell_count and not {c.min_value, c.max_value} <= listed:
+                # the profile checked the range and the mean against its own threshold, not a stricter one
+                update.update(min_value=None, max_value=None, mean=None)
+            elif _range_reveals_rare_value(c, listed):
                 update.update(min_value=None, max_value=None)
             else:
                 update.update(min_value=_coarsen(c, c.min_value), max_value=_coarsen(c, c.max_value))
@@ -342,7 +408,7 @@ def _value_bits(c: ColumnProfile, k: int) -> list[str]:
     if c.tz_offsets:
         bits.append("time zone offsets " + "; ".join(f"{v.value!r}×{v.count}" for v in c.tz_offsets))
     if c.n_rare_offsets:
-        bits.append(f"{small_count(c.n_rare_offsets, k)} values with a time zone offset seen fewer than {k} times")
+        bits.append(f"{small_count(c.n_rare_offsets, k)} values with a time zone offset fewer than {k} people have")
     return bits
 
 
@@ -383,8 +449,8 @@ def profile_prompt_text(
             if c.top_values:
                 vals = "; ".join(f"{v.value!r}×{v.count}" for v in c.top_values)
                 line += f"\n      top values: {vals}"
-                if c.n_suppressed_values:
-                    line += f" (+{c.n_suppressed_values} values not listed: rare or beyond the top {cfg.max_values_per_column})"
+            if not c.is_pii and (why := withheld_text(c, k, len(c.top_values) if cfg.send_values_to_llm else None)):
+                line += f"\n      not listed: {why}" if c.top_values else f"\n      no values listed: {why}"
             if c.value_shapes:
                 line += "\n      value shapes (9 digit, a/A letter): " + "; ".join(
                     f"{v.value!r}×{v.count}" for v in c.value_shapes)

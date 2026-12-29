@@ -5,12 +5,20 @@ fixed are in [known-issues.md](known-issues.md).
 
 ## Privacy
 
-* **Residual risk in the repair agent.** `count_records` returns exact counts for groups of
-  `min_cell_count` or more. By comparing the totals of several filters it chooses (for example "all
-  records" against "all but one value"), a model could infer a small count, and learn whether some
-  rare value matches a filter, without ever seeing the value itself. Closing this fully needs noisy or
-  rounded counts. If that residual is not acceptable, set `quality.max_repair_iterations: 0` (no repair
-  agent) or `privacy.send_values_to_llm: false`.
+* **What counts can still tell.** `count_records` refuses pairs of answers that differ by few people and
+  rounds the rest, but three or more answers can still be combined, counts of different tables are not
+  compared, and a missing group says that few people are in it or beside it. Exact row counts of whole tables,
+  in the reports and prompts, can differ by a few rows. Closing this needs added noise. If the first is not
+  acceptable, set `quality.max_repair_iterations: 0` (no repair agent) or `privacy.send_values_to_llm: false`.
+* **People are counted by the number you confirm.** Somebody registered twice counts as two people, and so
+  does somebody whose number is written with a prefix in one row and without it in another. Rows that
+  share a placeholder such as `TEMP-1` count as one person.
+  A person can be linked by one column only: where a patient number is unique only within a site, add a
+  column that joins the two before you export.
+* **Names and long numbers are recognised by rule.** The list of given names knows some regions better than
+  others, and a single name that is not in it is not recognised. Read the privacy review with your own
+  region's names in mind.
+* **Children's birth dates** are recognised only by the column's name ([privacy.md](privacy.md#what-the-model-sees)).
 * **Identifier detection is rule-based** (column names and value patterns). The privacy review exists
   because a person still has to look.
 * **Site-specific concepts** loaded into the vocabulary schema (ids of 2,000,000,000 and above) are
@@ -38,14 +46,19 @@ fixed are in [known-issues.md](known-issues.md).
 
 ## The CDM a build produces
 
+**Each extract must hold everything.** A build replaces the CDM with what is in the staging schema:
+people and records missing from a new extract leave the CDM without a warning, and a file missing from it
+is read from the previous extract (`KI-143` in [known-issues.md](known-issues.md)). Condition, drug,
+measurement and other event ids are numbered again, so an old id can name another person's record.
+
 Left out on purpose:
 
 * **`dose_era`**: OHDSI publishes no script for it. Spec SQL that loads an era table replaces the
   build's step; it cannot post-process the eras the build made.
 * **Some moves by domain.** Records are not moved out of `observation`, because DQD has no domain check
   there, nor by their source concept when their concept is 0. Concepts of other domains (values, units)
-  stay where they are, and `fkDomain` still reports them. `specimen` records are not moved. The value
-  of a "Maps to value" relationship is not used, so ICD-10 "history of" codes become observations
+  stay where they are, and `fkDomain` reports them, except in `observation`, where no check does.
+  `specimen` records are not moved. The value of a "Maps to value" relationship is not used, so ICD-10 "history of" codes become observations
   without a value.
 * **Links to moved records.** Moved records get new ids, and links to them are not repointed. The build
   loads `cost`, `fact_relationship` and `episode_event` after moving records, so spec SQL for them sees
@@ -130,4 +143,6 @@ Other tables:
   key checks were run against a llama.cpp server built from the same release, with a smaller model.
 * **Mapping quality on real data.** The demo uses recorded answers and a small synthetic vocabulary, so a
   change to a prompt cannot fail the test suite.
-* **ATLAS** on a CDM this tool built.
+* **ATLAS on real data.** ATLAS 2.15.0 with WebAPI 2.15.1 opened the demo's CDM on 2026-12-29, after two
+  steps the report leaves out (`KI-130` in [known-issues.md](known-issues.md)). No other version, and no
+  larger CDM, was tried.

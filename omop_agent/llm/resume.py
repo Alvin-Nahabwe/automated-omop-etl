@@ -33,6 +33,7 @@ from typing import Any
 import pydantic
 
 from ..fsutil import atomic_write_text
+from ..people import RULE
 from ..workspace import Workspace
 from .base import AgentResult, AgentTool, LLMClient, T, safe_key
 
@@ -126,7 +127,7 @@ class AnswerJournal:
     def store(self, digest: str, stage: str, key: str, answer: pydantic.BaseModel) -> None:
         if not self.enabled:
             return
-        entry = {"format": FORMAT, "request": digest, "stage": stage, "key": key, "output": answer.model_dump(mode="json")}
+        entry = {"rule": RULE, "format": FORMAT, "request": digest, "stage": stage, "key": key, "output": answer.model_dump(mode="json")}
         try:
             self._private_dirs()
             atomic_write_text(self.root / f"{digest}.json", json.dumps(entry, ensure_ascii=False) + "\n", mode=0o600)

@@ -11,6 +11,7 @@ CSVs, ``approvals.json``) and to the project's audit log with the reviewer's nam
 
 from __future__ import annotations
 
+import csv
 import difflib
 import hashlib
 import json
@@ -34,25 +35,31 @@ from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.sessions import SessionMiddleware
 
+from .. import codes_review, old_prompts, people_review, privacy_review
 from ..approvals import (
     GATE_PHRASES,
     GATES,
     ApprovalConflict,
+    UnreadableReview,
+    WarningsNotAccepted,
     approved_snapshot,
     gate_state,
     mapping_changes,
     record_approval,
     without_default_lines,
 )
+from ..fsutil import UnreadableFile
 from ..db import Schemas, connect
 from ..textclip import clip
 from ..design.render import build_rules, tables_filled
 from ..design.validate import SpecIssue
 from ..etl.compiler import key_sources
 from ..models import ConceptCandidate, DQReport, ETLSpec, MappingDecision, RepairAction
-from ..report.inspection import is_type_name, small_cell
+from ..literals import mask_spec
+from ..outside import mappings_outside, masks_for
+from ..people import PeopleLinks, PersonLink, link_errors, load_facts, save_links
+from ..report.inspection import RULE_MARK, is_type_name
 from ..runlock import RunInProgress, run_lock
-from ..vocab.mapper import model_failed_review
 from ..vocab.review import import_review, update_review_row
 from ..workspace import utcnow, without_lone_surrogates
 from .jobs import KIND_LABELS, KINDS, JobBusy, JobStore
@@ -76,12 +83,23 @@ from .security import (
 from .users import ROLES, USERNAME, AccountsUnavailable, User, UserStore
 
 HERE = Path(__file__).parent
-STAGE_ORDER = ["profile", "annotate", "vocab_load", "design", "vocab_map", "build", "quality", "report"]
+STAGE_ORDER = ["staging", "profile", "annotate", "vocab_load", "design", "vocab_map", "build", "quality", "report"]
+GATE_PAGES = {  # where a run that waits for a review sends the reader: page, link text
+    "people": ("people", "Check how each table leads to a person"),
+    "privacy": ("privacy", "Check what will be sent to the model"),
+    "design": ("spec", "Review the ETL design"),
+    "codes": ("codes", "Check the codes that will be sent for mapping"),
+    "vocab_map": ("mappings", "Review the code mappings"),
+}
 STAGE_LABELS = {
+    "staging": "Copy the source",
+    "people": "Confirm the links to people",
     "profile": "Profile the source",
+    "privacy": "Review what is sent to the model",
     "annotate": "Interpret the profile",
     "vocab_load": "Load the vocabulary",
     "design": "Design the ETL",
+    "codes": "Review the codes sent for mapping",
     "vocab_map": "Map source codes",
     "build": "Build the CDM",
     "quality": "Quality checks",
@@ -101,7 +119,7 @@ FLASH_MAX = 1500  # characters of a refusal shown after a redirect (flash messag
 PASSWORD_MAX = 1024
 # Audit fields too large or too raw to show in the browser.
 AUDIT_HIDDEN = {"system", "prompt", "response", "transcript", "tool_calls", "sql", "traceback"}
-# What viewers see of a run. Its free text (a stage's or a job's message, its log, a design check, an
+# What viewers see of a run (outside.py has the rule for source values, counts and design). Its free text (a stage's or a job's message, its log, a design check, an
 # activity's details, the full report) can quote a source value: a database error's message and
 # DETAIL, a value in a log line. Viewers are outside the circle that sees record values, so they get
 # fixed sentences, the shareable report, and of an activity only the fields below, which hold names,
@@ -115,7 +133,6 @@ VIEWER_JOB_MESSAGES = {
     "failed": "The run failed.", "failed_quality": "The run finished; quality checks failed.",
     "passed": "The run finished and passed.", "cancelled": "The run was stopped.",
 }
-GATE_NAMES = {"privacy": "what is sent to the model", "design": "ETL design", "vocab_map": "code mappings"}
 STAGE_VIEWER_FIELDS = ("status", "at")  # of a stage's state; its error becomes WITHHELD_NOTE
 ISSUE_VIEWER_FIELDS = ("severity", "target_table", "target_field")  # of a design check; its message too
 
@@ -129,7 +146,7 @@ def for_viewer(job: Any, status: str) -> Any:
     """``job`` with its message replaced by a fixed sentence for its status (none for a run that is
     queued, running or interrupted: the page says what those mean)."""
     if status == "waiting_review":
-        text = f"The run is waiting for a reviewer to approve the {GATE_NAMES.get(job.stage or '', 'next step')}."
+        text = f"The run is waiting for a reviewer to approve the {GATE_PHRASES.get(job.stage or '', 'next step')}."
     elif status in VIEWER_JOB_MESSAGES:
         text = VIEWER_JOB_MESSAGES[status] + (f" {WITHHELD_NOTE}" if job.message else "")
     else:
@@ -154,20 +171,16 @@ def gate_for_viewer(gate: Any, sees: bool = False) -> Any:
     return gate.model_copy(update={"approval": gate.approval.model_copy(update={"note": ""})})
 
 
-UNAPPLIED_NOTE = "Withheld: this edit was not applied. Reviewers and operators can see it."
-UNREADABLE_REPAIRS_NOTE = ("Withheld: another entry of the file of edits cannot be read. Reviewers and operators "
-                           "can see it.")
+EDIT_NOTE = "Withheld. Reviewers and operators can see it."
 REPAIR_VIEWER_FIELDS = ("iteration", "target_table", "target_field", "trigger")  # of a repairs.json entry
 
 
 def repairs_for_viewer(entries: list[Any]) -> list[dict[str, Any]]:
-    """The repair agent's edits as viewers see them, never more of an edit than the shareable report
-    shows (``_repairs_section``, ``report/inspection.py``): an edit that was not applied is shown without
-    its expression and its rationale. Stricter where the two differ: only a JSON ``false`` counts as
-    applied, and an entry that is not a valid ``RepairAction`` (a file edited by hand) is shown as
-    not applied, with nothing of it. The shareable report shows no edit of a file with such an
-    entry, so only whether each entry was applied is shown then: no round, place, trigger or text."""
-    withheld = {"reverted": True, "change": UNAPPLIED_NOTE, "rationale": ""}
+    """The repair agent's edits as viewers see them: where each was, what it was for and whether it was
+    applied, as in the shareable report (``_repairs_section``, ``report/inspection.py``). Stricter where
+    the two differ: only a JSON ``false`` counts as applied, and an entry that is not a valid
+    ``RepairAction`` (a file edited by hand) is shown as not applied, with nothing of it. The shareable
+    report shows no edit of a file with such an entry, so then only whether each was applied is shown."""
     actions: list[RepairAction | None] = []
     for e in entries:
         try:
@@ -175,45 +188,9 @@ def repairs_for_viewer(entries: list[Any]) -> list[dict[str, Any]]:
         except ValidationError:
             actions.append(None)
     readable = None not in actions
-    out: list[dict[str, Any]] = []
-    for e, action in zip(entries, actions):
-        if action is None:
-            out.append(dict(withheld))
-            continue
-        row = {k: getattr(action, k) for k in REPAIR_VIEWER_FIELDS} if readable else {}
-        if e.get("reverted") is False:
-            if readable:
-                row.update(reverted=False, change=action.change, rationale=action.rationale)
-            else:
-                row.update(reverted=False, change=UNREADABLE_REPAIRS_NOTE, rationale="")
-        else:
-            row.update(withheld)
-        out.append(row)
-    return out
-
-
-MODEL_FAILED_NOTE = ("No model review: the model could not be used for this term. The details are withheld; "
-                     "reviewers and operators can see them.")
-
-
-def decisions_for_viewer(decisions: list[Any], min_cell_count: int) -> list[Any]:
-    """Mappings as viewers see them, by the shareable report's rule (``report/inspection.py``,
-    ``_term``): a source code or term seen fewer than ``min_cell_count`` times is withheld, with the
-    model's reasoning about it and the candidates the search for its name found (often the term
-    itself); reviewers' notes, which are free text, are left out of every one, and so is the reason
-    the model did not review a term when calling it failed, which ends with the model server's words
-    (``model_failure``, ``vocab/mapper.py``; the shareable report never shows a model error's text):
-    the whole rationale that holds it is replaced, wherever it stands."""
-    out, n = [], 0
-    for d in decisions:
-        update: dict[str, Any] = {"review_note": ""}
-        if model_failed_review(d.rationale):
-            update["rationale"] = MODEL_FAILED_NOTE
-        if d.frequency < min_cell_count:
-            n += 1
-            update.update(source_code=f"(rare term {n}, withheld)", source_name="", rationale="", candidates=[])
-        out.append(d.model_copy(update=update))
-    return out
+    return [{**({k: getattr(action, k) for k in REPAIR_VIEWER_FIELDS} if readable else {}),
+             "reverted": action is None or e.get("reverted") is not False, "change": EDIT_NOTE, "rationale": ""}
+            for e, action in zip(entries, actions)]
 
 
 class LoginRequired(Exception):
@@ -241,6 +218,40 @@ def _status_cls(status: str | None) -> str:
     if s in {"awaiting_review", "waiting_review", "changed since approval", "awaiting review", "flagged", "unchecked", "queued"}:
         return "warn"
     return "muted"
+
+
+LINK_KINDS = {
+    "person": "A column identifies the person",
+    "through": "A column refers to another table",
+    "not_people": "The table does not describe people",
+    "undecided": "Not decided: withhold its values",
+}
+
+
+def people_links(tables: dict[str, Any]) -> dict[str, PersonLink]:
+    return PeopleLinks.model_validate({"tables": tables}).tables
+
+
+def links_from_form(form: dict[str, str], review: dict[str, Any]) -> PeopleLinks:
+    """The links as the People page's form gives them, one set of fields per staged table by its position.
+    Raises ValueError for a table whose fields do not go together."""
+    out: dict[str, PersonLink] = {}
+    for i, table in enumerate(review["links"]):
+        kind, column, target = (form.get(f"{name}_{i}", "") for name in ("link", "column", "target"))
+        fields: dict[str, Any] = {"link": kind}
+        if kind in ("person", "through"):
+            fields["column"] = column or None
+        if kind == "through":
+            at, _, parent_column = target.partition(":")
+            tables = list(review["links"])
+            parent = tables[int(at)] if at.isdecimal() and int(at) < len(tables) else None
+            fields |= {"table": parent, "parent_column": parent_column or None}
+        try:
+            out[table] = PersonLink.model_validate(fields)
+        except ValidationError:
+            raise ValueError(f"{table}: choose " + ("the column that identifies the person" if kind == "person" else
+                             "its column and the column it refers to" if kind == "through" else "one of the answers")) from None
+    return PeopleLinks(tables=out)
 
 
 def term_anchor(svid: str, code: str) -> str:
@@ -569,15 +580,19 @@ def create_app(
         if proj.cfg is None:
             return out
         ws = proj.ws
-        stages = ws.state().get("stages", {})
+        try:
+            stages = ws.state()["stages"]
+        except (OSError, UnreadableFile) as e:
+            stages, out["problem"] = {}, f"{ws.state_json.name} cannot be read ({type(e.__cause__ or e).__name__})."
         out["stages"] = stages
         from ..privacy_review import refresh, sends_to_llm
 
         out["sends_data"] = sends_to_llm(proj.cfg)
-        if out["sends_data"]:
+        for step, needed in ((people_review.refresh, True), (refresh, out["sends_data"])):
             try:
-                refresh(proj.cfg, ws)
-            except (OSError, ValueError):  # an unreadable profile: the privacy page says why
+                if needed:
+                    step(proj.cfg, ws)
+            except (OSError, ValueError):  # a file that cannot be read: the page of the review says why
                 pass
         out["gates"] = {g: gate_state(ws, g) for g in GATES}
         jobs = JobStore(ws)
@@ -611,6 +626,8 @@ def create_app(
         user = need(request)
         proj = project_or_404(pid)
         ctx = summary(proj, user)
+        if ctx.get("problem"):
+            raise HTTPException(409, ctx["problem"] + " Restore it from a backup of the project.")
         sees = sees_run_text(user)
         if proj.cfg is not None:
             jobs = JobStore(proj.ws)
@@ -623,13 +640,103 @@ def create_app(
             ctx["stage_rows"] = [(s, ctx["stages"].get(s)) for s in order]  # summary() withheld errors already
             ctx["conflicts"] = schema_conflicts_for(proj.dir, proj.cfg)
             holder = jobs.holder()
+            ctx["old_prompts"] = old_prompts.notice(n) if sees and (n := len(old_prompts.find(proj.ws))) else None
             ctx["other_run"] = holder if holder is not None and ctx["active_job"] is None else None
         return render(request, "project.html.j2", user=user, tab="overview", **ctx)
 
     def _mapping_counts(proj: Project) -> dict[str, int] | None:
         if not proj.ws.decisions_json.exists():
             return None
-        return _counts(import_review(proj.ws))
+        return _counts(_decisions(proj))
+
+    def _decisions(proj: Project, *args: Any, **kw: Any) -> list[MappingDecision]:
+        try:
+            return import_review(proj.ws, *args, **kw)
+        except (ValueError, csv.Error) as e:
+            raise HTTPException(409, f"{proj.ws.decisions_json.name} cannot be read ({type(e).__name__}), or a CSV file of "
+                                     "the mappings. Restore it from a backup, or map the codes again.") from e
+
+    # ---- how each table leads to a person ----------------------------------------------
+    @app.get("/p/{pid}/people")
+    def people_page(request: Request, pid: str):
+        user = need(request)
+        proj = configured(project_or_404(pid))
+        review, problem, sees = None, None, sees_run_text(user)
+        try:
+            review = people_review.refresh(proj.cfg, proj.ws)  # type: ignore[arg-type]
+        except OSError as e:
+            problem = f"The links could not be read ({type(e).__name__})."
+        except ValueError as e:
+            problem = str(e) if sees else f"A file of the links cannot be read. {WITHHELD_NOTE}"
+        return render(
+            request, "people.html.j2", user=user, project=proj, tab="people", problem=problem, review=review, sees=sees,
+            gate=gate_for_viewer(gate_state(proj.ws, "people"), sees), busy=JobStore(proj.ws).busy(),
+            links=people_links(review["links"]) if review else {}, kinds=LINK_KINDS,
+            positions={t: i for i, t in enumerate(review["links"])} if review else {},
+        )
+
+    @app.post("/p/{pid}/people/save")
+    async def save_people(request: Request, pid: str):
+        form = await form_of(request)
+        return await run_in_threadpool(_save_people, request, pid, form)
+
+    def _save_people(request: Request, pid: str, form: dict[str, str]):
+        user = need(request, "reviewer")
+        proj = configured(project_or_404(pid))
+        back = f"/p/{pid}/people"
+        try:
+            with run_lock(proj.ws, f"links to people edited by {user.name}", wait_s=2):
+                review = people_review.refresh(proj.cfg, proj.ws)  # type: ignore[arg-type]
+                if review is None:
+                    raise ValueError("the source has not been copied yet")
+                if form.get("expected_digest", "") != gate_state(proj.ws, "people").digest:
+                    raise ApprovalConflict("people")
+                links = links_from_form(form, review)
+                errors = link_errors(links, load_facts(proj.ws))
+                if errors:
+                    raise ValueError("; ".join(errors))
+                before = people_links(review["links"])
+                save_links(proj.ws, links)
+                people_review.refresh(proj.cfg, proj.ws)  # type: ignore[arg-type]
+        except RunInProgress:
+            flash(request, "error", "A pipeline run is in progress. The links can be changed when it has finished.")
+        except ApprovalConflict:
+            flash(request, "error", "Not saved: the links changed after you opened the page. Check them again.")
+        except (OSError, ValueError) as e:
+            flash(request, "error", f"Not saved: {clip(str(e), FLASH_MAX)}.")
+        else:
+            changed = sorted(t for t in links.tables if links.tables[t] != before.get(t))
+            proj.ws.audit("people_links_changed", by=user.name, tables=changed)
+            flash(request, "ok", "Saved. Read the warnings, then confirm the links." if changed else "Nothing changed.")
+        return redirect(back)
+
+    @app.post("/p/{pid}/people/approve")
+    async def approve_people(request: Request, pid: str):
+        form = await form_of(request)
+        return await run_in_threadpool(_approve_gate, request, pid, "people", form, f"/p/{pid}/people")
+
+    # ---- the codes sent for mapping ------------------------------------------------------
+    @app.get("/p/{pid}/codes")
+    def codes_page(request: Request, pid: str):
+        user = need(request)
+        proj = configured(project_or_404(pid))
+        path, review, problem = codes_review.review_path(proj.ws), None, None
+        try:
+            review = json.loads(path.read_text()) if path.exists() else None
+        except (OSError, ValueError):
+            pass
+        sees, gate = sees_run_text(user), gate_state(proj.ws, "codes")
+        if gate.unreadable:
+            review, problem = None, "The list of codes could not be read. Run the pipeline again."
+        return render(
+            request, "codes.html.j2", user=user, project=proj, tab="mappings", problem=problem, review=review, sees=sees,
+            gate=gate_for_viewer(gate, sees),
+        )
+
+    @app.post("/p/{pid}/codes/approve")
+    async def approve_codes(request: Request, pid: str):
+        form = await form_of(request)
+        return await run_in_threadpool(_approve_gate, request, pid, "codes", form, f"/p/{pid}/codes")
 
     # ---- privacy review ----------------------------------------------------------------
     @app.get("/p/{pid}/privacy")
@@ -644,12 +751,12 @@ def create_app(
         try:
             if sends and refresh(proj.cfg, ws) is not None:  # type: ignore[arg-type]
                 review = build_review(proj.cfg, ws)  # type: ignore[arg-type]
-        except (OSError, ValueError) as e:
-            problem = f"The profile or the annotations could not be read ({type(e).__name__}). Profile the source again."
+        except (OSError, ValueError):
+            problem = "The profile or the annotations could not be read. Profile the source again."
         return render(
             request, "privacy.html.j2", user=user, project=proj, tab="privacy", sends=sends, review=review,
             problem=problem, gate=gate_for_viewer(gate_state(ws, "privacy"), sees_run_text(user)),
-            undeclared=declare_hint(proj.cfg) is not None,  # type: ignore[arg-type]
+            sees=sees_run_text(user), undeclared=declare_hint(proj.cfg) is not None,  # type: ignore[arg-type]
             not_needed=None if sends else not_needed_reason(proj.cfg),  # type: ignore[arg-type]
         )
 
@@ -663,26 +770,36 @@ def create_app(
     def spec_page(request: Request, pid: str):
         user = need(request)
         proj = configured(project_or_404(pid))
-        ws = proj.ws
-        ctx: dict[str, Any] = {"project": proj, "gate": gate_state(ws, "design"), "spec": None, "spec_error": None,
+        ws, sees = proj.ws, sees_run_text(user)
+        ctx: dict[str, Any] = {"project": proj, "gate": gate_state(ws, "design"), "spec": None, "sees": sees, "spec_error": None,
                                "key_sources": {"person": [], "visit": []}, "rules": [],
                                "tables": {"mapped": [], "derived": [], "moved": []}, "file_problems": []}
-        if ws.spec_yaml.exists():
-            text = ws.spec_yaml.read_text()
-            ctx["spec_text"] = text
+        try:
+            text = ws.spec_yaml.read_text() if ws.spec_yaml.exists() else None
+        except (OSError, UnicodeDecodeError):  # the gate says so
+            text = None
+        if text is not None:
+            ctx["spec_text"] = text if sees else None
             try:
-                ctx["spec"] = ETLSpec.model_validate(yaml.safe_load(text))
+                spec = ETLSpec.model_validate(yaml.safe_load(text))
             except (ValidationError, yaml.YAMLError) as e:
-                ctx["spec_error"] = clip(str(e), 3000)
-            else:  # the other mappings whose keys go into the person and visit id maps
+                ctx["spec_error"] = clip(str(e), 3000) if sees else WITHHELD_NOTE
+            else:
+                ctx["spec"] = spec if sees else mask_spec(spec, masks_for(ws, proj.cfg.privacy))  # type: ignore[union-attr]
+            if ctx["spec"] is not None:  # the other mappings whose keys go into the person and visit id maps
                 ctx["key_sources"] = {
                     what: [{"table": tm.source.table, "expression": expr} for tm, expr, _ in key_sources(ctx["spec"], t)]
                     for what, t in (("person", "person"), ("visit", "visit_occurrence"))
                 }
                 ctx["rules"] = build_rules(ctx["spec"])  # one row per key, periods, routing, eras
                 ctx["tables"] = tables_filled(ctx["spec"])
-            approved = approved_snapshot(ws, "design")
-            if approved is not None and not ctx["gate"].current:
+            try:
+                approved = approved_snapshot(ws, "design")
+            except UnreadableReview as e:
+                approved = None
+                ctx["file_problems"].append(str(e))
+            ctx["changed"] = approved is not None and not ctx["gate"].current
+            if ctx["changed"] and sees:
                 # lines that only write a field this version added at its default are not a change
                 ctx["diff"] = list(
                     difflib.unified_diff(
@@ -695,7 +812,7 @@ def create_app(
         ctx["issues"] = _entries(_json_list(issues_path, problems), SpecIssue, issues_path.name, problems)
         repairs = _json_list(ws.repairs_json, problems)
         ctx["repairs"] = _entries(repairs, RepairAction, ws.repairs_json.name, problems)
-        if not sees_run_text(user):
+        if not sees:
             ctx["issues"] = [  # a check's message can carry a database error (design/validate.py)
                 {**{k: i.get(k) for k in ISSUE_VIEWER_FIELDS}, "message": WITHHELD_NOTE}
                 for i in ctx["issues"] if _is_valid(SpecIssue, i)  # nothing of a check edited by hand
@@ -735,12 +852,21 @@ def create_app(
                         text if len(text) <= FLASH_MAX else text[:FLASH_MAX] + " … (more on the design page after a run)"))
                     return redirect(back)
             else:
-                record_approval(proj.ws, stage, user.name, note, expected_digest=expected)
+                if stage == "people":  # as the settings are now, not as they were when a page was opened
+                    people_review.refresh(proj.cfg, proj.ws)  # type: ignore[arg-type]
+                elif stage == "privacy":
+                    privacy_review.refresh(proj.cfg, proj.ws)  # type: ignore[arg-type]
+                record_approval(proj.ws, stage, user.name, note, expected_digest=expected,
+                                accept_warnings=form.get("accept_warnings") == "yes")
         except ApprovalConflict:
             flash(request, "error", f"The {GATE_PHRASES[stage]} changed after you opened the page. Review it again.")
             return redirect(back)
-        except FileNotFoundError as e:
-            flash(request, "error", str(e))
+        except WarningsNotAccepted:
+            flash(request, "error", "Not confirmed: tick the box that says you have read the warnings and they do not "
+                                    "apply, or change the links.")
+            return redirect(back)
+        except (FileNotFoundError, ValueError) as e:
+            flash(request, "error", clip(str(e), FLASH_MAX))
             return redirect(back)
         msg = f"{GATES[stage]} approved."
         if user.can("operator"):
@@ -759,17 +885,20 @@ def create_app(
         proj = configured(project_or_404(pid))
         ws = proj.ws
         if not ws.decisions_json.exists():
-            return render(request, "mappings.html.j2", user=user, project=proj, decisions=None, tab="mappings")
+            return render(request, "mappings.html.j2", user=user, project=proj, decisions=None, tab="mappings",
+                          gate=gate_for_viewer(gate_state(ws, "vocab_map"), sees_run_text(user)),
+                          codes_gate=gate_state(ws, "codes"))
         filter = filter if filter in MAPPING_FILTERS else "review"
         schemas = Schemas.from_config(proj.cfg.target)  # type: ignore[union-attr]
         search_results = None
         search_error = None
         domains = spec_domains(proj)
         with vocab_conn(proj) as conn:
-            decisions = import_review(ws, conn, schemas, domains=domains)
+            decisions = _decisions(proj, conn, schemas, domains=domains)
             sees = sees_run_text(user)
+            withheld: set[str] = set()
             if not sees:  # before anything is looked up by code: a viewer's ?term= finds only what it shows
-                decisions = decisions_for_viewer(decisions, proj.cfg.privacy.min_cell_count)  # type: ignore[union-attr]
+                decisions, withheld = mappings_outside(decisions, proj.cfg.privacy.min_cell_count)  # type: ignore[union-attr]
             vocabs = sorted({d.source_vocabulary_id for d in decisions})
             in_vocab = [d for d in decisions if not vocab or d.source_vocabulary_id == vocab]
             counts = _counts(in_vocab)
@@ -794,15 +923,21 @@ def create_app(
                     except Exception as e:  # e.g. the vocabulary is not loaded yet
                         search_error = f"Search failed: {type(e).__name__}"
         gate = gate_for_viewer(gate_state(ws, "vocab_map"), sees)
+        changes, file_problems = [], []
+        if gate.approval and not gate.current:
+            try:
+                changes = mapping_changes(ws)
+            except UnreadableReview as e:
+                file_problems.append(str(e))
         return render(
             request, "mappings.html.j2", user=user, project=proj, decisions=shown, total=len(rows), counts=counts,
             vocabs=vocabs, vocab=vocab, filter=filter, filters=MAPPING_FILTERS, page=page, pages=pages,
             open_term=open_term, q=q, search_results=search_results, search_error=search_error, gate=gate,
-            changes=(mapping_changes(ws) if sees else [{**c, "source_code": "(withheld)"} for c in mapping_changes(ws)])
-            if gate.approval and not gate.current else [], busy=JobStore(ws).busy(),
+            changes=changes, file_problems=file_problems, sees=sees, withheld=withheld,
+            codes_gate=gate_state(ws, "codes"), min_people=proj.cfg.privacy.min_cell_count,  # type: ignore[union-attr]
+            busy=JobStore(ws).busy(),
             choices=lambda d: _choices(d, search_results if d is open_term else None),
-            records=(lambda d: f"{d.frequency:,}") if sees  # viewers: a small count as "<k", as in the reports
-            else (lambda d: small_cell(d.frequency, proj.cfg.privacy.min_cell_count)["display"]),  # type: ignore[union-attr]
+            records=lambda d: "withheld" if d.source_code in withheld else f"{d.frequency:,}",
             db_ok=conn is not None, anchor=term_anchor, tab="mappings", include_unchecked=proj.cfg.mapping.use_unchecked_in_etl,  # type: ignore[union-attr]
         )
 
@@ -839,7 +974,7 @@ def create_app(
         schemas = Schemas.from_config(proj.cfg.target)  # type: ignore[union-attr]
         domains = spec_domains(proj)
         with vocab_conn(proj) as conn:
-            decisions = import_review(ws, conn, schemas, domains=domains)
+            decisions = _decisions(proj, conn, schemas, domains=domains)
             d = next((x for x in decisions if x.source_vocabulary_id == svid and x.source_code == code), None)
             if d is None:
                 raise HTTPException(404, "That source code is not in the mappings.")
@@ -936,7 +1071,7 @@ def create_app(
         return render(
             request, "run.html.j2", user=user, project=proj, job=job if sees else for_viewer(job, status),
             status=status, log=jobs.log_tail(job_id) if sees else None, log_withheld=not sees,
-            live=status in ("queued", "running"), tab="overview",
+            live=status in ("queued", "running"), tab="overview", review_page=GATE_PAGES.get(job.stage or ""),
         )
 
     @app.post("/p/{pid}/runs/{job_id}/stop")
@@ -968,6 +1103,10 @@ def create_app(
                                      "report, which is shown to reviewers and operators only. The next run writes both.")
         if not path.exists():
             raise HTTPException(404, "There is no inspection report yet: it is written at the end of a run.")
+        if path == copy and RULE_MARK not in copy.read_text(errors="replace"):
+            raise HTTPException(404, "The shareable copy of the inspection report was written by an earlier version, which "
+                                     "withheld fewer values. The next run writes a new one, and so does "
+                                     "\"omop-agent report\".")
         return FileResponse(path, media_type="text/html", headers={"Content-Security-Policy": REPORT_CSP})
 
     @app.get("/p/{pid}/audit")

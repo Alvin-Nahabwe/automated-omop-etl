@@ -17,7 +17,9 @@
   {% for s in projects %}
     <tr>
       <td><a href="/p/{{ s.project.id }}"><strong>{{ s.project.name }}</strong></a><br><span class="muted small">{{ s.project.id }}</span></td>
-      {% if s.project.cfg %}
+      {% if s.problem %}
+      <td colspan="4"><span class="badge b-fail">a file cannot be read</span> <span class="small">{{ s.problem }}</span></td>
+      {% elif s.project.cfg %}
       <td>{{ badge(s.gates.design.label) }}</td>
       <td>{{ badge(s.gates.vocab_map.label) }}</td>
       <td>{% if s.active_job %}{{ badge('running') }}{% elif s.last_job %}<span class="small">{{ s.last_job.created_at|dt }}</span>{% else %}<span class="muted">never</span>{% endif %}</td>

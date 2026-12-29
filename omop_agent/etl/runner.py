@@ -147,10 +147,8 @@ def upgrade_notice(ws: Workspace) -> list[str]:
         return []
     if not built_by_older_version(prev):
         return []
-    if ws.audit_log.exists():
-        for line in ws.audit_log.read_text(encoding="utf-8").splitlines():
-            if UPGRADE_NOTICE in line and '"upgrade_notice"' in line:
-                return []
+    if any(e["event"] == "upgrade_notice" and e.get("notice") == UPGRADE_NOTICE for e in ws.read_audit()):
+        return []
     return list(UPGRADE_BEHAVIOURS)
 
 

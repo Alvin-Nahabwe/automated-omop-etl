@@ -9,6 +9,7 @@ field descriptions precise: they are part of the prompt.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any, Literal
 
@@ -22,7 +23,10 @@ from pydantic.json_schema import SkipJsonSchema
 
 class ValueFreq(BaseModel):
     value: str
-    count: int
+    count: int  # records
+    people: int | None = Field(
+        None, description="Different people who have it (records, in a table the owner said describes no "
+        "people). None: not counted, so it is shown to nobody (privacy.common).")
 
 
 class ColumnProfile(BaseModel):
@@ -43,9 +47,12 @@ class ColumnProfile(BaseModel):
     date_format: str | None = Field(None, description="strftime pattern detected for date-like strings.")
     top_values: list[ValueFreq] = Field(
         default_factory=list,
-        description="Most frequent values; values seen fewer than min_cell_count times are removed.",
+        description="Most frequent values; values fewer than min_cell_count people have are removed.",
     )
-    n_suppressed_values: int = Field(0, description="Distinct values hidden by small-cell suppression.")
+    n_suppressed_values: int = Field(0, description="Distinct values that are not listed.")
+    withheld: dict[str, int] = Field(
+        default_factory=dict, description="Why values are not listed (privacy.WITHHELD_WHY), with how many "
+        "different values each rule withheld.")
     is_pii: bool = False
     pii_reason: str | None = None
     # Added with the tolerant date reading; the defaults keep older profile.json files loading.
@@ -61,7 +68,7 @@ class ColumnProfile(BaseModel):
     nonconforming_shapes: list[ValueFreq] = Field(
         default_factory=list,
         description="Shapes of the non-conforming values (digits as 9, letters as a / A, other characters "
-        "kept), each seen at least min_cell_count times.",
+        "kept), each held by at least min_cell_count people.",
     )
     n_partial_dates: int = Field(
         0, description="Dates with an unknown day or month (00, 97-99), without their day ('06/1975'), or "
@@ -69,17 +76,18 @@ class ColumnProfile(BaseModel):
     )
     value_shapes: list[ValueFreq] = Field(
         default_factory=list,
-        description="The most common shapes of the values (e.g. '99/99/9999 99:99'), each seen at least "
-        "min_cell_count times. Never for direct identifiers.",
+        description="The most common shapes of the values (e.g. '99/99/9999 99:99'), each of at least "
+        "min_cell_count people. Never for direct identifiers.",
     )
     tz_offsets: list[ValueFreq] = Field(
         default_factory=list,
-        description="Time zone offsets written after the times ('Z', '+03:00'), each seen at least "
-        "min_cell_count times.",
+        description="Time zone offsets written after the times ('Z', '+03:00'), each of at least "
+        "min_cell_count people.",
     )
     n_rare_offsets: int = Field(
-        0, description="Values whose offset is seen fewer than min_cell_count times (not in tz_offsets)."
+        0, description="Values whose offset fewer than min_cell_count people have (not in tz_offsets)."
     )
+    n_offsets: int = Field(0, description="Different offsets, the rare ones included (0 in an older file).")
     format_notes: list[str] = Field(
         default_factory=list, description="How to read the values, where the type and format alone do not say."
     )
@@ -89,6 +97,8 @@ class TableProfile(BaseModel):
     name: str
     n_rows: int
     columns: list[ColumnProfile]
+    counted_in: Literal["people", "rows"] | None = Field(
+        None, description="What its values were counted in (people.basis); None: nobody has said, no value is used.")
 
     def column(self, name: str) -> ColumnProfile | None:
         return next((c for c in self.columns if c.name == name), None)
@@ -99,6 +109,10 @@ class SourceProfile(BaseModel):
     generated_at: datetime
     min_cell_count: int
     tables: list[TableProfile]
+    rule: str | None = Field(
+        None, description="The counting rule the values were chosen by (people.RULE). None: an earlier version, "
+        "which counted rows; none of its values are used.")
+    links: str | None = Field(None, description="The people links it was made by (people.links_digest).")
 
     def table(self, name: str) -> TableProfile | None:
         return next((t for t in self.tables if t.name == name), None)
@@ -149,6 +163,14 @@ class SourceAnnotations(BaseModel):
     tables: list[TableAnnotation]
     columns: list[ColumnAnnotation]
     notes: list[str] = Field(default_factory=list, description="Data issues or questions for the data owner.")
+
+
+class SavedAnnotations(SourceAnnotations):
+    """``annotations.json``: the annotations, and which profile the model saw when it wrote them. Its
+    notes can repeat what it saw, and they go into later prompts."""
+
+    rule: str | None = None  # SourceProfile.rule and .links; an earlier version wrote neither
+    links: str | None = None
 
 
 # --------------------------------------------------------------------------------------
@@ -232,6 +254,12 @@ class JoinSpec(BaseModel):
     alias: str
     join_type: Literal["inner", "left"] = "left"
     on: str = Field(..., description="SQL join condition using the aliases.")
+
+
+def staged_table(ref: str) -> str | None:
+    """The staged source table a mapping's table reference names (bare, or qualified by ``{src}.``), or None."""
+    m = re.fullmatch(r'(?:\{src\}\s*\.\s*)?"?([^".{}]+)"?', ref.strip())
+    return m.group(1) if m else None
 
 
 class TableMapping(BaseModel):
@@ -360,7 +388,11 @@ class SourceTerm(BaseModel):
     source_vocabulary_id: str
     source_code: str
     source_name: str
-    frequency: int
+    frequency: int  # records
+    people: int | None = Field(None, description="As ValueFreq.people.")
+    looks_like: Literal["name", "number"] | None = Field(
+        None, description="It reads like a person's name or a long number of theirs, and nobody released its "
+        "column: withheld however many people have it.")
     target_domain: str | None = None
     accepted_domains: list[str] = Field(
         default_factory=list,
@@ -374,8 +406,8 @@ class SourceTerm(BaseModel):
     )
     units: list[ValueFreq] = Field(
         default_factory=list,
-        description="Units recorded with this code (measurements/observations), each seen at least "
-        "min_cell_count times; they tell the mapper e.g. mass vs molar concentration.",
+        description="Units recorded with this code (measurements/observations), each of at least "
+        "min_cell_count people; they tell the mapper e.g. mass vs molar concentration.",
     )
 
 
@@ -384,6 +416,8 @@ class MappingDecision(BaseModel):
     source_code: str
     source_name: str
     frequency: int
+    people: int | None = None  # and looks_like: as on SourceTerm; None in a file of an earlier version
+    looks_like: Literal["name", "number"] | None = None
     target_domain: str | None = None
     accepted_domains: list[str] = Field(default_factory=list)
     target_concept_id: int = 0

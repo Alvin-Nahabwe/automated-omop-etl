@@ -1,5 +1,5 @@
 {% extends "base.html.j2" %}
-{% from "_macros.html.j2" import badge, gate_line, approve_form %}
+{% from "_macros.html.j2" import badge, gate_line, approve_form, reasons %}
 {% block title %}Privacy review · {{ project.name }}{% endblock %}
 {% block content %}
 <h1>Privacy review</h1>
@@ -21,13 +21,13 @@
   <h2>Review</h2>
   <p>{{ gate_line(gate) }}</p>
   {% if gate.approval and gate.approval.note %}<p class="small">“{{ gate.approval.note }}”</p>{% endif %}
-  {% if gate.approval and not gate.current %}<div class="callout">The profile or the privacy settings changed since this was approved, so it needs a new review.</div>{% endif %}
+  {{ reasons(gate) }}
   {{ approve_form('/p/' ~ project.id ~ '/privacy/approve', gate, csrf, 'privacy review', user) }}
 </section>
 
 <section class="card">
   <h2>What is sent, and when</h2>
-  <p class="small">To <strong>{{ review.provider }}</strong> (model <code>{{ review.model }}</code>){% if review.destination %} at <code>{{ review.destination }}</code>{% endif %}. Values seen fewer than {{ review.settings.min_cell_count }} times are never sent{% if not review.settings.send_values_to_llm %}, and no values are sent at all (<code>send_values_to_llm: false</code>){% endif %}.</p>
+  <p class="small">To <strong>{{ review.provider }}</strong> (model <code>{{ review.model }}</code>){% if review.destination %} at <code>{{ review.destination }}</code>{% endif %}. Values that fewer than {{ review.settings.min_cell_count }} different people have are never sent{% if not review.settings.send_values_to_llm %}, and no values are sent at all (<code>send_values_to_llm: false</code>){% endif %}.</p>
   <ul>{% for x in review.sent %}<li>{{ x }}</li>{% endfor %}</ul>
 </section>
 
@@ -39,15 +39,19 @@
     <thead><tr><th>Table</th><th>Column</th><th>Why</th></tr></thead>
     <tbody>{% for w in review.withheld %}<tr><td>{{ w.table }}</td><td><code>{{ w.column }}</code></td><td class="small">{{ w.reason }}</td></tr>{% endfor %}</tbody>
   </table></div>
-  {% else %}<div class="callout">No column was flagged. Check the profile below carefully.</div>{% endif %}
+  {% else %}<div class="callout">No column was flagged. {% if sees %}Check the profile below carefully.{% endif %}</div>{% endif %}
   {% if review.also_withheld %}<p class="small">Also withheld from later prompts, because the model labelled them as identifiers or free text (no new review needed, this only removes data): {% for w in review.also_withheld %}<code>{{ w.table }}.{{ w.column }}</code>{{ ", " if not loop.last }}{% endfor %}.</p>{% endif %}
-  <p class="small">Check the columns that are <em>not</em> listed here too. To withhold another column, add <code>table.column</code> to <code>privacy.pii_columns</code> in <code>omop_agent.yaml</code> and reload this page. To release one flagged by mistake (for example a CD4 count), add it to <code>privacy.not_pii_columns</code>; its values were never collected, so they are sent only after the source is profiled again (<strong>Start over</strong>, or <code>omop-agent profile</code>).</p>
+  {% if sees %}<p class="small">Check the columns that are <em>not</em> listed here too. To withhold another column, add <code>table.column</code> to <code>privacy.pii_columns</code> in <code>omop_agent.yaml</code> and reload this page. To release one flagged by mistake (for example a CD4 count), add it to <code>privacy.not_pii_columns</code>; its values were never collected, so they are sent only after the source is profiled again (<strong>Start over</strong>, or <code>omop-agent profile</code>).</p>{% endif %}
 </section>
 
+{% if sees %}
 <section class="card">
   <h2>The profile exactly as the model will see it</h2>
   <p class="small">{{ review.tables|length }} tables. Look for names, phone numbers, addresses, local ID numbers or free text among the listed values.</p>
   <pre class="log" role="region" tabindex="0" aria-label="Source profile as the model will see it">{{ review.profile_text }}</pre>
 </section>
+{% else %}
+<div class="card"><p class="muted">The text itself is shown to reviewers and operators only.</p></div>
+{% endif %}
 {% endif %}
 {% endblock %}

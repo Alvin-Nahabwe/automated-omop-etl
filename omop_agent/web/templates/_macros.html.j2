@@ -5,14 +5,20 @@
 {% if gate.approval %}<span class="muted small">last approved by {{ gate.approval.by }}, {{ gate.approval.at|dt }}</span>{% endif %}
 {%- endmacro %}
 
-{% macro approve_form(action, gate, csrf, what, user) %}
+{% macro reasons(gate) %}
+{% if gate.reasons %}<div class="callout{{ ' bad' if gate.unreadable }}">{{ 'This cannot be reviewed now:' if gate.unreadable else 'This needs a new approval, because:' }}
+  <ul>{% for r in gate.reasons %}<li>{{ r }}</li>{% endfor %}</ul></div>{% endif %}
+{% endmacro %}
+
+{% macro approve_form(action, gate, csrf, what, user, verb='Approve', accept=none) %}
 {% if user.can('reviewer') and gate.ready and not gate.current %}
 <form method="post" action="{{ action }}" class="stack">
   <input type="hidden" name="csrf_token" value="{{ csrf }}">
   <input type="hidden" name="expected_digest" value="{{ gate.digest }}">
   <label for="approve-note">Comment (optional, kept with the approval)</label>
   <textarea id="approve-note" name="note" maxlength="1000"></textarea>
-  <button class="btn primary" type="submit">Approve the {{ what }}</button>
+  {% if accept %}<p><input type="checkbox" id="accept-warnings" name="accept_warnings" value="yes" required> <label class="inline" for="accept-warnings">{{ accept }} (required)</label></p>{% endif %}
+  <button class="btn primary" type="submit">{{ verb }} the {{ what }}</button>
 </form>
 {% elif gate.current %}
 <p class="muted small">Approved as it is now. Any change will need a new approval.</p>

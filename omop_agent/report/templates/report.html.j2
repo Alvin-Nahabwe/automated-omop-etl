@@ -9,6 +9,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
+{% if notice.shareable %}{{ rule_mark }}
+{% endif %}
 <title>OMOP ETL inspection: {{ project.name }}</title>
 <style>
 :root {
@@ -234,6 +236,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
   {% else %}{{ empty('Not run: no profile.json in the workspace.') }}{% endif %}
   <h3>Notes and questions from the profile interpretation</h3>
   {% if annotations is none %}{{ empty('Not run: no annotations.json in the workspace.') }}
+  {% elif annotations.left_out %}{{ empty(annotations.left_out ~ ' left out of this copy.') }}
   {% elif annotations.notes %}<ul class="plain">{% for n in annotations.notes %}<li>{{ n }}</li>{% endfor %}</ul>
   {% else %}{{ empty('None.') }}{% endif %}
 </section>
@@ -245,7 +248,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
   <div class="stats">
     <div class="stat"><div class="v">{{ design.n_mappings }}</div><div class="k">table mappings</div></div>
     <div class="stat"><div class="v">{{ design.n_fields }}</div><div class="k">field mappings</div></div>
-    <div class="stat"><div class="v">{{ design.open_questions|length }}</div><div class="k">open questions</div></div>
+    <div class="stat"><div class="v">{{ design.n_questions }}</div><div class="k">open questions</div></div>
   </div>
   <p>CDM {{ design.cdm_version }} · person key <code>{{ design.person_key }}</code>{% if design.person_key_also %} (also from <code>{{ design.person_key_also }}</code>){% endif %} · visit key {% if design.visit_key %}<code>{{ design.visit_key }}</code>{% if design.visit_key_also %} (also from <code>{{ design.visit_key_also }}</code>){% endif %}{% else %}none{% endif %} · observation period: {{ design.observation_period }}</p>
   <h3>What the build does beyond the mappings</h3>
@@ -268,10 +271,13 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
   <h3>Custom SQL steps</h3>
   <ul class="plain">{% for c in design.custom_sql %}<li><code>{{ c.name }}</code> → {{ c.target }}: {{ c.rationale }}</li>{% endfor %}</ul>
   {% endif %}
+  {% if design.left_out %}<p class="muted">Left out of this copy: {{ design.left_out }}.</p>
+  {% else %}
   <h3>Assumptions</h3>
   {% if design.assumptions %}<ul class="plain">{% for a in design.assumptions %}<li>{{ a }}</li>{% endfor %}</ul>{% else %}{{ empty('None recorded.') }}{% endif %}
   <h3>Open questions</h3>
   {% if design.open_questions %}<ul class="plain">{% for q in design.open_questions %}<li>{{ q }}</li>{% endfor %}</ul>{% else %}{{ empty('None.') }}{% endif %}
+  {% endif %}
   {% else %}{{ empty('Not run: no etl_spec.yaml in the workspace.') }}{% endif %}
 </section>
 
@@ -327,8 +333,9 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
     {% endfor %}
     </tbody>
   </table></div>
-  {% if mapping.review_total > mapping.review|length %}<p class="muted">{{ mapping.review_total - mapping.review|length }} more in <code>mappings/*.csv</code>.</p>{% endif %}
-  {% else %}{{ empty('None: every term has been reviewed.') }}{% endif %}
+  {% if mapping.review_total - mapping.review_withheld > mapping.review|length %}<p class="muted">{{ mapping.review_total - mapping.review_withheld - mapping.review|length }} more in <code>mappings/*.csv</code>.</p>{% endif %}
+  {% elif not mapping.review_total %}{{ empty('None: every term has been reviewed.') }}{% endif %}
+  {% if mapping.review_withheld %}<p class="muted">{{ mapping.review_withheld }} withheld: fewer than {{ project.min_cell_count }} people have them, they read like a person's name or number, or their people were not counted.</p>{% endif %}
   {% else %}{{ empty('Not run: no mappings/decisions.json in the workspace.') }}{% endif %}
 </section>
 
@@ -486,7 +493,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
 <section id="s10" class="card">
   <h2><span class="sn">10</span>CDM characterization</h2>
   {% if cdm %}
-  <p class="muted">Counts below {{ cdm.min_cell_count }} are shown as &lt;{{ cdm.min_cell_count }} and drawn without a bar.{% if cdm.cdm_source %} CDM source: {{ cdm.cdm_source.cdm_source_name }} (CDM {{ cdm.cdm_source.cdm_version }}, vocabulary {{ cdm.cdm_source.vocabulary_version }}).{% endif %}</p>
+  <p class="muted">Counts below {{ cdm.min_cell_count }} are shown as &lt;{{ cdm.min_cell_count }} and drawn without a bar.{% if cdm.cdm_source %} CDM source: {{ cdm.cdm_source.cdm_source_name }} (CDM {{ cdm.cdm_source.cdm_version }}, vocabulary {{ cdm.cdm_source.vocabulary_version }}).{% endif %}{% if cdm.people_issue %} The groups below are withheld: {{ cdm.people_issue }}, so the people in each cannot be counted.{% endif %}</p>
   <h3>Record counts</h3>
   {% if cdm.record_counts %}
   <div class="tw" role="region" tabindex="0" aria-label="Record counts"><table>
@@ -501,6 +508,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
     <tbody>{% for r in cdm.gender %}<tr><td>{{ r.concept_name }}</td><td class="n">{{ r.concept_id }}</td><td class="n">{{ r.display }}</td>{{ bar(r) }}</tr>{% endfor %}</tbody>
   </table></div>
   {% endif %}
+  {% if cdm.gender_withheld %}<p class="muted">{{ cdm.gender_withheld }} group(s) withheld from persons by gender.</p>{% endif %}
   {% if cdm.birth_decades %}
   <h3>Year of birth by decade</h3>
   <div class="tw" role="region" tabindex="0" aria-label="Year of birth by decade"><table>
@@ -508,6 +516,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
     <tbody>{% for r in cdm.birth_decades %}<tr><td>{{ r.decade }}</td><td class="n">{{ r.display }}</td>{{ bar(r) }}</tr>{% endfor %}</tbody>
   </table></div>
   {% endif %}
+  {% if cdm.decades_withheld %}<p class="muted">{{ cdm.decades_withheld }} group(s) withheld from year of birth by decade.</p>{% endif %}
   {% if cdm.observation_period %}
   {% set op = cdm.observation_period %}
   <h3>Observation period length</h3>
@@ -515,7 +524,7 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
     <div class="stat"><div class="v">{{ op.periods }}</div><div class="k">periods</div></div>
     <div class="stat"><div class="v">{{ op.persons }}</div><div class="k">persons</div></div>
     {% if op.suppressed %}
-    <div class="stat"><div class="v">—</div><div class="k">distribution withheld (fewer than {{ cdm.min_cell_count }} periods)</div></div>
+    <div class="stat"><div class="v">—</div><div class="k">distribution withheld (too few)</div></div>
     {% else %}
     <div class="stat"><div class="v">{{ op.median_days|num }} d</div><div class="k">median</div></div>
     <div class="stat"><div class="v">{{ op.p10_days|num }} d</div><div class="k">10th percentile</div></div>
@@ -528,10 +537,13 @@ footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 3
   {% endif %}
   {% for t in cdm.top_concepts %}
   <h3>Top concepts: {{ t.table }} <span class="muted">({{ t.field }})</span></h3>
+  {% if t.withheld %}<p class="muted">{{ t.withheld }} concept(s) withheld.</p>{% endif %}
+  {% if t.rows %}
   <div class="tw" role="region" tabindex="0" aria-label="Top concepts: {{ t.table }} ({{ t.field }})"><table>
     <thead><tr><th class="n">Concept id</th><th>Name</th><th class="n">Records</th><th></th></tr></thead>
     <tbody>{% for r in t.rows %}<tr><td class="n">{{ r.concept_id }}</td><td class="wrap">{{ r.concept_name }}</td><td class="n">{{ r.display }}</td>{{ bar(r) }}</tr>{% endfor %}</tbody>
   </table></div>
+  {% endif %}
   {% endfor %}
   {% if cdm.errors %}
   <h3>Queries that failed</h3>

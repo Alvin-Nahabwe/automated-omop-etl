@@ -5,8 +5,9 @@ Terms come from every ``concept_map`` field of the ETL spec, grouped by the fiel
 (a PII column of the profile, ``privacy.pii_columns`` or a PII-like column name) is skipped, so
 names or phone numbers are never collected as terms. For each source vocabulary:
 
-1. terms seen fewer than ``privacy.min_cell_count`` times are *suppressed*: they get lexical
-   candidates for the reviewer, are never sent to the LLM, and stay unmapped;
+1. terms that fewer than ``privacy.min_cell_count`` people have (``privacy.common``), and terms that
+   read like a person's name or number, are *suppressed*: they get lexical candidates for the
+   reviewer, are never sent to the LLM, and stay unmapped;
 2. a term equal to the name or a synonym of exactly one standard concept in the target
    domain is an *exact* match. With an LLM it is still sent, as the top candidate, so that
    related terms are mapped consistently (a live run mapped NEG to the LOINC answer "Neg"
@@ -53,6 +54,7 @@ from ..db import Schemas, execute, fetch_all, short_error
 from ..textclip import clip
 from ..etl.routing import VocabularyDomains, vocabulary_domains
 from ..llm import LLMClient, LLMError, LLMUnavailable
+from ..lookalike import looks_like
 from ..pii_reads import IdentifierCheckError, identifier_reads
 from ..models import (
     ConceptCandidate,
@@ -66,10 +68,11 @@ from ..models import (
     TermChoice,
     ValueFreq,
 )
-from ..privacy import detect_pii, pii_columns, pii_references
+from ..people import PeopleLinks
+from ..privacy import common, detect_pii, listed_as_not_pii, pii_columns, pii_references, why_uncommon
 from ..sqlguard import strip_literals
 from ..workspace import Workspace
-from .evaluate import paren, query_rows, source_from_sql
+from .evaluate import counted_source, paren, query_rows
 from .loader import has_trigram
 from .memory import MappingMemory, Remembered
 
@@ -173,6 +176,15 @@ def _field_pii(tm: TableMapping, fm: FieldMapping, profile: SourceProfile | None
     return hits
 
 
+def _released(tm: TableMapping, expr: str, privacy: PrivacyConfig) -> bool:
+    """Whether every column the expression names is one the owner released from the rules that judge
+    values by what they look like (``privacy.not_pii_columns``)."""
+    tables = {tm.source.alias.lower(): tm.source.table, **{j.alias.lower(): j.table for j in tm.joins}}
+    refs = _QUALIFIED.findall(strip_literals(expr))
+    return bool(refs) and all(
+        a.lower() in tables and listed_as_not_pii(tables[a.lower()].split(".")[-1].strip('"'), c, privacy) for a, c in refs)
+
+
 def _pii_fields(
     spec: ETLSpec, profile: SourceProfile | None, privacy: PrivacyConfig | None
 ) -> dict[tuple[int, int], str]:
@@ -244,10 +256,11 @@ def _units_by_code(
     privacy: PrivacyConfig | None,
     cfg: ProjectConfig | None = None,
     profile: SourceProfile | None = None,
+    links: PeopleLinks | None = None,
 ) -> dict[str, list[ValueFreq]]:
     """Units recorded with each code of a measurement/observation concept field (the mapper needs
-    them to tell, e.g., Glucose [Mass/volume] from [Moles/volume]). Only (code, unit) pairs seen at
-    least ``min_cell_count`` times are returned, like any value that can reach the LLM, and none
+    them to tell, e.g., Glucose [Mass/volume] from [Moles/volume]). Only (code, unit) pairs that at
+    least ``min_cell_count`` people have are returned, like any value that can reach the LLM, and none
     when the unit field reads a direct identifier (or cannot be checked)."""
     if fm.target_field not in UNIT_CONTEXT_FIELDS:
         return {}
@@ -261,10 +274,12 @@ def _units_by_code(
             conn, schemas, tm, unit.expression or "", profile, privacy, cfg):
         return {}
     k = (privacy or PrivacyConfig()).min_cell_count
+    source, persons, people = counted_source(tm, [expr, unit.expression or ""], links, schemas.src, cfg.etl if cfg else None)
     sql = (
-        f"SELECT code, unit, COUNT(*) AS n FROM (\nSELECT {paren(expr)}::text AS code, {paren(unit.expression or '')}::text AS unit\n"
-        f"{source_from_sql(tm, cfg.etl if cfg else None)}\n) q\nWHERE code IS NOT NULL AND unit IS NOT NULL AND btrim(unit) <> ''\n"
-        f"GROUP BY code, unit HAVING COUNT(*) >= {int(k)} ORDER BY code, n DESC"
+        f"SELECT code, unit, COUNT(*) AS n, {people} AS people FROM (\nSELECT {paren(expr)}::text AS code, "
+        f"{paren(unit.expression or '')}::text AS unit{persons}\n{source}\n) q\n"
+        "WHERE code IS NOT NULL AND unit IS NOT NULL AND btrim(unit) <> ''\n"
+        f"GROUP BY code, unit HAVING {people} >= {int(k)} ORDER BY code, n DESC"
     )
     try:
         rows = query_rows(conn, schemas.render(sql), cfg)
@@ -273,8 +288,8 @@ def _units_by_code(
     out: dict[str, list[ValueFreq]] = {}
     for r in rows:
         units = out.setdefault(r["code"], [])
-        if len(units) < MAX_UNITS_PER_TERM:
-            units.append(ValueFreq(value=r["unit"], count=int(r["n"])))
+        if len(units) < MAX_UNITS_PER_TERM and looks_like(r["unit"]) is None:
+            units.append(ValueFreq(value=r["unit"], count=int(r["n"]), people=r["people"]))
     return out
 
 
@@ -313,13 +328,16 @@ def collect_terms(
     ws: Workspace | None = None,
     *,
     cfg: ProjectConfig | None = None,
+    links: PeopleLinks | None = None,
 ) -> list[SourceTerm]:
     """Distinct values (with frequencies) of every ``concept_map`` expression in the spec.
 
-    Values of fields that share a source vocabulary are merged. A term's frequency is the
-    largest count from any single read of the source, never a sum: two fields that read the
-    same column (e.g. ``drug_concept_id`` and ``drug_source_concept_id``) would otherwise
-    double-count the same records and lift a rare value over the small-cell threshold.
+    Values of fields that share a source vocabulary are merged. A term's frequency, and the number
+    of people who have it, is the largest count from any single read of the source, never a sum: two
+    fields that read the same column (e.g. ``drug_concept_id`` and ``drug_source_concept_id``) would
+    otherwise double-count the same records and lift a rare value over the small-cell threshold.
+    The people are counted by ``links``, how each table leads to a person (people.py); without them,
+    or where they do not say, a term has no count of people and is withheld like a rare one.
     Sorted by (source_vocabulary_id, -frequency, code).
 
     A field whose expression reads a direct identifier is skipped, so its values can never
@@ -348,9 +366,10 @@ def collect_terms(
             expr, vocab = (fm.expression or "").strip(), (fm.vocabulary or "").strip()
             if fm.kind != "concept_map" or not expr or not vocab or (i, j) in skip:
                 continue
+            source, persons, people = counted_source(tm, [expr], links, schemas.src, cfg.etl if cfg else None)
             sql = (
-                f"SELECT code, COUNT(*) AS n FROM (\nSELECT {paren(expr)}::text AS code\n"
-                f"{source_from_sql(tm, cfg.etl if cfg else None)}\n) q\n"
+                f"SELECT code, COUNT(*) AS n, {people} AS people FROM (\nSELECT {paren(expr)}::text AS code{persons}\n"
+                f"{source}\n) q\n"
                 "WHERE code IS NOT NULL AND btrim(code) <> '' GROUP BY code"
             )
             if (vocab, sql) in seen_reads:  # the same records, read again for another field
@@ -362,13 +381,16 @@ def collect_terms(
                 raise ValueError(
                     f"{tm.target_table}.{fm.target_field}: could not read source codes: {short_error(e)}"
                 ) from e
-            units = _units_by_code(conn, schemas, tm, fm, expr, privacy, cfg, profile)
+            units = _units_by_code(conn, schemas, tm, fm, expr, privacy, cfg, profile, links)
             vd = domains[vocab]
+            released = _released(tm, expr, privacy or PrivacyConfig())
             for r in rows:
                 key = (vocab, r["code"])
                 if key in merged:
                     t = merged[key]
                     t.frequency = max(t.frequency, int(r["n"]))
+                    t.people = max(t.people or 0, r["people"]) if r["people"] is not None else t.people
+                    t.looks_like = t.looks_like or (None if released else looks_like(r["code"]))
                     t.units = t.units or units.get(r["code"], [])
                 else:
                     merged[key] = SourceTerm(
@@ -376,6 +398,8 @@ def collect_terms(
                         source_code=r["code"],
                         source_name=r["code"],
                         frequency=int(r["n"]),
+                        people=r["people"],
+                        looks_like=None if released else looks_like(r["code"]),
                         target_domain=vd.target_domain,
                         accepted_domains=list(vd.accepted),
                         auto_approve=vd.auto_approve,
@@ -836,6 +860,8 @@ def _decision(t: SourceTerm, hits: list[_Hit], **kw) -> MappingDecision:
         source_code=t.source_code,
         source_name=t.source_name,
         frequency=t.frequency,
+        people=t.people,
+        looks_like=t.looks_like,
         target_domain=t.target_domain,
         accepted_domains=list(t.accepted_domains),
         candidates=[h.candidate for h in _shown(t, hits, DECISION_CANDIDATES)],
@@ -892,13 +918,6 @@ def model_failure(e: Exception) -> str:
     if prefix is None:
         raise TypeError(f"not a model failure: {type(e).__name__}")
     return f"{prefix}{clip(str(e), 200)}"
-
-
-def model_failed_review(rationale: object) -> bool:
-    """Whether ``rationale`` holds the reason the model did not review a term when calling it failed
-    (``model_failure``, which ends with the model server's words), wherever it stands and whatever
-    surrounds it: a later note can come first."""
-    return isinstance(rationale, str) and any(p in rationale for p in MODEL_FAILURES.values())
 
 
 def _lexical(t: SourceTerm, hits: list[_Hit], why: str) -> MappingDecision:
@@ -1117,7 +1136,8 @@ class _VocabMapper:
         """The concept reviewers chose for the same description in the same source vocabulary, when
         they all chose the same one and it is still valid for ``t``. It is approved only when
         ``mapping.memory_auto_approve`` is on; otherwise a reviewer confirms it."""
-        same = self.memory.same(t.source_name, t.source_vocabulary_id) if self.memory is not None else []
+        same = self.memory.same(t.source_name, t.source_vocabulary_id, min_people=self.cfg.privacy.min_cell_count,
+                                project=self.project) if self.memory is not None else []
         if not same or len({r.target_concept_id for r in same}) != 1:
             return None
         cand = self._remembered_concept(t, same[0])
@@ -1161,7 +1181,7 @@ class _VocabMapper:
         supported = {h.candidate.concept_id for h in self.hits[t.source_code]
                      if h.candidate.score >= LEXICAL_MIN_SCORE}  # before any recall
         hits = self.hits[t.source_code]
-        for r in self.memory.similar(t.source_name):
+        for r in self.memory.similar(t.source_name, min_people=self.cfg.privacy.min_cell_count, project=self.project):
             cand = self._remembered_concept(t, r)
             if cand is None:
                 continue
@@ -1196,13 +1216,13 @@ class _VocabMapper:
             self.hits[t.source_code] = hits
             if (d := self._reuse(t)) is not None:
                 out[t.source_code] = d
-            elif t.frequency < min_cell:
+            elif not common(t, min_cell):
                 out[t.source_code] = _decision(
                     t,
                     hits,
                     status="UNCHECKED",
                     method="suppressed",
-                    rationale="Below the small-cell threshold; not sent to the LLM. Review it manually.",
+                    rationale=f"Not sent to the model: {why_uncommon(t, min_cell)}. Review it manually.",
                 )
             else:
                 if (d := _exact_match(t, hits)) is not None:
@@ -1289,7 +1309,7 @@ def map_terms(
     descriptions (other projects' source values) out of the prompt.
 
     LLM calls are named ``vocab_map/<source_vocabulary_id>:batch<n>`` and ``...:retry<n>``.
-    Only terms seen at least ``privacy.min_cell_count`` times ever appear in a prompt. With
+    Only terms that at least ``privacy.min_cell_count`` people have ever appear in a prompt. With
     ``privacy.send_values_to_llm: false`` the LLM is never called: terms that are not exact
     matches get the lexical fallback (method ``lexical``), and the audit records why.
     """
