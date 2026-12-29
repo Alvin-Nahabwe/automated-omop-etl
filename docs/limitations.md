@@ -38,14 +38,19 @@ fixed are in [known-issues.md](known-issues.md).
 
 ## The CDM a build produces
 
+**Each extract must hold everything.** A build replaces the CDM with what is in the staging schema:
+people and records missing from a new extract leave the CDM without a warning, and a file missing from it
+is read from the previous extract (`KI-143` in [known-issues.md](known-issues.md)). Condition, drug,
+measurement and other event ids are numbered again, so an old id can name another person's record.
+
 Left out on purpose:
 
 * **`dose_era`**: OHDSI publishes no script for it. Spec SQL that loads an era table replaces the
   build's step; it cannot post-process the eras the build made.
 * **Some moves by domain.** Records are not moved out of `observation`, because DQD has no domain check
   there, nor by their source concept when their concept is 0. Concepts of other domains (values, units)
-  stay where they are, and `fkDomain` still reports them. `specimen` records are not moved. The value
-  of a "Maps to value" relationship is not used, so ICD-10 "history of" codes become observations
+  stay where they are, and `fkDomain` reports them, except in `observation`, where no check does.
+  `specimen` records are not moved. The value of a "Maps to value" relationship is not used, so ICD-10 "history of" codes become observations
   without a value.
 * **Links to moved records.** Moved records get new ids, and links to them are not repointed. The build
   loads `cost`, `fact_relationship` and `episode_event` after moving records, so spec SQL for them sees
@@ -130,4 +135,6 @@ Other tables:
   key checks were run against a llama.cpp server built from the same release, with a smaller model.
 * **Mapping quality on real data.** The demo uses recorded answers and a small synthetic vocabulary, so a
   change to a prompt cannot fail the test suite.
-* **ATLAS** on a CDM this tool built.
+* **ATLAS on real data.** ATLAS 2.15.0 with WebAPI 2.15.1 opened the demo's CDM on 2026-12-29, after two
+  steps the report leaves out (`KI-130` in [known-issues.md](known-issues.md)). No other version, and no
+  larger CDM, was tried.

@@ -1,6 +1,6 @@
 # Proposed target architecture
 
-Status: **proposed**, 2026-12-23. [docs/architecture.md](../architecture.md) describes what exists, and [docs/decisions/](../decisions/README.md) records why. When the owner approves a decision below and it is built, its entry moves to a decision record.
+Status: **proposed**, 2026-12-23, revised 2026-12-29 (A1, A9, A12, and A14 is new). [docs/architecture.md](../architecture.md) describes what exists, and [docs/decisions/](../decisions/README.md) records why. When the owner approves a decision below and it is built, its entry moves to a decision record.
 
 ## 1. Direction
 
@@ -10,7 +10,7 @@ Keep the engine and add the product around it. The profiler, spec, compiler, dom
 
 **Why not leave it.** Four present structures block the target: roles are global, approvals cover a whole design, a build overwrites the CDM in use, and decisions live in files rewritten whole. Each has a decision below.
 
-**Strongest counterargument.** Data2Evidence already has a user interface, accounts and ATLAS 3. The compiler and row account might reach more people as a component there. Slice V in [roadmap.md](roadmap.md) tests this before S3 starts. The design, SQL and mapping exports keep that route open.
+**Strongest counterargument.** Data2Evidence already has a user interface, accounts and ATLAS 3. The compiler and row account might reach more people as a component there. When we ran its mapping step on four invented patients, one birth date of `1990` failed the whole table, so there is something to contribute. Slice V in [roadmap.md](roadmap.md) tests this before S3 starts. The design, SQL and mapping exports keep that route open.
 
 ```
 Browser ─▶ web app ─┬─ projects, members, permissions ─▶ app schema (new)
@@ -35,13 +35,14 @@ Browser ─▶ web app ─┬─ projects, members, permissions ─▶ app schem
 | CDM tables | Moved | Restored |
 | Design, codes, manifest | Stored with the release (A12) | Restored |
 | Person and visit ID tables | The candidate works on a copy, and release puts the copy in place | Restored |
-| Highest ID ever given out | Kept outside the swap and never lowered | **Not** restored, on purpose |
+| Highest ID ever given out, for people, visits and each event table | Kept outside the swap and never lowered. Only a release raises it | **Not** restored, on purpose |
 | Row links and excluded rows | Stored per release | Restored |
 | Achilles and quality results | Marked with the release they describe | Marked out of date and run again |
 | Staged source copy | Replaced by the next load | Not restored; the manifest shows whether it still matches |
-| Vocabulary | Loaded in place, shared | Not restored; going back warns if its version changed |
+| Vocabulary | Loaded in place, so a new version changes the concepts that the released CDM reads. The command asks first and marks the release | Not restored; going back warns if its version changed |
 
 - **Why the highest ID stays.** New IDs are numbered after the largest one in the ID tables. If going back restored the older tables alone, the next new patient could receive an ID that the withdrawn release had given to someone else, and a saved cohort would point at the wrong person. This follows from `omop_agent/etl/compiler.py:1307-1319`. It has not been run.
+- **Event IDs.** Conditions, drugs and measurements are numbered from 1 in every build today (`omop_agent/etl/compiler.py:486`), so after a changed extract all 1,435 condition IDs in our test named another person. Numbering above the highest released ID stops that. The alternative, an ID map like the one for people, keeps IDs the same across releases but needs a key for every source row, which many sources lack. The limit is the CDM's 32-bit integer: a table of 100 million rows could be released about 21 times. The preflight reports the room left, and a site can start again from 1 by saying so.
 - **Cost.** Disk for a second CDM during a build, and for each earlier release kept. The vocabulary is not copied. The preflight checks disk space.
 - **Compatibility.** `cdm_schema` keeps its name, so ATLAS and scripts keep working. The command-line `build` gets the same behaviour, with an option for scripts that releases at once. The option must name the person who accepts the release unreviewed, and the release says so.
 - **Verify.** On a project with the `init` layout, not only the demo's: a reader polling during a build, a failed build and a release sees only complete versions. Grants match before and after. Release, add a person, go back, add another person: no ID is shared.
@@ -58,9 +59,11 @@ Browser ─▶ web app ─┬─ projects, members, permissions ─▶ app schem
 ### A3. Approve one CDM table at a time
 
 - **Problem.** One digest covers the whole design, so changing one date rule asks for a new review of everything.
-- **Recommendation.** One digest per table mapping. It includes the shared parts the table depends on (person and visit keys) and the settings that change its result, such as time zone and partial-date rules. The whole-design digest remains for the command line.
+- **Alternatives.** (a) Keep one digest and show what changed since the last approval: little work, but the reviewer still signs for everything. (b) One digest per field: precise, and dozens of approvals per design. (c) One per table.
+- **Recommendation: (c).** One digest per table mapping. It includes the shared parts the table depends on (person and visit keys) and the settings that change its result, such as time zone and partial-date rules. The whole-design digest remains for the command line.
 - **Codes are separate.** A code decision can move records to another table, because the concept's domain decides where they go. It does not reopen the approval of a table's rules. It makes a new candidate necessary, and the candidate shows how many records moved and where, before anyone releases it.
 - **Migration.** An existing approval becomes an approval of every table at that version. No one's approval is lost.
+- **Counterargument.** For a small design, (a) may be enough, and the dependency rules are the kind of code that goes wrong unnoticed. If V2 shows that reviewers approve a whole design in one sitting, choose (a).
 - **Risk.** A missed dependency would leave an approval standing that should have fallen. Dependencies are derived from the compiled steps, not listed by hand, and a test changes each spec field and setting in turn and expects the right tables to reopen. It also changes a code so that records move, and expects the release to be blocked until a new candidate exists.
 
 ### A4. Projects have members
@@ -105,7 +108,11 @@ Browser ─▶ web app ─┬─ projects, members, permissions ─▶ app schem
 ### A9. ATLAS: support one named pair
 
 - **Constraint.** ATLAS 3.0 needs WebAPI 3.0, and the 2.x line is not compatible with it. OHDSI's bundled deployment, Broadsea, pins 2.15.x.
-- **Recommendation.** Do not put this in the first release. When a user needs it, start with the pair their institution runs. Without one, use 2.15.x as Broadsea pins it, and review when Broadsea moves.
+- **What we ran on 2026-12-29.** ATLAS 2.15.0 and WebAPI 2.15.1 on the demo CDM and the Achilles output of the R image. The product's written steps left 7 of 13 reports failing. Two things were missing: WebAPI's own tables in the results schema, which WebAPI writes the SQL for (`/WebAPI/ddl/results`), and vocabulary tables that can be read from the CDM schema when the vocabulary has a schema of its own. With both, all 13 reports answered, a patient profile opened, and a malaria cohort counted 740 people, as the source does.
+- **Recommendation, changed.** Bring the hand-over forward from S8 to S3: tested commands for the 2.15 pair, and a check that the tables exist. Running ATLAS stays with the institution, and no ATLAS code or container is added here. ATLAS 3 waits for a user who has it.
+- **Why the change.** The first version kept this out because the work was unknown. It turned out to be two steps, and opening the CDM in the tool researchers use catches problems that a table check does not. It also answers the owner's request for a path up to ATLAS.
+- **Counterargument.** It ties a release to a second product's version, and Achilles needs the larger R image. Keeping it to a page and one check limits both. If the page has to change with every WebAPI release, move it back to S8.
+- **Not tested.** WebAPI with sign-in turned on, a CDM of real size, and whether saved cohorts survive a release.
 - **Limits to state.** Both lines report on 13 areas, not every CDM table. Access to a source in WebAPI also opens single patients' timelines, so it is not an aggregate-only view.
 - **Lighter option.** `ohdsi-circepy` turned a cohort definition into SQL that ran on PostgreSQL without ATLAS, Java or R. That was one trivial cohort, so it is a lead and not a plan.
 
@@ -115,18 +122,28 @@ The pages are fast to load, work without JavaScript and pass most accessibility 
 
 ### A11. Target CDM v5.4 on PostgreSQL
 
-CDM v5.5 has been current since 25 August 2026. It removes and renames nothing, so v5.4 output is not a dead end. Keep the version in one place and add 5.5 when a user's network asks for it.
+CDM v5.5 has been current since 25 August 2026, and OHDSI advises new conversions to target it. It adds optional fields and three vocabulary tables, and removes and renames nothing, so v5.4 output is not a dead end. We stay on v5.4 for the MVP because that is what we ran through DataQualityDashboard, Achilles and ATLAS 2.15. The strongest reason to move is that v5.5 has fields for who mapped a code, with what tool and what confidence, which is what this product records. Keep the version in one place, and decide again when S4 starts or when a user's network asks for 5.5.
 
 ### A12. Every release can be reproduced
 
 - **Problem.** After a second approval, only the digest of the first design is left. Nothing records the tool version or a fingerprint of the source files.
-- **Recommendation.** Store each approved design and code set under its digest, and write a manifest per build: those digests, the vocabulary version, source file fingerprints, tool version and result.
+- **Recommendation.** Store each approved design and code set under its digest, and write a manifest per build: those digests, the vocabulary version, source file fingerprints, tool version and result. The manifest comes in S2 and the stored versions in S3.
 - **Alternative.** Tell sites to keep `work/` in git. That costs nothing and is worth documenting now, but it depends on every site doing it and does not tie a version to a CDM.
 - **Limit.** The source data itself is not kept, so an old release can be rebuilt only while the site still has that extract. The fingerprint shows whether it does.
 
 ### A13. A schema belongs to one project
 
 Two command-line projects with the same prefix overwrote each other's CDM without a word. The project's identity is recorded in every schema it writes (staging, ETL, CDM and results), because two configurations can share a CDM schema and still differ in the others. The pipeline refuses to stage or build on a mismatch. A moved project folder keeps its identity. A copied or restored one is refused until someone confirms with a command that it takes over. The check sits in the pipeline, not in the web layer where today's check is.
+
+The alternative is to refuse a prefix that is already in use when a project is created. That is simpler, but it misses a project whose prefix is edited later. The cost of recording the owner is one extra command for each site that restores or copies a project.
+
+### A14. A design can begin without a model
+
+- **Problem.** Only the model can start a design (`AI-1`). A site whose server is too small, or whose model returns an invalid draft, is left with an undocumented YAML file.
+- **Alternatives.** (a) Require a model and state the hardware: simple, but it makes the least proven part a condition for using the proven parts. (b) A rule-based drafter for the whole design: rules can find a person key and dates, and guess badly at the rest. (c) The S6 form for a CDM table opens empty, with column suggestions from names, types and the dictionary. The model, when present, fills the same form.
+- **Recommendation: (c).** It adds little to S6, since the form, its validation and its preview exist there anyway.
+- **What would change this.** If V3 shows that the site's model drafts designs an OMOP lead keeps mostly unchanged, the suggestions can stay simple.
+- **Verify.** With no model configured, the demo source reaches a build through the browser.
 
 ## 3. What each decision touches
 
@@ -140,5 +157,7 @@ Two command-line projects with the same prefix overwrote each other's CDM withou
 | A6 | Profile fields added | No | Confirm the person key; approve the text again |
 | A7 | New columns in the staging and ETL schemas | No | Re-stage once |
 | A8 | New tables | `dictionary import` | No |
+| A9 | WebAPI's tables in the results schema, created by the institution's commands | No | Only to use ATLAS |
 | A12 | New folder of versions; a manifest per build | No | No |
+| A14 | No | No | No |
 | A13 | One new table in each written schema | A run on another project's schemas is refused | Only sites that share a prefix on purpose |

@@ -1,8 +1,8 @@
 # Target experience
 
-Status: **proposed**, 2026-12-23. It covers the workflow in [prd.md](prd.md), section 5. [prototype.html](prototype.html) is a clickable version of the screens marked P: one file, no server, invented data. Download it and open it in a browser.
+Status: **proposed**, 2026-12-23, revised 2026-12-29. It covers the workflow in [prd.md](prd.md), section 5. [prototype.html](prototype.html) is a clickable version of the screens marked P: one file, no server, invented data. Download it and open it in a browser.
 
-What the prototype has been through: its author drove it in Chromium by mouse and keyboard, at 1280 and 390 px, in light and dark, and axe-core found no violations. **No user has tried it.** It shows structure and wording for discussion. It is not production code.
+What the prototype has been through: its author drove it in Chromium by mouse and keyboard, and axe-core found no violations in 27 combinations of page, role and situation, each at 1280 and 390 px, light and dark. "Situation" at the top also shows a refused second extract and a project without a model. **No user has tried it.** It shows structure and wording for discussion. It is not production code.
 
 ## 1. What changes for the user
 
@@ -16,6 +16,8 @@ What the prototype has been through: its author drove it in Chromium by mouse an
 | 25 of 30 demo codes say "approved" although nobody looked | "Proposed", "exact name" and "decided by" are different states |
 | Choosing another concept keeps the old reason and a confidence of 1.00 | The old proposal goes to the history |
 | One decision reloads the page and returns to the top (2.2 to 2.9 s at 3,019 codes) | The list stays where it is and moves to the next code |
+| Without a model, a run stops with a traceback | The same table form opens empty, with column suggestions |
+| A new extract with a file missing, or with a third of the people, says "passed" | "Prescriptions is not in this extract" stops the run; "1,000 of 1,500 people gone" needs an answer |
 | A CDM built from a design the model changed after approval says "passed" on the overview | It is a candidate. It cannot be released until someone accepts the change |
 
 ## 2. Pages
@@ -54,6 +56,10 @@ History is not a page of its own. Each object (table, code, release) shows its o
 **Terminology reviewer, one hour.** Opens the link → the first code is "No TB signs", proposed as tuberculosis, with the warning that 9,874 visits would be recorded as tuberculosis → chooses "Leave unmapped" → moves on with the keyboard → sends `PTB` to discussion with a note → accepts 40 exact names at once after reading the list.
 
 **OMOP lead, after a build.** The candidate has 32 excluded visits and 2,119 excluded lab results → opens the second group → sees that those patients are not in the register → asks the data owner → the answer changes a rule → only `measurement` needs approval again → a new candidate → release.
+
+**Data owner, second extract.** Uploads the December files → "`prescriptions.csv` was in the last extract and is not in this one. The design uses it" → adds it → the candidate shows 1,532 people, 1,500 before; 3 people gone; 4 new codes to decide and 214 decisions kept → opens the three, who were duplicate registrations → accepts → release.
+
+**OMOP lead, no model.** The server has 16 GB and no model → Design lists the CDM tables, each "not started" → opens `person` → `individuals` is suggested as the source and `dob` as the birth date → accepts both, chooses the sex values → sees 1,500 rows used, none excluded → approves.
 
 **Researcher.** Opens release 3 → reads that haemoglobin is in two units and that 2,119 lab results are missing for unregistered patients → decides that the study needs a unit filter.
 

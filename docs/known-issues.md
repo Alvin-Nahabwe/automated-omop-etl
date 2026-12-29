@@ -4,7 +4,7 @@ Open defects, accepted risks and parked decisions, with what should prompt picki
 of the product's scope are in [limitations.md](limitations.md).
 
 An entry is added when a change knowingly leaves something undone, and removed by the change that
-resolves it. Its number is permanent and never reused. **Next number: KI-137**; raise it with each entry you
+resolves it. Its number is permanent and never reused. **Next number: KI-148**; raise it with each entry you
 add. The list is what the maintainers know of, not a complete audit.
 Security-relevant entries whose details are withheld are in the
 [last section](#entries-with-withheld-details).
@@ -101,8 +101,10 @@ Security-relevant entries whose details are withheld are in the
   fails, the error is dropped (`omop_agent/etl/runner.py`) and neither `etlRecordRetention` nor the fatal
   `etlRecordLoss` is reported for that mapping. No cause of such a failure is known. The fix is to report
   the check as not evaluated and block on it. *Pick up:* the next change to those counts.
-* `KI-130` **The report's ATLAS step names a results schema that may not exist.** Only an R run
-  (Achilles) fills it. *Pick up:* the next change to the report's next steps.
+* `KI-130` **The report's ATLAS step is incomplete.** It names a results schema that only an R run
+  (Achilles) fills. It also leaves out WebAPI's own tables in that schema, without which 7 of 13 reports
+  fail in WebAPI 2.15.1 (`ATL-1` in [findings.md](product/findings.md)). *Pick up:* slice S3 of the
+  [roadmap](product/roadmap.md), or the next change to the report's next steps.
 
 ## Database roles and identifiers
 
@@ -172,19 +174,32 @@ Security-relevant entries whose details are withheld are in the
 * `KI-134` The model server's entrypoint does not check that the model files can be read; its log should
   then name "Permission denied" (not reproduced). *Pick up:* a restart loop caused by file modes.
 
+## Second extracts and database setup
+
+* `KI-143` **A file missing from a new extract is replaced by the one before it**, also with `--fresh`,
+  and an extract that is much smaller, empty in part or about other people passes. Staging replaces the tables it is given and leaves the others
+  (`profiling/loader.py`), and no build is compared with the last. Until this is fixed, rename or drop the
+  staging schema before a run with `--fresh`: the run then stops and names the missing table. Compare the
+  number of people, and of rows per table, yourself. *Pick up:* slice S2 of the
+  [roadmap](product/roadmap.md), or the first site that loads a second extract.
+* `KI-144` **A PostgreSQL database that is not UTF-8 fails with an error that does not name the cause**
+  ("cannot use a string pattern on a bytes-like object"). The bundle's own database is UTF-8. *Pick up:* the
+  first site that brings its own PostgreSQL server.
+
 ## Product direction
 
 * `KI-123` **The product review in [docs/product/](product/README.md) is a proposal.** None of its slices or
-  its decisions A1 to A13 is approved or built, and its findings ([findings.md](product/findings.md),
-  section 2) are open, except `DOC-1`. Two are rated P0: a mapping that loses every row still passes (`ETL-1`), and the
-  small-cell rule counts rows and not people (`PRIV-1`). *Pick up:* the owner's answers to decisions 1 to
-  3 in the review, or real patient data being loaded before then, whichever comes first.
-* `KI-124` **What that review did not verify:** the design and mapping quality of a live model;
-  DataQualityDashboard and Achilles on real data (CI runs both on the demo); any ATLAS or WebAPI; a full
-  Athena vocabulary; Data2Evidence running (its source was read at `384217e`); and the design with any
-  user. Each needs a model server, a larger host, licensed vocabulary files or people. *Pick up:*
+  its decisions A1 to A14 is approved or built, and its findings ([findings.md](product/findings.md),
+  section 2) are open, except `DOC-1`. Four are rated P0: a mapping that loses every row still passes
+  (`ETL-1`), a file missing from a new extract is silently replaced by the old one (`ETL-13`), a damaged or
+  partial extract passes (`ETL-14`), and the small-cell rule counts rows and not people (`PRIV-1`). *Pick
+  up:* the owner's answers to decisions 1 to 4 in the review, or real patient data being loaded before then, whichever comes first.
+* `KI-124` **What that review did not verify:** the design and mapping quality of a live model on real
+  codes; DataQualityDashboard, Achilles and ATLAS on real data or a CDM of real size (all three ran on the
+  demo); a full Athena vocabulary; Data2Evidence installed as a whole (parts of it ran); and the design
+  with any user. Each needs a model server, a larger host, licensed vocabulary files or people. *Pick up:*
   validation steps V1 (Data2Evidence), V2 (users) and V3 (the model) in
-  [roadmap.md](product/roadmap.md); for R on real data and for ATLAS, the start of slice S8; for the
+  [roadmap.md](product/roadmap.md); for R and ATLAS at real size, the first real source; for the
   vocabulary, the first site with an Athena download.
 
 ## Tests
@@ -222,5 +237,14 @@ that someone has to choose between options before anything is built.
 | `KI-107` | what the design validator sends back to the model | `design/validate.py`, `design/designer.py` (`_revision_prompt`) | **before the design stage runs on a live model at a site**, or the next change to either |
 | `KI-117` | how the shareable report recognises model errors | `pipeline.py` (`_error_kind`), `report/inspection.py` | the next stage, audit event or report reader that shows text from an error; the first test that lists from disk what the report reads |
 | `KI-119` | rationales edited in the review spreadsheet | `vocab/review.py` (`import_review`) | the next change to how reviewers edit a rationale; decision |
+| `KI-137` | what the privacy approval covers | `privacy_review.py` | slice S1 of the [roadmap](product/roadmap.md), or the next change to this file |
+| `KI-138` | the link between an approved design and the build | `pipeline.py`, `report/inspection.py` | slice S2, or the next change to either file |
+| `KI-139` | hand-written SQL in a design | `design/validate.py`, `etl/runner.py` | the date given to the owner, or slice S7, whichever is first; decision |
+| `KI-140` | what an approval record says about its approver | `cli.py`, `approvals.py` | approvals needed as evidence, or slice S7; decision |
+| `KI-141` | the check for projects that share schemas | `web/projects.py` | slice S2 |
+| `KI-142` | what may be declared about the model server's location, with `KI-014` | `privacy_review.py`, `config.py` | slice S1; decision |
+| `KI-145` | what a report records about its build | `pipeline.py`, `report/inspection.py` | slice S2 |
+| `KI-146` | files written for use outside the application | `vocab/review.py`, `report/inspection.py` | the next change to the mapping export or the shareable report |
+| `KI-147` | sign-in limits behind a proxy other than the documented one | `web/security.py` | a site that uses its own proxy |
 
 Paths are under `omop_agent/`.

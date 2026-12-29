@@ -29,8 +29,9 @@ It also uses four folders next to `compose.yaml`:
 * `Dockerfile.r`: the same plus R, Java, Achilles and the official OHDSI DataQualityDashboard,
   about 1 GB larger. Projects created in it run Achilles and the full DQD on every final CDM
   (`quality.use_r_dqd`), and a run fails rather than silently skipping them if R cannot run
-  (`quality.require_r_dqd`). Achilles' results in the results schema are what ATLAS needs for
-  its Data Sources pages. To use it, set in `.env`:
+  (`quality.require_r_dqd`). ATLAS needs Achilles' results in the results schema for its Data
+  Sources pages, and also WebAPI's own tables there (`KI-130` in
+  [known-issues.md](known-issues.md)). To use it, set in `.env`:
 
   ```bash
   OMOP_AGENT_DOCKERFILE=Dockerfile.r
