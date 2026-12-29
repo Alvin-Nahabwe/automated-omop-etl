@@ -118,7 +118,7 @@ This is two pull requests if one is too large to review: items 1, 2 and 10 to 13
 11. Each build records what it was made from: source fingerprints, design, codes and vocabulary, and the points held privately under `KI-138` and `KI-145`. The result page names anything that has changed since.
 12. The result page shows people, and rows per table, beside the last accepted build. The build is refused unless a person accepts it when: more than 10% of the earlier *people*, found by their keys, are gone, however many new ones came; a table the design needs is empty or lost more than 10% of its rows; or a value map meets values it does not know in more than 5% of rows. Each unknown value is counted. It is named if it is common by S1's rule. The limits are starting guesses, to be revised on real refreshes.
 13. A column that the design needs and the new file lacks stops the run by name. A new column is listed as unread.
-14. The design step works out the visit key again after each correction (`AI-2`). It is a small fix with nothing to do with the result page. It is here because check V3 needs it.
+14. The design step works out the visit key again after each correction (`AI-2`). It is in S2 because check V3 needs it.
 
 **Not in scope.** Row-level links, a candidate schema, other new limits.
 **Compatibility.** Some builds that pass today will fail. The message names the mapping and how to accept it. A schema that holds data but has no recorded owner is accepted only if this project's own log shows that it built it. Otherwise someone confirms the takeover with a command. `dq_results.json` gains fields and loses none.
