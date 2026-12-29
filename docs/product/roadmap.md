@@ -87,6 +87,7 @@ V1 can also show that White Rabbit, Usagi and hand-written SQL beat both. That i
 - The owner can see how many values each rule withheld.
 - The known pairs of counts that single out one person are refused.
 - A code decided in one new project does not appear in another, and a second account on the server cannot read a new project's prompts.
+- The owner's private criteria for `KI-137` and `KI-142` pass.
 
 **Verify.** Fixture tests over the captured request bodies, a browser check in each role, the full suite, the demo, and an independent Opus review.
 **Risk.** Withholding more may weaken designs. Compare the design and mapping results on the demo before and after, and report the difference.
@@ -137,6 +138,7 @@ This is two pull requests if one is too large to review: items 1, 2 and 10 to 13
 - After a source file, the design, a code or the vocabulary changes, the old result names the change.
 - On the demo, rows read equal rows used + merged + excluded for every mapping, checked by a separate query. The same holds on a fixture where one row feeds two mappings and one code gives two records.
 - No page shows a bare "passed" for a CDM whose design or codes no person approved.
+- Two builds made under different conditions say so (`APP-4`), and the owner's private criteria for `KI-138`, `KI-141` and `KI-145` pass.
 
 **What stays open in `ETL-2`.** Swapped sexes, a wrong drug that a reviewer accepts and one wrong unit used throughout still pass. S4 puts evidence beside each code and S6 shows examples before approval; neither can prove meaning.
 

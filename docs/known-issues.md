@@ -245,6 +245,6 @@ that someone has to choose between options before anything is built.
 | `KI-142` | what may be declared about the model server's location, with `KI-014` | `privacy_review.py`, `config.py` | slice S1; decision |
 | `KI-145` | what a report records about its build | `pipeline.py`, `report/inspection.py` | slice S2 |
 | `KI-146` | files written for use outside the application | `vocab/review.py`, `report/inspection.py` | the next change to the mapping export or the shareable report |
-| `KI-147` | sign-in limits behind a proxy other than the documented one | `web/security.py` | a site that uses its own proxy |
+| `KI-147` | sign-in limits | `web/security.py` | the next change to them |
 
 Paths are under `omop_agent/`.

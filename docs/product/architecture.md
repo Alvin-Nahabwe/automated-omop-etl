@@ -1,6 +1,6 @@
 # Proposed target architecture
 
-Status: **proposed**, 2026-12-23, revised 2026-12-29 (A1, A9, A12, and A14 is new). [docs/architecture.md](../architecture.md) describes what exists, and [docs/decisions/](../decisions/README.md) records why. When the owner approves a decision below and it is built, its entry moves to a decision record.
+Status: **proposed**, 2026-12-23, revised 2026-12-29 (A1, A3, A9, A11 to A13, and A14 is new). [docs/architecture.md](../architecture.md) describes what exists, and [docs/decisions/](../decisions/README.md) records why. When the owner approves a decision below and it is built, its entry moves to a decision record.
 
 ## 1. Direction
 
